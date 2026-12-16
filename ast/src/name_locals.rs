@@ -9460,6 +9460,31 @@ mod tests {
         assert_eq!(name_of(&p), "p");
     }
 
+    #[test]
+    fn boolean_field_comparisons_name_from_field_only_for_positive_equality() {
+        let cases: Vec<(RValue, RValue, BinaryOperation, &str)> = vec![
+            (index_of("obj", "Visible"), boolean(true), BinaryOperation::Equal, "visible"),
+            (index_of("obj", "Locked"), boolean(false), BinaryOperation::Equal, "v"),
+            (index_of("obj", "Enabled"), boolean(false), BinaryOperation::NotEqual, "enabled"),
+            (index_of("obj", "Favorite"), boolean(true), BinaryOperation::NotEqual, "v"),
+            (index_of("obj", "Parent"), RValue::Literal(Literal::Nil), BinaryOperation::NotEqual, "v"),
+            (index_of("obj", "Color"), RValue::Literal(Literal::Nil), BinaryOperation::Equal, "v"),
+            (index_of("obj", "Count"), number(5.0), BinaryOperation::Equal, "v"),
+            (global("count"), boolean(true), BinaryOperation::Equal, "v"),
+            (index_of("obj", "_isOpen"), boolean(true), BinaryOperation::Equal, "isOpen"),
+            (boolean(true), index_of("obj", "Visible"), BinaryOperation::Equal, "visible"),
+        ];
+        for (value, literal, operation, expected) in cases {
+            let v = RcLocal::default();
+            let mut block = Block(vec![
+                declare(&v, bool_compare(value, literal, operation)),
+                use_local(&v),
+            ]);
+            name_locals(&mut block, true);
+            assert_eq!(name_of(&v), expected);
+        }
+    }
+
     fn predicate_call(callee: &str) -> RValue {
         RValue::Call(Call::new(global(callee), vec![global("x")]))
     }
@@ -9472,58 +9497,28 @@ mod tests {
         RValue::Index(Index::new(global(base), string(key)))
     }
 
-    #[test]
-    fn predicate_is_prefix_names_subject() {
-        let v = RcLocal::default();
-        let mut block = Block(vec![
-            declare(&v, predicate_call("isGraphicsDisabled")),
-            use_local(&v),
-        ]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "graphicsDisabled");
-    }
+
+
+
+
+
 
     #[test]
-    fn predicate_has_prefix_names_subject() {
-        let v = RcLocal::default();
-        let mut block = Block(vec![declare(&v, predicate_call("hasOwner")), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "owner");
-    }
-
-    #[test]
-    fn predicate_bare_verb_refused() {
-        let v = RcLocal::default();
-        let mut block = Block(vec![declare(&v, predicate_call("is")), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "v");
-    }
-
-    #[test]
-    fn predicate_lowercase_after_prefix_refused() {
-        let v = RcLocal::default();
-        let mut block = Block(vec![declare(&v, predicate_call("island")), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "v");
-    }
-
-    #[test]
-    fn predicate_keyword_stem_refused() {
-        let v = RcLocal::default();
-        let mut block = Block(vec![declare(&v, predicate_call("isEnd")), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "v");
-    }
-
-    #[test]
-    fn predicate_non_predicate_call_refused() {
-        let v = RcLocal::default();
-        let mut block = Block(vec![
-            declare(&v, predicate_call("frobnicate")),
-            use_local(&v),
-        ]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "v");
+    fn predicate_calls_name_subject_only_for_prefix_with_stem() {
+        let cases = [
+            ("isGraphicsDisabled", "graphicsDisabled"),
+            ("hasOwner", "owner"),
+            ("is", "v"),
+            ("island", "v"),
+            ("isEnd", "v"),
+            ("frobnicate", "v"),
+        ];
+        for (callee, expected) in cases {
+            let v = RcLocal::default();
+            let mut block = Block(vec![declare(&v, predicate_call(callee)), use_local(&v)]);
+            name_locals(&mut block, true);
+            assert_eq!(name_of(&v), expected);
+        }
     }
 
     #[test]
@@ -9563,18 +9558,6 @@ mod tests {
         assert_eq!(name_of(&v2), "v");
     }
 
-    #[test]
-    fn bool_field_eq_true_names_field() {
-        let v = RcLocal::default();
-        let cmp = bool_compare(
-            index_of("obj", "Visible"),
-            boolean(true),
-            BinaryOperation::Equal,
-        );
-        let mut block = Block(vec![declare(&v, cmp), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "visible");
-    }
 
     #[test]
     fn verb_call_get_names_subject() {
@@ -9804,118 +9787,14 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    #[test]
-    fn bool_field_eq_false_refused() {
-        let v = RcLocal::default();
-        let cmp = bool_compare(
-            index_of("obj", "Locked"),
-            boolean(false),
-            BinaryOperation::Equal,
-        );
-        let mut block = Block(vec![declare(&v, cmp), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "v");
-    }
 
-    #[test]
-    fn bool_field_neq_false_names_field() {
-        let v = RcLocal::default();
-        let cmp = bool_compare(
-            index_of("obj", "Enabled"),
-            boolean(false),
-            BinaryOperation::NotEqual,
-        );
-        let mut block = Block(vec![declare(&v, cmp), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "enabled");
-    }
 
-    #[test]
-    fn bool_field_neq_true_refused() {
-        let v = RcLocal::default();
-        let cmp = bool_compare(
-            index_of("obj", "Favorite"),
-            boolean(true),
-            BinaryOperation::NotEqual,
-        );
-        let mut block = Block(vec![declare(&v, cmp), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "v");
-    }
 
-    #[test]
-    fn bool_field_neq_nil_refused() {
-        let v = RcLocal::default();
-        let cmp = bool_compare(
-            index_of("obj", "Parent"),
-            RValue::Literal(Literal::Nil),
-            BinaryOperation::NotEqual,
-        );
-        let mut block = Block(vec![declare(&v, cmp), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "v");
-    }
 
-    #[test]
-    fn bool_field_eq_nil_refused() {
-        let v = RcLocal::default();
-        let cmp = bool_compare(
-            index_of("obj", "Color"),
-            RValue::Literal(Literal::Nil),
-            BinaryOperation::Equal,
-        );
-        let mut block = Block(vec![declare(&v, cmp), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "v");
-    }
 
-    #[test]
-    fn bool_field_eq_number_refused() {
-        let v = RcLocal::default();
-        let cmp = bool_compare(
-            index_of("obj", "Count"),
-            number(5.0),
-            BinaryOperation::Equal,
-        );
-        let mut block = Block(vec![declare(&v, cmp), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "v");
-    }
 
-    #[test]
-    fn bool_non_index_lhs_refused() {
-        let v = RcLocal::default();
-        let cmp = bool_compare(global("count"), boolean(true), BinaryOperation::Equal);
-        let mut block = Block(vec![declare(&v, cmp), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "v");
-    }
 
-    #[test]
-    fn bool_field_leading_underscore_stripped() {
-        let v = RcLocal::default();
-        let cmp = bool_compare(
-            index_of("obj", "_isOpen"),
-            boolean(true),
-            BinaryOperation::Equal,
-        );
-        let mut block = Block(vec![declare(&v, cmp), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "isOpen");
-    }
 
-    #[test]
-    fn bool_field_literal_on_left_names_field() {
-        let v = RcLocal::default();
-        let cmp = bool_compare(
-            boolean(true),
-            index_of("obj", "Visible"),
-            BinaryOperation::Equal,
-        );
-        let mut block = Block(vec![declare(&v, cmp), use_local(&v)]);
-        name_locals(&mut block, true);
-        assert_eq!(name_of(&v), "visible");
-    }
 
     #[test]
     fn bool_attribute_eq_true_names_attribute() {
