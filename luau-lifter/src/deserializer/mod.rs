@@ -35,8 +35,6 @@ mod tests {
 
     #[test]
     fn borrowed_strings_match_owned_parser_for_arbitrary_bytes_and_truncation() {
-        // Keep the previous parser as an independent oracle for consumption
-        // and nom errors, including malformed lengths and empty payloads.
         fn owned(input: &[u8]) -> IResult<&[u8], Vec<u8>> {
             let (input, length) = leb128_usize(input)?;
             let (input, bytes) = take(length)(input)?;
@@ -72,8 +70,6 @@ mod tests {
             offsets.push(encoded.len());
             encoded.extend_from_slice(bytes);
         }
-        // Preserve duplicate tag order and skip invalid string indices exactly
-        // as before; consumers intentionally select the first matching tag.
         encoded.extend_from_slice(&[1, 2, 1, 3, 2, 0, 3, 9, 0, 0, 0]);
         let bytecode::Bytecode::Chunk(chunk) = deserialize(&encoded, 1).unwrap() else { panic!() };
         assert_eq!(chunk.string_table, strings);
@@ -98,13 +94,3 @@ mod tests {
     }
 }
 
-/*#[test]
-fn main() -> anyhow::Result<()> {
-    let compiler = Compiler::new()
-        .set_debug_level(1).set_optimization_level(2);
-    let bytecode = compiler.compile("asd = test");
-    println!("{:#?}", bytecode);
-    let deserialized = deserialize(&bytecode);
-    println!("{:#?}", deserialized);
-    Ok(())
-}*/

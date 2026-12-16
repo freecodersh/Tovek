@@ -1,20 +1,3 @@
-//! Semantics-preserving fallback for CFGs whose source-shaped region proof
-//! cannot be established.
-//!
-//! The normal structurer emits source-level conditionals and loops only after
-//! proving region ownership and every exit transfer. Irreducible graphs and
-//! unproven VM protocols cannot pass that boundary by guessing a jump target.
-//!
-//! This module is a fail-closed fallback: it translates the *original,
-//! post-SSA* CFG into a local state machine.  Every CFG edge becomes an explicit
-//! state transition, so no edge is discarded and no source-level goto/label is
-//! needed.  Generic-for VM markers are deliberately rejected here until the
-//! CFG preserves VM prep-kind and edge-sensitive write metadata.  Treating
-//! `FORGPREP` as an identity assignment is not equivalent for tables, `__iter`,
-//! `__call`, or unsupported values, and treating `FORGLOOP` as a plain call can
-//! get hidden-control exhaustion semantics wrong.  Returning `None` keeps this
-//! fallback fail-closed instead of emitting plausible but incorrect Luau.
-
 use ast::{
     Assign, Binary, BinaryOperation, Block, Continue, Global, If, LValue, Literal, Local, LocalRw,
     RValue, RcLocal, Statement, Traverse, Upvalue, While,
@@ -24,7 +7,6 @@ use itertools::Either;
 use petgraph::{stable_graph::NodeIndex, visit::EdgeRef};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// Purpose of a local synthesized by the certified CFG fallback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SyntheticRole {
     ProgramCounter,
@@ -38,9 +20,6 @@ pub struct SyntheticLocal {
     pub role: SyntheticRole,
 }
 
-/// A fallback block together with identity-based metadata for every synthetic
-/// control local it introduced.  Policies can inspect this without relying on
-/// generated names such as `controlFlowState`.
 #[derive(Debug)]
 pub struct CertifiedFallback {
     pub block: Block,
@@ -96,14 +75,6 @@ pub fn lift_certified_with_ignored_locals(
         return rejected("no reachable states");
     }
 
-    // The dispatcher only has a proven lowering for the flat, post-SSA CFG
-    // statements above.  A prestructured statement with an embedded block is
-    // opaque to the CFG edge/liveness analysis below: `If::values_read` and
-    // `Traverse` intentionally expose only the condition, while the nested
-    // body can contain writes or reference captures.  Lowering such a block
-    // as an ordinary state statement can therefore reset a captured local on
-    // the next dispatcher iteration.  Reject it until nested-block effects
-    // have a dedicated scope-aware analysis.
     if nodes.iter().any(|&node| {
         function.block(node).is_some_and(|block| {
             block.iter().any(statement_has_embedded_block)
@@ -112,12 +83,6 @@ pub fn lift_certified_with_ignored_locals(
         return rejected("embedded block");
     }
 
-    // Break/continue statements are source-level control transfers whose
-    // target is an enclosing loop.  The synthetic dispatcher introduces a
-    // different loop, so copying one of these statements into a state would
-    // break or continue the dispatcher itself instead of the original loop.
-    // Post-SSA CFG input normally represents these transfers as edges; reject
-    // any pre-existing marker rather than guessing its ownership.
     if nodes.iter().any(|&node| {
         function.block(node).is_some_and(|block| {
             block.iter().any(|statement| {
@@ -128,13 +93,6 @@ pub fn lift_certified_with_ignored_locals(
         return rejected("loop transfer");
     }
 
-    // A GenericForInit/GenericForNext pair is still a low-level VM protocol,
-    // not a source-level iterator expression.  The current Function IR does
-    // not retain the FORGPREP variant/AUX metadata needed to distinguish the
-    // table fast path, `__iter`, `__call`, and callable-generator paths, nor
-    // the path-specific result writes on exhaustion.  Refuse every reachable
-    // marker until that provenance is available; callers then produce the
-    // explicit unsupported-structuring sentinel rather than wrong source.
     if nodes.iter().any(|&node| {
         function
             .block(node)
@@ -174,9 +132,6 @@ pub fn lift_certified_with_ignored_locals(
         plans.push(body);
     }
 
-    // Build the dispatch ladder backwards so every branch has a structurally
-    // valid else block.  Each state body ends in `continue`, `break`, or
-    // `return`; the fallback never relies on accidental fall-through.
     let mut dispatch = Block(vec![Statement::Break(ast::Break {}).into()]);
     for (state, body) in plans.into_iter().enumerate().rev() {
         let condition = Binary::new(
@@ -191,20 +146,8 @@ pub fn lift_certified_with_ignored_locals(
     let entry_state = *states.get(&entry)?;
     let mut root = Block::default();
 
-    // Seed declarations before the synthetic `while`.  Keep ordering stable so
-    // generated output remains deterministic regardless of hash iteration
-    // order.  Locals that are initialized before every read remain scoped by
-    // `LocalDeclarer`, preserving the readable output of the normal pipeline.
     let persistent_locals =
         persistent_locals(&state_facts, &state_successors, &states, locals_to_ignore);
-    // A local captured by reference can represent a fresh per-iteration Lua
-    // cell.  Hoisting that binding outside the synthetic dispatcher would make
-    // closures from different iterations share one cell, changing observable
-    // behaviour.  We do not have enough lexical-scope information in a flat
-    // post-SSA CFG to split such cells soundly, so reject this one shape rather
-    // than emit code with a plausible but incorrect capture lifetime.  By-value
-    // captures are snapshots and remain safe to hoist; parameters/upvalues are
-    // excluded from `persistent_locals` by the caller.
     if contains_ref_capture(
         &function,
         &nodes,
@@ -242,17 +185,10 @@ pub fn lift_certified_with_ignored_locals(
 
 fn statement_has_embedded_block(statement: &Statement) -> bool {
     match statement {
-        // An empty If is the CFG conditional terminator and is safe: its real
-        // branches are represented by BlockEdges.  A non-empty branch is an
-        // already-structured subgraph whose effects are not visible to the
-        // fallback's flat-state analysis.
         Statement::If(if_statement) => {
             !if_statement.then_block.lock().is_empty()
                 || !if_statement.else_block.lock().is_empty()
         }
-        // These statements always own an embedded body.  They are not emitted
-        // by the post-SSA CFG fallback input and must not be treated as opaque
-        // state statements until their nested effects are analyzed.
         Statement::While(_)
         | Statement::Repeat(_)
         | Statement::NumericFor(_)
@@ -290,11 +226,6 @@ fn fresh_synthetic_local(function: &Function, base: &str) -> RcLocal {
     }
 
     if incomplete_closure {
-        // A child function may still be decompiled on another worker.  Its
-        // eventual body can introduce a global whose name is unavailable now;
-        // leave the synthetic binding unnamed so the pre-naming AST remains
-        // independent of that scheduling race.  The normal naming pass will
-        // assign a readable collision-free name once all child bodies exist.
         return RcLocal::default();
     }
 
@@ -318,8 +249,6 @@ fn remember_names_in_block(
             remember_local_name(local, used_names);
         }
         if let Statement::Close(close) = statement {
-            // `Close` intentionally has an empty LocalRw summary because it
-            // only closes cells, but its locals still occupy source names.
             for local in &close.locals {
                 remember_local_name(local, used_names);
             }
@@ -467,8 +396,6 @@ fn remember_globals_in_rvalue(
 }
 
 fn remember_ref_captures_in_rvalue(value: &RValue, captured_ref: &mut FxHashSet<RcLocal>) {
-    // `traverse_rvalues` visits nested expressions but deliberately does not
-    // call the visitor for the root value, so inspect the root explicitly.
     if let RValue::Closure(closure) = value {
         for upvalue in &closure.upvalues {
             if let Upvalue::Ref(local) = upvalue {
@@ -501,10 +428,6 @@ fn contains_ref_capture(
         .all(|local| locals_to_ignore.contains(local))) {
         return false;
     }
-    // Build the set of local values carried by each outgoing edge.  The
-    // destination (`param`) is a write that does not appear in a source
-    // statement, while RHS reads can be hidden by a same-state definition in
-    // `StateFacts`; both must participate in the ambiguity check below.
     let edge_values = nodes
         .iter()
         .map(|&node| {
@@ -525,17 +448,9 @@ fn contains_ref_capture(
     let local_states = std::cell::OnceCell::new();
     for (capture_state, state) in facts.iter().enumerate() {
         for local in &state.captured_ref {
-            // Parameters and already-linked upvalues have function scope, so
-            // their cells are not recreated by the synthetic dispatcher.
             if locals_to_ignore.contains(local) {
                 continue;
             }
-            // Hoisting a reference capture is only safe when its cell is known
-            // to live across all dispatcher iterations.  `persistent_locals`
-            // is intentionally conservative, but it can miss a capture that
-            // is followed solely by a write (the write kills normal liveness).
-            // Such a shape is still ambiguous after CLOSEUPVALS was discarded,
-            // so fail closed regardless of whether liveness selected it.
             if persistent.contains(local)
                 || cyclic.get_or_init(|| cyclic_states(successors, states))[capture_state]
                 || edge_values
@@ -561,10 +476,6 @@ fn contains_ref_capture(
     false
 }
 
-/// Compute cyclic-state membership once, rather than searching every
-/// captured state's reachable suffix. Two iterative DFS passes compute SCCs;
-/// a singleton is cyclic exactly when it has a self edge. Unknown successors
-/// are ignored, matching the dispatcher-state reachability contract.
 fn cyclic_states(
     successors: &[Vec<NodeIndex>],
     states: &FxHashMap<NodeIndex, usize>,
@@ -622,8 +533,6 @@ fn reachable_nodes(function: &Function, entry: NodeIndex) -> Vec<NodeIndex> {
         stack.extend(function.successor_blocks(node));
     }
 
-    // NodeIndex order is stable for a given CFG and avoids making generated
-    // source depend on traversal details of petgraph's adjacency storage.
     let mut nodes = seen.into_iter().collect::<Vec<_>>();
     nodes.sort_by_key(|node| node.index());
     nodes
@@ -631,19 +540,8 @@ fn reachable_nodes(function: &Function, entry: NodeIndex) -> Vec<NodeIndex> {
 
 #[derive(Default)]
 struct StateFacts {
-    /// Locals read before their first write in this state.  The set is
-    /// deliberately conservative for complex expressions: `values_read` is
-    /// evaluated before the statement's writes, matching parallel assignment
-    /// semantics.
     use_before_def: FxHashSet<RcLocal>,
-    /// Locals written by the state body.  Edge-copy destinations are not
-    /// considered definite here: a conditional predecessor may provide a
-    /// value on only one path, so treating them as source-state definitions
-    /// would unsafely suppress a required hoist.
     defs: FxHashSet<RcLocal>,
-    /// Locals captured by-reference by closures constructed in this state.
-    /// Value captures (`Upvalue::Copy`) snapshot their input and do not impose
-    /// a cell-lifetime constraint on the dispatcher.
     captured_ref: FxHashSet<RcLocal>,
 }
 
@@ -659,9 +557,6 @@ fn analyze_state(statements: &[Statement], edges: &[(NodeIndex, BlockEdge)]) -> 
             .defs
             .extend(statement.values_written().into_iter().cloned());
 
-        // Traverse all expression positions (including index l-values) while
-        // stopping at the child function body. The read-only visitor retains
-        // the original AST while collecting captures without a speculative copy.
         statement.traverse_rvalues_ref(&mut |value| {
             if let RValue::Closure(closure) = value {
                 for upvalue in &closure.upvalues {
@@ -673,16 +568,8 @@ fn analyze_state(statements: &[Statement], edges: &[(NodeIndex, BlockEdge)]) -> 
         });
     }
 
-    // Edge copies are parallel and execute after the source block.  Reads on
-    // their RHS therefore observe the source state's definitions.  Their
-    // destinations are intentionally not added to `defs`; with multiple
-    // conditional predecessors they are not definitely initialized at target
-    // entry, and over-hoisting is safer than allowing a reset local to leak.
     for (_, edge) in edges {
         for (_, value) in &edge.arguments {
-            // Closures can be materialized as edge arguments, not only in a
-            // source statement.  Their reference captures still need the
-            // same dispatcher-cell lifetime proof as statement closures.
             remember_ref_captures_in_rvalue(value, &mut facts.captured_ref);
             for local in value.values_read() {
                 if !facts.defs.contains(local) {
@@ -725,8 +612,6 @@ fn persistent_locals(
             }
         }
         let before = live_in[state].len();
-        // This transfer is monotone: uses were seeded above, and facts never
-        // change. Revisit only predecessors of a state that gains a live local.
         live_in[state].extend(live_out.drain()
             .filter(|local| !facts[state].defs.contains(local)));
         if live_in[state].len() != before {
@@ -759,10 +644,6 @@ fn contains_ref_capture_reference(
     persistent_locals: &[RcLocal],
     locals_to_ignore: &FxHashSet<RcLocal>,
 ) -> bool {
-    // Build the set of local values carried by each outgoing edge.  The
-    // destination (`param`) is a write that does not appear in a source
-    // statement, while RHS reads can be hidden by a same-state definition in
-    // `StateFacts`; both must participate in the ambiguity check below.
     let edge_values = nodes
         .iter()
         .map(|&node| {
@@ -781,17 +662,9 @@ fn contains_ref_capture_reference(
     let persistent = persistent_locals.iter().collect::<FxHashSet<_>>();
     for (capture_state, state) in facts.iter().enumerate() {
         for local in &state.captured_ref {
-            // Parameters and already-linked upvalues have function scope, so
-            // their cells are not recreated by the synthetic dispatcher.
             if locals_to_ignore.contains(local) {
                 continue;
             }
-            // Hoisting a reference capture is only safe when its cell is known
-            // to live across all dispatcher iterations.  `persistent_locals`
-            // is intentionally conservative, but it can miss a capture that
-            // is followed solely by a write (the write kills normal liveness).
-            // Such a shape is still ambiguous after CLOSEUPVALS was discarded,
-            // so fail closed regardless of whether liveness selected it.
             if persistent.contains(local)
                 || state_is_cyclic_reference(capture_state, successors, states)
                 || edge_values
@@ -814,11 +687,6 @@ fn contains_ref_capture_reference(
     false
 }
 
-/// Return whether re-entering a dispatcher state is possible through one of
-/// its outgoing CFG paths.  A reference capture in such a state would create
-/// a fresh Lua cell on every dispatcher iteration; without preserved
-/// `CLOSEUPVALS` scope metadata the fallback cannot prove that this is the
-/// intended lifetime, so the caller must reject it.
 #[cfg(test)]
 fn state_is_cyclic_reference(
     state: usize,
@@ -862,8 +730,6 @@ fn persistent_locals_reference(
         .map(|state| state.use_before_def.clone())
         .collect::<Vec<_>>();
 
-    // The graph is finite and each update only adds locals to a set, so this
-    // monotone fixed point terminates after at most |states|*|locals| inserts.
     loop {
         let mut changed = false;
         for state in (0..facts.len()).rev() {
@@ -908,10 +774,6 @@ fn lower_block(
     states: &FxHashMap<NodeIndex, usize>,
     state_local: &RcLocal,
 ) -> Option<Block> {
-    // The CFG lifter represents a conditional jump as an empty If terminator;
-    // its real branches live on the two outgoing BlockEdges.  Refuse to
-    // reinterpret a non-empty If here because doing so could execute a nested
-    // branch twice.
     if matches!(statements.last(), Some(Statement::If(_))) {
         if edges.len() != 2 {
             return None;
@@ -939,10 +801,6 @@ fn lower_block(
     let mut lowered = Vec::with_capacity(statements.len() + 2);
     for statement in statements {
         match statement {
-            // Never print low-level protocol markers into source.  The early
-            // reachable-node guard normally handles these; retaining the
-            // match here makes the helper fail closed even if it is reused
-            // independently in the future.
             Statement::GenericForInit(_)
             | Statement::GenericForNext(_)
             | Statement::NumForInit(_)
@@ -1075,8 +933,6 @@ mod tests {
                 assert_eq!(result, state_is_cyclic_reference(state, &successors, &states),
                     "cyclic seed={seed}, state={state}");
             }
-            // Also test the rejection census without a liveness result so
-            // persistent cells cannot hide differences in the remaining proof.
             for persistent in [result.as_slice(), &[]] {
                 assert_eq!(contains_ref_capture(&function, &nodes, &facts, &successors,
                     &states, persistent, &ignored),
@@ -1145,10 +1001,6 @@ mod tests {
             cfg::block::BranchType::Unconditional,
         );
 
-        // The fallback must not pretend that a tuple assignment implements
-        // Luau's FORGPREP/FORGLOOP protocol.  Without prep-kind/AUX metadata,
-        // emitting a callable iterator would be wrong for plain tables,
-        // __iter/__call values, and path-specific exhaustion writes.
         assert!(lift(function).is_none());
     }
 
@@ -1390,9 +1242,6 @@ mod tests {
             "an incomplete child must not influence the synthetic name: {synthetic_name}"
         );
 
-        // Simulate the child worker filling its AST after the parent fallback
-        // has already been built.  The pre-naming fallback remains collision
-        // free because its control local has no user-visible spelling.
         child.lock().body.push(
             ast::Return::new(vec![Global::from("controlFlowState").into()]).into(),
         );
@@ -1631,9 +1480,6 @@ mod tests {
         );
         function.block_mut(entry).unwrap().push(nested.into());
 
-        // `If` bodies are not visible to the flat CFG liveness/capture pass.
-        // Keep the fallback certified by refusing this prestructured shape
-        // until nested-block scope effects have a dedicated analysis.
         assert!(lift(function).is_none());
     }
 
@@ -1729,12 +1575,6 @@ mod tests {
 
     #[test]
     fn refuses_ref_capture_followed_by_cross_state_write_even_when_liveness_kills_read() {
-        // The capture reads `captured` only after this state's assignment, so a
-        // plain use-before-def liveness scan would not hoist it.  A subsequent
-        // state writes the same local; after CLOSEUPVALS metadata has been
-        // discarded, either sharing or splitting that cell is possible.  The
-        // fallback must therefore reject the shape rather than silently pick
-        // one closure lifetime.
         let mut function = Function::new(0);
         let capture = function.new_block();
         let write = function.new_block();
@@ -1783,12 +1623,6 @@ mod tests {
 
     #[test]
     fn refuses_ref_capture_in_reentered_state() {
-        // The local is assigned and captured in the same state, so ordinary
-        // use-before-def liveness sees no value crossing a state boundary.
-        // A self-loop nevertheless re-enters that state on every dispatcher
-        // iteration, recreating the captured cell and changing closure
-        // behaviour.  Without preserved CLOSEUPVALS scope metadata this shape
-        // must fail closed.
         let mut function = Function::new(0);
         let state = function.new_block();
         let exit = function.new_block();
@@ -1850,11 +1684,6 @@ mod tests {
 
     #[test]
     fn refuses_ref_capture_carried_by_edge_argument() {
-        // A closure may be created by an SSA edge transfer rather than by a
-        // statement in the source block. The transferred closure still
-        // captures the local cell, and the next dispatcher state writes that
-        // local. Missing the edge expression in capture analysis would emit
-        // a fallback that recreates the cell on each iteration.
         let mut function = Function::new(0);
         let capture = function.new_block();
         let write = function.new_block();

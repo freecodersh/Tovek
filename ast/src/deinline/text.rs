@@ -1,17 +1,11 @@
-//! Text Luau folded constant string arguments into: `"FAIL: " .. name` as
-//! `"FAIL: first"`, `` `{name}: {err}` `` as `` `first: {err}` ``
-//! (`foldBinary`, `compileExprInterpString`). Each parameter is the string
-//! that stands where the helper reads it, bound like any argument.
 use super::{Bindings, MatchCtx, spreads_into_parameter, unify_rvalue};
 use crate::{BinaryOperation, Literal, MethodCall, RValue, Select};
 
-/// A part of a text: written out, or the value put there.
 enum Piece<'a> {
     Text(Vec<u8>),
     Hole(&'a RValue),
 }
 
-/// The most steps aligning one text takes.
 const STEP_LIMIT: usize = 1024;
 
 /// Unifies a concatenation or an interpolated string of the pattern with a
@@ -36,8 +30,6 @@ pub(super) fn unify(ctx: &MatchCtx, p: &RValue, c: &RValue, b: &mut Bindings) ->
     b.folded = true;
     let (mut steps, mut found) = (0, Vec::new());
     align(ctx, &pattern, &site, 0, &mut Vec::new(), &mut found, &mut steps);
-    // Where two arguments share a text more than one way, the copy does not
-    // tell them.
     let [holes] = found.as_slice() else { return Some(Err(())) };
     let values = pattern.iter().filter_map(|piece| match piece {
         Piece::Hole(value) => Some(*value),
@@ -51,15 +43,12 @@ pub(super) fn unify(ctx: &MatchCtx, p: &RValue, c: &RValue, b: &mut Bindings) ->
     Some(values.zip(holes).try_for_each(&mut unify))
 }
 
-/// What a hole of the pattern is at the site.
 #[derive(Clone)]
 enum Filled<'a> {
     Text(Vec<u8>),
     Site(&'a RValue),
 }
 
-/// The parts of `value`: a concatenation's operands, an interpolated
-/// string's text and values. A parameter already bound to a string is text.
 fn pieces<'a>(value: &'a RValue, b: &Bindings, out: &mut Vec<Piece<'a>>) -> Option<()> {
     match value {
         RValue::Literal(Literal::String(text)) => out.push(Piece::Text(text.clone())),
@@ -84,7 +73,6 @@ fn pieces<'a>(value: &'a RValue, b: &Bindings, out: &mut Vec<Piece<'a>>) -> Opti
     Some(())
 }
 
-/// The parts of `` `a{x}b` ``, which Luau compiles to `("a%*b"):format(x)`.
 fn interpolation<'a>(call: &'a MethodCall, out: &mut Vec<Piece<'a>>) -> Option<()> {
     let RValue::Literal(Literal::String(format)) = call.value.as_ref() else { return None };
     if call.method != "format" {
@@ -108,12 +96,9 @@ fn interpolation<'a>(call: &'a MethodCall, out: &mut Vec<Piece<'a>>) -> Option<(
     arguments.next().is_none().then_some(())
 }
 
-/// Each way the pattern's parts line up with the site's, from `offset` of
-/// the site's first one: at most two.
 fn align<'a>(ctx: &MatchCtx, pattern: &[Piece], site: &[Piece<'a>], offset: usize, holes: &mut Vec<Filled<'a>>, found: &mut Vec<Vec<Filled<'a>>>, steps: &mut usize) {
     *steps += 1;
     if *steps > STEP_LIMIT || found.len() > 1 {
-        // Past the limit nothing is known to be the only way.
         if *steps > STEP_LIMIT {
             found.clear();
         }
@@ -149,7 +134,6 @@ fn align<'a>(ctx: &MatchCtx, pattern: &[Piece], site: &[Piece<'a>], offset: usiz
             }
             if matches!(value, RValue::Local(local) if ctx.params.contains(local)) {
                 for end in 0..=rest.len() {
-                    // The text ends where the pattern's next one starts.
                     if matches!(pattern.first(), Some(Piece::Text(next)) if !rest[end..].starts_with(next))
                         || pattern.is_empty() && end < rest.len()
                     {
@@ -195,7 +179,6 @@ mod tests {
             Some([Some(text("a: b")), Some(site.clone().into())])
         );
         assert_eq!(solve(&both, &text("a: b 100%")), Some([Some(text("a")), Some(text("b"))]));
-        // Two ways to share the text.
         assert_eq!(solve(&both, &text("a: b: c 100%")), None);
         assert_eq!(solve(&both, &text("a, b 100%")), None);
         let concat = Binary::new(text("FAIL: "), name.clone().into(), BinaryOperation::Concat).into();

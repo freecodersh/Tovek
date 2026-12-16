@@ -1,8 +1,3 @@
-//! Frozen reference capture census and arithmetic rules for W5 tests.
-//! Exact scalar reconstruction for a named bytecode prototype. The match is
-//! evidence for an equivalent call, not proof that the source contained a call.
-//! No algebra, type-based purity assumption, or partial arithmetic evaluator.
-
 use std::cell::Cell;
 
 use rustc_hash::FxHashSet;
@@ -96,12 +91,8 @@ pub(crate) fn pattern(function: &Function) -> Option<RValue> {
     let params = function.parameters.iter().cloned().collect();
     let mut budget = MAX_NODES;
     let result = return_tree(&function.body.0, Some(&params), &mut budget, 0, &|_| false)?;
-    // Reconstruction requires an argument for every parameter. An unused
-    // parameter cannot bind from this pattern, so this is not a callable
-    // candidate and must not veto the optional loop-synthesis pass either.
     let reads = result.values_read();
     if !params.iter().all(|parameter| reads.contains(&parameter)) { return None; }
-    // At least three operators/selection nodes: a simple x * 2 is too generic.
     if operators(&result) < 3 {
         return None;
     }
@@ -144,8 +135,6 @@ fn return_tree(
             if let Some(p) = &mut extended { p.insert(local.clone()); }
             let mut result = return_tree(rest, extended.as_ref(), budget, depth + 1, captured)?;
             let destination = Statement::Return(crate::Return::new(vec![result.clone()]));
-            // A let is substituted exactly once and only at an evaluation slot
-            // it can reach. This preserves metamethod order and skipped arms.
             if !crate::evaluation_order::can_sink(&destination, local, &assign.right[0], &|read: &RcLocal| captured(read)) {
                 return None;
             }
@@ -183,9 +172,6 @@ fn return_tree(
     }
 }
 
-// A private phi/select result has one terminal scalar store per path. An empty
-// arm keeps the declaration's nil. No control/statement follows an arm store,
-// so converting it to an internal return cannot skip a later evaluation.
 fn assigned_result(stmts: &[Statement], result: &RcLocal, params: Option<&FxHashSet<RcLocal>>, budget: &mut usize, depth: usize) -> Option<RValue> {
     if depth > 8 { return None; }
     match stmts {
@@ -220,10 +206,6 @@ fn allowed(value: &RValue, params: Option<&FxHashSet<RcLocal>>, budget: &mut usi
     *budget -= 1;
     match value {
         RValue::Local(local) => params.is_none_or(|params| params.contains(local)),
-        // The formatter renders +/-pi and infinity via math globals. Moving
-        // those apparent literals into another function could change its
-        // environment lookup; they are not closed scalar syntax. NaN literals
-        // are also left out (runtime NaN values in local arguments are fine).
         RValue::Literal(Literal::Number(number)) => {
             number.is_finite() && number.abs().to_bits() != std::f64::consts::PI.to_bits()
         }
@@ -244,7 +226,7 @@ fn allowed(value: &RValue, params: Option<&FxHashSet<RcLocal>>, budget: &mut usi
                 && allowed(&expr.then_value, params, budget)
                 && allowed(&expr.else_value, params, budget)
         }
-        _ => false, // no free captures, globals, calls, constructors, indices or result packs
+        _ => false,
     }
 }
 

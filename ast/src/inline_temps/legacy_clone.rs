@@ -1,5 +1,3 @@
-//! Independent pre-transfer destination walker and clone commit for tests.
-//! Keep its traversal, guard order and origin behavior as the W7 reference.
 use super::*;
 use std::cell::Cell;
 
@@ -61,11 +59,6 @@ fn replace_first_rvalue_use(
     #[cfg(test)]
     chain_probe::record_destination_visit();
     if matches!(rvalue, RValue::Local(read) if read == local) {
-        // The caller has already proved this exact use with can_sink_with_summary.
-        // Closure construction does not execute its body: captures can commute
-        // with earlier capture reads. The older boolean barrier below cannot
-        // distinguish those reads from callbacks/writes, which the position
-        // proof still rejects. Keep the independent conditional-use refusal.
         if (!matches!(&replacement, RValue::Closure(_))
             && !can_replace_after_prior_effects(&replacement, *before_side_effects, facts))
             || (conditionally_evaluated && rvalue_evaluation_order_barrier(&replacement, facts))
@@ -79,11 +72,6 @@ fn replace_first_rvalue_use(
         return true;
     }
 
-    // A declaration initializer is evaluated unconditionally. Moving it into
-    // the right arm of `and`/`or`, or either value arm of an if-expression,
-    // must not make calls/global reads/captured-cell reads conditional. Keep the
-    // ordinary left-to-right barrier accounting, but explicitly carry whether
-    // the current subtree may be skipped.
     if let RValue::Binary(binary) = rvalue
         && matches!(
             binary.operation,
@@ -128,9 +116,6 @@ fn replace_first_rvalue_use(
             *before_side_effects = true;
         }
 
-        // At most one read exists globally for an inline candidate. Scanning
-        // the then arm first can therefore only make the else-arm check more
-        // conservative; it cannot move two copies of the initializer.
         if replace_first_rvalue_use(
             &mut if_expression.then_value,
             local,

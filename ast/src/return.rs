@@ -11,10 +11,6 @@ pub struct Return {
     pub values: Vec<RValue>,
 }
 
-/// The RETURN a statement comes from: its address counted from one, zero for
-/// a return no instruction stands for, and its first register. The compiler
-/// emits one for each `return` of the source, so two sites are two statements,
-/// in the order of their addresses. Copies of a statement share its site.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReturnSite {
     pub address: u32,
@@ -35,7 +31,6 @@ impl ReturnSite {
     }
 }
 
-// A statement is the same wherever it stands.
 impl PartialEq for ReturnSite {
     fn eq(&self, _: &Self) -> bool { true }
 }

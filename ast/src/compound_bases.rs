@@ -1,33 +1,6 @@
-//! Compound assignment through a base that must be evaluated once.
-//!
-//! `t[i].k += e` compiles to one evaluation of `t[i]`, then a read of `k`,
-//! `e`, the operator and the store. The lifter sees that register as a
-//! temporary:
-//!
-//! ```lua
-//! local v2 = textures[i]                -->  textures[i].OffsetStudsV += step
-//! v2.OffsetStudsV += step
-//! ```
-//!
-//! When a generated temporary is read by that one statement only, the compound
-//! form evaluates the same things in the same order. The expanded form
-//! `t[i].k = t[i].k + e` would evaluate `t[i]` twice, so the assignment carries
-//! [`crate::Assign::compound`] and the formatter always prints `op=`.
-//!
-//! A local base is a snapshot too when the compound form reads it once: an
-//! upvalue is loaded into a register, while a register local is used in place,
-//! so it must be one no closure can rebind while `e` runs:
-//!
-//! ```lua
-//! local v2 = counter                    -->  counter.DependentCount -= 1
-//! v2.DependentCount -= 1                     (`counter` an upvalue here)
-//! ```
-
-
 use crate::{inline_temps::Usages, BinaryOperation, Block, LValue, RValue, RcLocal, Statement, Upvalue};
 
 pub fn fold_compound_bases(block: &mut Block) {
-    // The shape is rare; count usage only when some block contains it.
     if crate::functions::any(block, has_shape) {
         let usage = crate::inline_temps::collect_usage(block);
         fold_block(block, &usage, &[]);
@@ -48,7 +21,6 @@ fn has_shape(block: &Block) -> bool {
         })
 }
 
-/// `upvalues` are those of the function `block` belongs to.
 fn fold_block(block: &mut Block, usage: &Usages, upvalues: &[Upvalue]) {
     for statement in &mut block.0 {
         let mut functions = Vec::new();
@@ -89,9 +61,6 @@ fn fold_block(block: &mut Block, usage: &Usages, upvalues: &[Upvalue]) {
     }
 }
 
-/// A generated, uncaptured temporary written once and read exactly twice,
-/// in the shape of [`shape`]. A local base must be an upvalue of the function
-/// or captured by no closure.
 fn folds(declaration: &Statement, update: &Statement, usage: &Usages, upvalues: &[Upvalue]) -> bool {
     shape(declaration, update).is_some_and(|temporary| {
         usage.get(temporary).is_some_and(|usage| usage.reads == 2 && usage.writes == 1 && !usage.captured)
@@ -107,8 +76,6 @@ fn folds(declaration: &Statement, update: &Statement, usage: &Usages, upvalues: 
     }
 }
 
-/// `local t = <index, global or local>` followed by `t.k = t.k op e` with a
-/// repeatable key, for a generated `t`.
 fn shape<'a>(declaration: &'a Statement, update: &Statement) -> Option<&'a RcLocal> {
     let (Statement::Assign(declaration), Statement::Assign(update)) = (declaration, update) else { return None };
     let ([LValue::Local(temporary)], [RValue::Index(_) | RValue::Global(_) | RValue::Local(_)]) =
@@ -192,9 +159,6 @@ mod tests {
         .into()
     }
 
-    /// A local base is read once by the compound form when it is an upvalue
-    /// (loaded into a register) or captured by no closure; a register local a
-    /// closure may rebind keeps its snapshot.
     #[test]
     fn a_local_snapshot_folds_only_where_nothing_can_rebind_the_base() {
         let step = || RValue::Global(Global::from("step"));
@@ -204,7 +168,6 @@ mod tests {
         fold_compound_bases(&mut block);
         assert_eq!(block.to_string(), "plain.Offset += step");
 
-        // Captured and rebound by `swap`, read in place by its declaring function.
         let target = RcLocal::new(Local::new(Some("target".into())));
         let swap = RcLocal::new(Local::new(Some("swap".into())));
         let temporary = RcLocal::new(Local::new(None));
@@ -216,7 +179,6 @@ mod tests {
         assert!(block.to_string().contains("local "), "{block}");
         assert!(!block.to_string().contains("target.Offset +="), "{block}");
 
-        // The same base read as an upvalue inside a closure folds.
         let inner = RcLocal::new(Local::new(None));
         let mut reader = Assign::new(vec![LValue::Local(RcLocal::new(Local::new(Some("reader".into()))))],
             vec![closure(vec![snapshot(&inner, &target), update(&inner, step())], vec![Upvalue::Ref(target.clone())])]);

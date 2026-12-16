@@ -1,4 +1,3 @@
-// Frozen pre-visitor and pre-borrowed-name reference; never delegates to the new selectors.
 use super::*;
 use crate::{Closure, Function, GenericFor, If, NumericFor, Return, Table};
 use by_address::ByAddress;
@@ -67,8 +66,6 @@ fn nested_function_collection_preserves_legacy_order_duplicates_and_shallow_bodi
     collect_nested_functions(&mut body.0, &mut actual);
     assert_eq!(actual, expected);
     assert!(actual.len() > 2, "duplicate closure occurrences remain visited");
-    // Direct collectors stop at each closure; nested bodies are processed only
-    // by their separate scope, preserving the original owner/locking boundary.
     let mut child_expected = Vec::new();
     let mut child_actual = Vec::new();
     for function in actual {

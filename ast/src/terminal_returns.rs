@@ -1,6 +1,3 @@
-//! Value-exact return reconstruction, without expression-style conditionals.
-//! Only terminal writes to unobserved inferred bindings may disappear. This is
-//! not local coalescing: parameters and compiler-recorded bindings stay intact.
 use rustc_hash::FxHashSet;
 
 use crate::{Binary, BinaryOperation, Block, LValue, Literal, RValue, RcLocal,
@@ -35,7 +32,6 @@ pub fn reconstruct_terminal_returns(block: &mut Block) {
     remove_orphan_declarations(block, &removed);
 }
 
-/// Whether some block ends in a return `rewrite_block` may start with.
 fn holds_candidate(block: &Block) -> bool {
     let mut found = (block.0.len() >= 2 && tail_local(block).is_some_and(|local| generated_result(&local)))
         || guard_kind(block).is_some();
@@ -99,18 +95,13 @@ fn visit_blocks(statement: &Statement, f: &mut impl FnMut(&mut Block)) {
 }
 
 fn eligible(local: &RcLocal, facts: &Facts) -> bool {
-    // The lifter can invoke this pass on a child function by itself. An external
-    // upvalue need not appear in any nested closure's capture list in that body.
     if !facts.declared.contains(local) || facts.captured.contains(local) || facts.parameters.contains(local) { return false; }
     generated_result(local)
 }
 
 fn generated_result(local: &RcLocal) -> bool {
     let evidence = local.0.lock();
-    // A result the source declares first is returned by name.
     if !evidence.2.is_empty() || evidence.4.parameter || evidence.4.declared_nil || evidence.4.assigned { return false; }
-    // A conditional result is a presentation role, not a recorded source name.
-    // Never merge it into a parameter; remove only its terminal, unobserved write.
     evidence.4.conditional_result || evidence.0.as_deref().is_some_and(|name|
         name == "v" || name.strip_prefix('v').is_some_and(|n|
             !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())))
@@ -128,8 +119,6 @@ fn rewrite_block(block: &mut Block, facts: &Facts, marked: &crate::functions::Ma
         });
         visit_blocks(statement, &mut |child| rewrite_block(child, facts, marked, removed, budget, depth + 1));
     }
-    // Every successful iteration removes syntax; the additional per-block cap
-    // prevents long generated chains from consuming the whole function budget.
     for _ in 0..32 {
         if *budget == 0 { break; }
         if direct_return(block, facts, removed, budget, depth) { continue; }
@@ -193,8 +182,6 @@ fn direct_return(block: &mut Block, facts: &Facts, removed: &mut FxHashSet<RcLoc
     then_changed || else_changed
 }
 
-/// Propagate a return only into branch tails. A loop, close, or any intervening
-/// statement stops propagation. Paths already returning keep their own arity.
 fn return_from_branch(block: &mut Block, local: &RcLocal, site: crate::ReturnSite, budget: &mut usize, depth: usize) -> (bool, bool) {
     if depth > MAX_DEPTH || *budget == 0 { return (false, false); }
     let Some(last) = block.0.last() else { return (false, false); };
@@ -224,8 +211,6 @@ fn one_scalar_return(block: &Block) -> Option<(&RValue, crate::ReturnSite)> {
 enum Chain { Condition, Not, And, Or, NotAnd, NotOr, LocalAnd, LocalOr }
 
 fn chain_kind(condition: &RValue, yes: &RValue, no: &RValue) -> Option<Chain> {
-    // Prefer the direct local idiom over a boolean-coercion spelling such as
-    // `not input and input`. Both are exact, but `input and false` reads better.
     let guard = match condition {
         RValue::Local(local) => Some((local, false)),
         RValue::Unary(v) if v.operation == UnaryOperation::Not => v.value.as_local().map(|local| (local, true)),
@@ -241,7 +226,6 @@ fn chain_kind(condition: &RValue, yes: &RValue, no: &RValue) -> Option<Chain> {
     }
     let is_bool = |v: &RValue, b| matches!(v, RValue::Literal(Literal::Boolean(x)) if *x == b);
     let falsy = |v: &RValue| matches!(v, RValue::Literal(Literal::Nil | Literal::Boolean(false)));
-    // `not condition and nil` hides the deliberate false/nil distinction.
     if falsy(yes) && falsy(no) { return None; }
     if is_bool(yes, false) && is_bool(no, true) { return Some(Chain::Not); }
     if is_bool(yes, false) { return Some(Chain::NotAnd); }
@@ -264,9 +248,6 @@ fn compact_chain(condition: &RValue, yes: &RValue, no: &RValue) -> bool {
             Ok(())
         }
     }
-    // Read-only, bounded preview: stop formatting at the first newline or width
-    // overflow. Leave room for return, operators and parentheses. This is a
-    // presentation refusal, never an effect/type certificate.
     write!(&mut Preview { remaining: 100 }, "{condition} {yes} {no}").is_ok()
 }
 
@@ -293,8 +274,6 @@ fn build_chain(kind: Chain, condition: RValue, yes: RValue, no: RValue) -> RValu
     }
 }
 
-/// The chain the guard ending `block` is, and whether the other value returns
-/// after it.
 fn guard_kind(block: &Block) -> Option<(Chain, bool)> {
     let len = block.0.len();
     if len == 0 { return None; }
@@ -314,7 +293,6 @@ fn guard_kind(block: &Block) -> Option<(Chain, bool)> {
         } else if !outer {
             one_scalar_return(&else_block)?
         } else { return None; };
-        // `return a and b` is one RETURN.
         if yes_site.differs(no_site) { return None; }
         let kind = chain_kind(&branch.condition, yes, no)?;
         if !compact_chain(&branch.condition, yes, no) { return None; }
@@ -330,8 +308,6 @@ fn fold_guard(block: &mut Block) -> bool {
     let Return { site, values: mut yes, .. } = take_return(&mut branch.then_block.lock());
     let mut no = outer_value.unwrap_or_else(|| take_return(&mut branch.else_block.lock())).values;
     let mut value = build_chain(kind, branch.condition, yes.remove(0), no.remove(0));
-    // `local v = a; return v and b`, `v` read nowhere else: `return a and b`,
-    // `a` still evaluated first.
     if let RValue::Binary(chain) = &mut value
         && matches!(chain.operation, BinaryOperation::And | BinaryOperation::Or)
         && let RValue::Local(head) = chain.left.as_ref()
@@ -475,7 +451,6 @@ mod tests {
         assert_eq!(block.0.len(), 1);
         assert!(parameter.0.lock().4.parameter);
         assert_ne!(parameter, result);
-        // `p and p` would return nil rather than false for nil input.
         assert_eq!(block.to_string(), "return p or false");
         assert!(!block.to_string().contains("result"));
     }

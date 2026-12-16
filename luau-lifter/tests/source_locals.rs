@@ -1,8 +1,3 @@
-//! The lines of the instructions tell a local declared above its one reader
-//! from a nested expression, and a written `return` from a jump to the end.
-//!
-//! The accompanying source was compiled with `luau-compile --binary -O2 -g1`.
-
 const BYTECODE: &[u8] = include_bytes!("fixtures/source_locals.luaubc");
 
 #[test]

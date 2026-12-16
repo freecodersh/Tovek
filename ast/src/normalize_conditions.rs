@@ -1,80 +1,3 @@
-//! Normalizes boolean / condition shapes into idiomatic, source-like Luau
-//! (proposal §10 and §2.4). Three independent, value-exact rewrites applied
-//! bottom-up over every expression in the module (a post-order rewrite walk per
-//! statement, plus a separate descent into closure bodies and nested statement
-//! blocks):
-//!
-//! ## Part A — collapse reconstructed `IfExpression` ternaries
-//!
-//! ```text
-//! if C then false else true   ->  not C            (always)
-//! if C then true  else false  ->  C                (only if C is boolean)
-//! if C then V     else false  ->  C and V          (only if C is boolean)
-//! if C then true  else V      ->  C or V           (only if C is boolean)
-//! ```
-//!
-//! The `if C then V else false` case is the §10 flagship: `return if
-//! typeof(lock) == "table" then lock.IsBlocked == true else false` becomes
-//! `return typeof(lock) == "table" and lock.IsBlocked == true`.
-//!
-//! ## Part B — value-safe `not (...)` normalization
-//!
-//! ```text
-//! not (a == b)   ->  a ~= b                         (always — comparators are boolean)
-//! not (a ~= b)   ->  a == b
-//! not (not X)    ->  X                              (only if X is boolean)
-//! not (a and b)  ->  not a or not b                 (De Morgan, gated for readability)
-//! not (a or b)   ->  not a and not b
-//! ```
-//!
-//! This realizes the other §10 flagship: `if not (typeof(p) == "table" and
-//! #p ~= 0) then` becomes `if typeof(p) ~= "table" or #p == 0 then`.
-//!
-//! ## Part C — left-reassociate same-operator `and`/`or` spines (§2.4)
-//!
-//! ```text
-//! a or (b or (c or d))   ->  ((a or b) or c) or d   (printed `a or b or c or d`)
-//! ```
-//!
-//! Luau parses `a or b or c` left-associatively, but the decompiler builds the
-//! spine right-leaning, so the formatter's right-group rule emits redundant
-//! parens (`a or (b or c)`). Rotating the maximal same-operator spine leftward
-//! drops those parens while reusing its storage. `and`/`or` are fully
-//! associative in Lua including short-circuit and side-effect order, so this is
-//! value-exact; operators are never mixed (those parens are required).
-//!
-//! ## Why this is correct (and why it does NOT use `flatten_guards::negate`)
-//!
-//! Every rewrite preserves the concrete *value*, not merely truthiness, so it is
-//! safe in value context as well as condition context:
-//!
-//! * The `and`/`or` collapses are gated on `C` being provably boolean
-//!   ([`crate::binary::is_boolean`]). With `C ∈ {true, false}`, `if C then V else
-//!   false` and `C and V` agree on both branches (the falsy branch yields the
-//!   literal `false` either way); a non-boolean `C` could make `C and V` surface
-//!   `C`'s own falsy value (e.g. `nil`) where the ternary yields `false`, so we
-//!   refuse it. `if C then false else true -> not C` needs no gate because `not`
-//!   already booleanizes.
-//! * De Morgan `not (a and b) ≡ not a or not b` is an exact Lua identity (both
-//!   sides are always boolean). We build the negated operands with literal `not`
-//!   wrapping via the recursive [`normalize_not`] — NOT via
-//!   `flatten_guards::negate`, which strips `not (not X) -> X` *unconditionally*
-//!   and would de-booleanize a non-boolean `X` in value context (`not (not 0)` is
-//!   `true`, but `0` is not). The double-`not` strip here is gated on
-//!   `is_boolean(X)` for exactly that reason.
-//! * Relational operators (`< <= > >=`) are flipped only when both operands are
-//!   proven non-NaN, because `a >= b` differs from `not (a < b)` if either side
-//!   is NaN. The opt-in `assume_no_nan` mode deliberately relaxes that gate for
-//!   source-like output when callers accept the semantic tradeoff. This pass
-//!   still avoids `reduce`/`reduce_condition`, whose unconditional flips are not
-//!   safe in the default mode, and runs before `recover_guard_continue`.
-//!
-//! Rewrites are positional (operands keep their order; `and`/`or` short-circuit
-//! exactly like the ternary), so no side-effect / evaluation-order analysis is
-//! needed. Each Part A collapse removes an `IfExpression`; Part B strips one
-//! boolean-operator level per recursion — so a single post-order pass converges
-//! with no fixpoint loop.
-
 use rustc_hash::FxHashSet;
 
 mod writes;
@@ -105,9 +28,6 @@ fn record_non_nan_assignments(
     let Statement::Assign(assign) = statement else {
         return;
     };
-    // Evaluate every RHS against the facts that existed before this parallel
-    // assignment, then publish the proven destinations together. This mirrors
-    // Luau's simultaneous-assignment semantics.
     let additions: Vec<_> = assign
         .left
         .iter()
@@ -172,23 +92,18 @@ fn normalize_with_style(block: &mut Block, assume_no_nan: bool, allow_if_express
         let mut works = works.iter();
         crate::functions::each(block, |body, _| if works.next().is_some_and(|work| work.rewrites) { normalize(body) });
     } else {
-        // One created in two places is normalized at each.
         crate::functions::marked(block, |_| true).each_inner_first(block, |body, _| normalize(body));
     }
 }
 
-/// What normalization finds in a function's own code.
 #[derive(Default)]
 struct Work {
-    /// Something to rewrite, were it only an origin to reset.
     rewrites: bool,
-    /// A negated comparison of what may be proven not to be NaN.
     asks: bool,
 }
 
 impl Work {
     fn of(body: &Block) -> Self {
-        // `value` negated, once its operands are normalized.
         fn asks(value: &RValue) -> bool {
             let operand = |value: &RValue| matches!(value, RValue::Literal(_) | RValue::Local(_) | RValue::Unary(_) | RValue::IfExpression(_));
             match value {
@@ -242,7 +157,6 @@ fn normalize_in_statement(
     facts: &NonNanFacts,
     usage: &FunctionWrites<'_>,
 ) {
-    // Closures are independent scopes, normalized on their own.
     match statement {
         Statement::If(r#if) => {
             normalize_block(&mut r#if.then_block.lock(), assume_no_nan, facts, usage);
@@ -272,18 +186,9 @@ fn normalize_in_statement(
         _ => {}
     }
 
-    // Rewrite every RValue in this statement's own expressions — including the
-    // if/while/repeat header condition (which is an rvalue of the statement) and
-    // any IfExpression/`not` nested arbitrarily deep. Post-order guarantees
-    // children are normalized before their parent, so cascades resolve in one
-    // pass.
     normalize_expression_roots(statement, assume_no_nan, facts);
 }
 
-/// Keep reassociation pending while a parent will flatten the same spine anyway.
-/// Other rewrites still run in their original postorder. At an operator boundary
-/// (or a special ternary/boolean rule), materialize the child first so that the
-/// rule sees exactly the normalized shape it saw in the original traversal.
 fn normalize_expression(
     value: &mut RValue,
     assume_no_nan: bool,
@@ -306,8 +211,6 @@ fn normalize_expression(
         {
             return Some(operation);
         }
-        // These earlier match arms do not reassociate the newly created root.
-        // Finish their children, then retain that behavior and output shape.
         if left == Some(operation) {
             finish_spine(&mut binary.left, left);
         }
@@ -345,7 +248,6 @@ fn finish_spine(value: &mut RValue, operation: Option<BinaryOperation>) {
     *value = reassociate_left(binary, operation);
 }
 
-/// Apply the single-node rewrites. Children are already normalized (post-order).
 fn normalize_node(rvalue: &mut RValue, assume_no_nan: bool, facts: &NonNanFacts) {
     match rvalue {
         RValue::IfExpression(_) => {
@@ -377,7 +279,6 @@ fn normalize_node(rvalue: &mut RValue, assume_no_nan: bool, facts: &NonNanFacts)
             };
             *rvalue = inverted_ternary(binary);
         }
-        // Part C (§2.4) — left-reassociate a same-operator `and`/`or` spine.
         RValue::Binary(binary)
             if matches!(binary.operation, BinaryOperation::And | BinaryOperation::Or) =>
         {
@@ -393,8 +294,6 @@ fn normalize_node(rvalue: &mut RValue, assume_no_nan: bool, facts: &NonNanFacts)
     normalize_comparison_order(rvalue);
 }
 
-/// `(X and true) or Y -> X or Y` is value-exact only when `X` is `true` where it
-/// is truthy. Both forms evaluate `X` first and evaluate `Y` iff `X` is falsy.
 fn is_boolean_and_true_or(binary: &Binary) -> bool {
     if binary.operation != BinaryOperation::Or {
         return false;
@@ -407,7 +306,6 @@ fn is_boolean_and_true_or(binary: &Binary) -> bool {
         && gives_true(&and.left)
 }
 
-/// Whether `value` is `true` where it is truthy.
 fn gives_true(value: &RValue) -> bool {
     is_boolean(value) || match value {
         RValue::Binary(Binary { operation: BinaryOperation::And, right, .. }) => gives_true(right),
@@ -459,27 +357,6 @@ fn inverted_ternary(binary: Binary) -> RValue {
     IfExpression::new(*not.value, *binary.right, *and.right).into()
 }
 
-/// Part C (§2.4). Flatten the maximal contiguous same-operator (`and`/`or`)
-/// spine rooted at `binary` into its operands in left-to-right evaluation order,
-/// then rebuild it LEFT-leaning: `((o0 OP o1) OP o2) OP o3 ...`.
-///
-/// Luau parses `a or b or c` left-associatively as `(a or b) or c`, but the
-/// decompiler reconstructs the spine right-leaning (`a or (b or c)`), which the
-/// formatter then prints with redundant parens (`a or (b or c)`) because its
-/// right-group rule parenthesizes a same-precedence right child. Rebuilding the
-/// spine left-leaning matches the parse and drops those parens.
-///
-/// SOUNDNESS: `and`/`or` are fully associative in Lua *including* short-circuit
-/// and side-effect order — `(a or b) or c` and `a or (b or c)` both evaluate
-/// `a`, then `b`, then `c`, yielding the identical concrete value (the first
-/// truthy operand for `or` / first falsy for `and`, else the last). This is a
-/// pure structural move: it never crosses an `and`/`or` boundary (those parens
-/// are semantically required), never compares (no NaN concern), and does not
-/// call `reduce`/`reduce_condition`. A tree-to-vine walk rotates every same-op
-/// right child, then advances left once the current right child is an operand.
-/// Each advance completes one binary and each rotation adds one binary to the
-/// left spine: O(nodes) work, with no auxiliary allocations or recursive stack.
-/// Existing operand boxes are reused, including for already normalized spines.
 fn reassociate_left(binary: Binary, operation: BinaryOperation) -> RValue {
     let mut result = RValue::Binary(binary);
     let mut cursor = &mut result;
@@ -497,15 +374,11 @@ fn reassociate_left(binary: Binary, operation: BinaryOperation) -> RValue {
             let RValue::Binary(mut child) = std::mem::replace(&mut *parent.right, Literal::Nil.into()) else {
                 unreachable!()
             };
-            // (left OP (middle OP right)) -> ((left OP middle) OP right).
-            // The emptied right box becomes the child's new left box.
             std::mem::swap(&mut parent.right, &mut child.left);
             *child.left = RValue::Binary(parent);
             *cursor = RValue::Binary(child);
         } else {
             let RValue::Binary(node) = cursor else { unreachable!() };
-            // The former flatten/fold rebuilt every logical operator. Preserve
-            // that diagnostic policy without discarding its operand storage.
             node.node_origin = Default::default();
             cursor = &mut node.left;
         }
@@ -519,17 +392,10 @@ fn reassociate_left_reference(binary: Binary, operation: BinaryOperation) -> RVa
     collect_spine(RValue::Binary(binary), operation, &mut operands);
 
     let mut iter = operands.into_iter();
-    // The spine always has at least two operands (it started as a `Binary`).
     let first = iter.next().expect("spine has at least one operand");
     iter.fold(first, |acc, next| Binary::new(acc, next, operation).into())
 }
 
-/// Append the operands of the maximal same-operator spine of `rvalue` to
-/// `operands`, in left-to-right order. Operands that are themselves a `Binary`
-/// with the SAME `operation` are recursed into (flattened); any other shape —
-/// including an `and`/`or` of the *other* operator — is pushed as a single leaf.
-/// Children were already normalized by the post-order walk, so this neither
-/// re-normalizes them nor needs a fixpoint.
 #[cfg(test)]
 fn collect_spine(rvalue: RValue, operation: BinaryOperation, operands: &mut Vec<RValue>) {
     let mut pending = vec![rvalue];
@@ -544,8 +410,6 @@ fn collect_spine(rvalue: RValue, operation: BinaryOperation, operands: &mut Vec<
     }
 }
 
-/// Part A. Collapse an owned `IfExpression`; returns the original (rebuilt) when
-/// no rule applies — e.g. `else nil`, or a non-boolean condition.
 fn collapse_if_expression(
     if_expr: IfExpression,
     assume_no_nan: bool,
@@ -566,36 +430,24 @@ fn collapse_if_expression(
     let else_true = is_bool_lit(&else_value, true);
     let else_false = is_bool_lit(&else_value, false);
 
-    // `if C then false else true` -> `not C`  (unconditional; `not` booleanizes).
     if then_false && else_true {
         return normalize_not(condition, assume_no_nan, facts);
     }
-    // `if C then true else false` -> `C`  (only when C is already boolean;
-    // checked before the `else false` rule so we emit `C`, not `C and true`).
     if then_true && else_false && is_boolean(&condition) {
         return condition;
     }
-    // `if C then V else false` -> `C and V`  (only when C is boolean).
     if else_false && is_boolean(&condition) {
         return Binary::new(condition, then_value, BinaryOperation::And).into();
     }
-    // `if C then true else V` -> `C or V`  (only when C is boolean).
     if then_true && is_boolean(&condition) {
         return Binary::new(condition, else_value, BinaryOperation::Or).into();
     }
 
-    // No rule fired: faithfully restore the ternary (covers `else nil`, a
-    // non-boolean condition, the unhandled `then nil`/`then false else V`
-    // shapes, etc.).
     IfExpression::new(condition, then_value, else_value).into()
 }
 
-/// Part B. Returns the value-exact, simplified form of `not inner`. `inner` is
-/// already normalized.
 fn normalize_not(inner: RValue, assume_no_nan: bool, facts: &NonNanFacts) -> RValue {
     match inner {
-        // not (a == b) -> a ~= b ; not (a ~= b) -> a == b. Always exact:
-        // `==`/`~=` are total booleans and exact complements (even for NaN).
         RValue::Binary(binary) if binary.operation == BinaryOperation::Equal => {
             Binary::new(*binary.left, *binary.right, BinaryOperation::NotEqual).into()
         }
@@ -614,19 +466,12 @@ fn normalize_not(inner: RValue, assume_no_nan: bool, facts: &NonNanFacts) -> RVa
             )
             .into()
         }
-        // not true -> false, not false -> true. Exact, and avoids leaving a
-        // `not true` behind when De Morgan negates a boolean-literal operand.
         RValue::Literal(Literal::Boolean(b)) => RValue::Literal(Literal::Boolean(!b)),
-        // not (not X) -> X, only when X is provably boolean (else `X` would drop
-        // the booleanization the double `not` performs).
         RValue::Unary(unary)
             if unary.operation == UnaryOperation::Not && is_boolean(&unary.value) =>
         {
             *unary.value
         }
-        // Decide each logical subtree's readability gate in one bottom-up
-        // traversal. Rechecking a leading comparator at every ancestor would
-        // make a long left-associated logical spine quadratic.
         RValue::Binary(binary)
             if matches!(binary.operation, BinaryOperation::And | BinaryOperation::Or) =>
         {
@@ -636,18 +481,10 @@ fn normalize_not(inner: RValue, assume_no_nan: bool, facts: &NonNanFacts) -> RVa
             }
             value
         }
-        // Relational comparators, plain locals/fields/calls, non-boolean `not`,
-        // literals: keep an explicit `not (...)`. Relational is deliberately
-        // never flipped (NaN-unsafe).
         other => Unary::new(other, UnaryOperation::Not).into(),
     }
 }
 
-/// Leave refused subtrees completely intact. An accepted child proves its
-/// logical parent eligible too, so it can be rewritten immediately without a
-/// separate summary map or rollback. Boolean literals fold when negated but do
-/// not independently trigger De Morgan: the legacy readability gate excludes
-/// them, unlike equality and boolean double-negation.
 fn negate_if_simplifying(value: &mut RValue, assume_no_nan: bool, facts: &NonNanFacts) -> bool {
     #[cfg(test)]
     NEGATION_GATE_VISITS.with(|visits| visits.set(visits.get() + 1));
@@ -661,8 +498,6 @@ fn negate_if_simplifying(value: &mut RValue, assume_no_nan: bool, facts: &NonNan
         if !right { negate_without_simplification(&mut binary.right); }
         binary.operation = if binary.operation == BinaryOperation::And { BinaryOperation::Or }
             else { BinaryOperation::And };
-        // The former Binary::new had no operator-root ancestry. Keep that
-        // policy while reusing both operand boxes and untouched child origins.
         binary.node_origin = Default::default();
         return true;
     }
@@ -671,8 +506,6 @@ fn negate_if_simplifying(value: &mut RValue, assume_no_nan: bool, facts: &NonNan
     true
 }
 
-/// Only the Boolean literal fold is possible after a negative readability
-/// proof. In particular, keep an entire refused logical subtree under one not.
 fn negate_without_simplification(value: &mut RValue) {
     *value = match std::mem::replace(value, Literal::Nil.into()) {
         RValue::Literal(Literal::Boolean(value)) => Literal::Boolean(!value).into(),
@@ -686,8 +519,6 @@ thread_local! { static NEGATION_GATE_VISITS: std::cell::Cell<usize> = const { st
 #[cfg(test)]
 fn normalize_not_reference(inner: RValue, assume_no_nan: bool, facts: &NonNanFacts) -> RValue {
     match inner {
-        // not (a == b) -> a ~= b ; not (a ~= b) -> a == b. Always exact:
-        // `==`/`~=` are total booleans and exact complements (even for NaN).
         RValue::Binary(binary) if binary.operation == BinaryOperation::Equal => {
             Binary::new(*binary.left, *binary.right, BinaryOperation::NotEqual).into()
         }
@@ -706,20 +537,12 @@ fn normalize_not_reference(inner: RValue, assume_no_nan: bool, facts: &NonNanFac
             )
             .into()
         }
-        // not true -> false, not false -> true. Exact, and avoids leaving a
-        // `not true` behind when De Morgan negates a boolean-literal operand.
         RValue::Literal(Literal::Boolean(b)) => RValue::Literal(Literal::Boolean(!b)),
-        // not (not X) -> X, only when X is provably boolean (else `X` would drop
-        // the booleanization the double `not` performs).
         RValue::Unary(unary)
             if unary.operation == UnaryOperation::Not && is_boolean(&unary.value) =>
         {
             *unary.value
         }
-        // De Morgan, gated on net simplification (readability only — the identity
-        // is exact regardless): `not (a and b)` -> `not a or not b`, etc. The
-        // operand negations recurse through `normalize_not_reference`, so a `not X` operand
-        // is kept value-safe (NOT stripped via `negate`).
         RValue::Binary(binary)
             if matches!(binary.operation, BinaryOperation::And | BinaryOperation::Or)
                 && (negation_simplifies(&binary.left, assume_no_nan, facts)
@@ -734,18 +557,10 @@ fn normalize_not_reference(inner: RValue, assume_no_nan: bool, facts: &NonNanFac
             let right = normalize_not_reference(*binary.right, assume_no_nan, facts);
             Binary::new(left, right, flipped).into()
         }
-        // Relational comparators, plain locals/fields/calls, non-boolean `not`,
-        // literals: keep an explicit `not (...)`. Relational is deliberately
-        // never flipped (NaN-unsafe).
         other => Unary::new(other, UnaryOperation::Not).into(),
     }
 }
 
-
-/// Readability gate for De Morgan: would negating `x` collapse it (flip a `==`,
-/// strip a boolean double-`not`) rather than just wrap it in a fresh `not`? This
-/// keeps `not (p and p.Parent)` (plain guard) untouched while expanding
-/// `not (a == 1 and b == 2)`.
 fn negation_simplifies(x: &RValue, assume_no_nan: bool, facts: &NonNanFacts) -> bool {
     #[cfg(test)]
     NEGATION_GATE_VISITS.with(|visits| visits.set(visits.get() + 1));
@@ -803,8 +618,6 @@ fn swapped_comparison(operation: BinaryOperation) -> Option<BinaryOperation> {
     })
 }
 
-/// Put a literal on the right (`5 < x` -> `x > 5`). This is an operator-level
-/// identity, including NaN behavior; it does not complement a predicate.
 fn normalize_comparison_order(value: &mut RValue) {
     let RValue::Binary(binary) = value else {
         return;
@@ -1029,9 +842,6 @@ mod tests {
         }
     }
 
-    /// Exhaustively compare concrete values over {nil, false, truthy-number} for
-    /// up to four variables. This catches truthiness-preserving but value-unsafe
-    /// rewrites (the central `and`/`or` pitfall) automatically.
     fn assert_ternary_domain_preserved(input: RValue, locals: &[RcLocal]) {
         assert!(locals.len() <= 4);
         let before = input.clone();
@@ -1061,8 +871,6 @@ mod tests {
             );
         }
     }
-
-    // ---- Part A: IfExpression collapse ----
 
     #[test]
     fn exhaustive_truth_table_for_value_sensitive_rules() {
@@ -1116,7 +924,6 @@ mod tests {
 
     #[test]
     fn comparator_then_value_else_false_becomes_and() {
-        // return if typeof(p) == "number" then p >= 1 else false
         let p = local("p");
         let cond = eq(
             Call::new(global("typeof"), vec![lv(&p)]).into(),
@@ -1131,7 +938,6 @@ mod tests {
 
     #[test]
     fn and_chain_of_comparators_else_false_becomes_and() {
-        // return if (typeof(p) == "number" and p >= 1) then p <= 6 else false
         let p = local("p");
         let cond = and(
             eq(
@@ -1149,7 +955,6 @@ mod tests {
 
     #[test]
     fn then_true_else_false_becomes_condition() {
-        // return if a == b then true else false  ->  return a == b
         let a = local("a");
         let b = local("b");
         assert_eq!(
@@ -1164,7 +969,6 @@ mod tests {
 
     #[test]
     fn then_false_else_true_becomes_not_even_for_nonboolean() {
-        // return if p then false else true  ->  return not p   (always safe)
         let p = local("p");
         assert_eq!(
             render(ret(if_expr(lv(&p), boolean(false), boolean(true)))),
@@ -1174,7 +978,6 @@ mod tests {
 
     #[test]
     fn then_false_else_true_flips_equality() {
-        // return if a == b then false else true  ->  return a ~= b
         let a = local("a");
         let b = local("b");
         assert_eq!(
@@ -1189,7 +992,6 @@ mod tests {
 
     #[test]
     fn comparator_then_true_else_value_becomes_or() {
-        // return if x ~= nil then true else v  ->  return x ~= nil or v
         let x = local("x");
         let v = local("v");
         assert_eq!(
@@ -1200,7 +1002,6 @@ mod tests {
 
     #[test]
     fn refuses_nonboolean_condition_else_false() {
-        // Mirrors BlackMarket.luau:1035. C = p._marketFrame (field, not boolean).
         let p = local("p");
         let market_frame_visible =
             RValue::Index(Index::new(field(&p, "_marketFrame"), string("Visible")));
@@ -1227,7 +1028,6 @@ mod tests {
 
     #[test]
     fn refuses_else_nil_value_context() {
-        // false vs nil are distinct values; never collapse in value context.
         let a = local("a");
         let b = local("b");
         let v = local("v");
@@ -1239,7 +1039,6 @@ mod tests {
 
     #[test]
     fn refuses_call_condition_else_false() {
-        // C = isReady() — a call result is not provably boolean.
         let v = local("v");
         let cond = Call::new(global("isReady"), vec![]).into();
         assert_eq!(
@@ -1248,11 +1047,8 @@ mod tests {
         );
     }
 
-    // ---- Part B: not-normalization / De Morgan ----
-
     #[test]
     fn demorgan_not_equality_or_flips_to_and_notequal() {
-        // not (p5 == 2 or p5 == 3)  ->  p5 ~= 2 and p5 ~= 3
         let p5 = local("p5");
         assert_eq!(
             render(ret(not(or(
@@ -1265,7 +1061,6 @@ mod tests {
 
     #[test]
     fn demorgan_not_notequal_and_flips_to_equal_or() {
-        // not (a ~= b and c ~= d)  ->  a == b or c == d
         let a = local("a");
         let b = local("b");
         let c = local("c");
@@ -1278,7 +1073,6 @@ mod tests {
 
     #[test]
     fn demorgan_flagship_typeof_table_length() {
-        // not (typeof(p) == "table" and #p ~= 0)  ->  typeof(p) ~= "table" or #p == 0
         let p = local("p");
         let typeof_table = eq(
             Call::new(global("typeof"), vec![lv(&p)]).into(),
@@ -1296,7 +1090,6 @@ mod tests {
 
     #[test]
     fn demorgan_folds_negated_boolean_literal_operand() {
-        // not (a == b and true)  ->  a ~= b or false  (no `not true` left behind)
         let a = local("a");
         let b = local("b");
         assert_eq!(
@@ -1307,7 +1100,6 @@ mod tests {
 
     #[test]
     fn not_equality_flips() {
-        // not (a == b)  ->  a ~= b
         let a = local("a");
         let b = local("b");
         assert_eq!(render(ret(not(eq(lv(&a), lv(&b))))), "return a ~= b");
@@ -1315,7 +1107,6 @@ mod tests {
 
     #[test]
     fn refuses_relational_flip_nan_safety() {
-        // not (a < b) must stay `not (a < b)`, never `a >= b` (NaN).
         let a = local("a");
         let b = local("b");
         assert_eq!(render(ret(not(lt(lv(&a), lv(&b))))), "return not (a < b)");
@@ -1479,10 +1270,6 @@ mod tests {
 
     #[test]
     fn refuses_relational_inside_disjunction() {
-        // not (stock >= 1 or stock == -1) — relational present, gate sees the
-        // `== -1` and would expand, but the `>=` operand must not be flipped.
-        // Expansion yields `not (stock >= 1) and stock ~= -1` (relational kept
-        // under an explicit `not`).
         let stock = local("stock");
         let ge = Binary::new(lv(&stock), number(1.0), BinaryOperation::GreaterThanOrEqual).into();
         let eq_neg = eq(lv(&stock), number(-1.0));
@@ -1494,7 +1281,6 @@ mod tests {
 
     #[test]
     fn leaves_plain_field_guard_unchanged() {
-        // not (p and p.Parent) — no comparator operands, gate refuses to expand.
         let p = local("p");
         assert_eq!(
             render(ret(not(and(lv(&p), field(&p, "Parent"))))),
@@ -1504,7 +1290,6 @@ mod tests {
 
     #[test]
     fn double_not_strip_only_when_boolean() {
-        // not (not (a == b))  ->  a == b   (inner is boolean -> strip is safe)
         let a = local("a");
         let b = local("b");
         assert_eq!(render(ret(not(not(eq(lv(&a), lv(&b)))))), "return a == b");
@@ -1512,18 +1297,12 @@ mod tests {
 
     #[test]
     fn double_not_kept_when_nonboolean() {
-        // not (not p) with p non-boolean must NOT strip to `p` (value-unsafe:
-        // `not (not 0)` is true, not 0). The formatter renders the kept double
-        // negation as `not not p` (no parens needed — equal unary precedence).
         let p = local("p");
         assert_eq!(render(ret(not(not(lv(&p))))), "return not not p");
     }
 
-    // ---- traversal / interaction ----
-
     #[test]
     fn collapses_inside_assignment_field() {
-        // v.IsVisible = if a == b then v2 else false
         let v = local("v");
         let a = local("a");
         let b = local("b");
@@ -1540,8 +1319,6 @@ mod tests {
 
     #[test]
     fn collapses_if_statement_condition() {
-        // if (if c == d then false else true) then return end
-        // condition collapses to `not (c == d)` -> `c ~= d`.
         let c = local("c");
         let d = local("d");
         let stmt: Statement = crate::If::new(
@@ -1567,8 +1344,6 @@ mod tests {
 
     #[test]
     fn nested_if_expression_in_arm() {
-        // if a == b then (if c == d then true else false) else false
-        //   inner collapses to `c == d`, then outer to `a == b and c == d`.
         let a = local("a");
         let b = local("b");
         let c = local("c");
@@ -1580,7 +1355,6 @@ mod tests {
 
     #[test]
     fn refuses_then_nil() {
-        // `then nil` is not a handled shape -> left verbatim.
         let a = local("a");
         let b = local("b");
         let v = local("v");
@@ -1592,7 +1366,6 @@ mod tests {
 
     #[test]
     fn refuses_then_false_else_value() {
-        // `then false else <non-true>` is not a handled shape -> left verbatim.
         let a = local("a");
         let b = local("b");
         let v = local("v");
@@ -1604,7 +1377,6 @@ mod tests {
 
     #[test]
     fn normalizes_inside_while_condition() {
-        // while not (a == b) do ... -> while a ~= b do ...
         let a = local("a");
         let b = local("b");
         let stmt: Statement = crate::While::new(
@@ -1620,8 +1392,6 @@ mod tests {
 
     #[test]
     fn normalizes_inside_for_loop_body() {
-        // for x in pairs do return if a == b then true else false end
-        //   -> body return collapses to `return a == b`.
         let a = local("a");
         let b = local("b");
         let body = vec![ret(if_expr(
@@ -1644,7 +1414,6 @@ mod tests {
         use parking_lot::Mutex;
         use triomphe::Arc;
 
-        // A closure embedded as a call argument: its body must be normalized.
         let a = local("a");
         let b = local("b");
         let function = Arc::new(Mutex::new(Function {
@@ -1669,12 +1438,8 @@ mod tests {
         );
     }
 
-    // ---- Part C: left-reassociate same-operator and/or spines (§2.4) ----
-
     #[test]
     fn reassociates_or_spine_depth3_drops_all_parens() {
-        // Decompiler builds the right-leaning spine `a or (b or (c or d))`; it must
-        // print without any parens after left-reassociation.
         let a = local("a");
         let b = local("b");
         let c = local("c");
@@ -1695,8 +1460,6 @@ mod tests {
 
     #[test]
     fn left_leaning_or_spine_is_unchanged_and_unparenthesized() {
-        // `(a or b) or c` is already left-leaning; it stays left-leaning and prints
-        // without parens (idempotence over the already-correct shape).
         let a = local("a");
         let b = local("b");
         let c = local("c");
@@ -1706,8 +1469,6 @@ mod tests {
 
     #[test]
     fn mixed_and_or_keeps_required_parens() {
-        // `a and (b or c)` mixes operators — the inner parens are semantically
-        // required and must be preserved (never merged across `and`/`or`).
         let a = local("a");
         let b = local("b");
         let c = local("c");
@@ -1719,10 +1480,6 @@ mod tests {
 
     #[test]
     fn or_of_and_groups_does_not_flatten_across_operators() {
-        // `(a and b) or (c and d)`: the top spine is `or`, whose operands are two
-        // `and` groups. Flattening must stop at each `and` (different operator).
-        // Lower-precedence `or` over higher-precedence `and` children needs no
-        // parens, so this prints flat.
         let a = local("a");
         let b = local("b");
         let c = local("c");
@@ -1735,9 +1492,6 @@ mod tests {
 
     #[test]
     fn and_spine_with_nested_or_operand_keeps_or_parens() {
-        // `a and (b and (c or d))`: the `and` spine flattens to `[a, b, (c or d)]`
-        // and rebuilds left-leaning; the `(c or d)` operand keeps its required
-        // parens because `or` binds looser than the enclosing `and`.
         let a = local("a");
         let b = local("b");
         let c = local("c");
@@ -1748,9 +1502,6 @@ mod tests {
 
     #[test]
     fn corpus_typeof_number_huge_drops_inner_parens() {
-        // return typeof(p) == "number" and (p == p and p > -math.huge) and p < math.huge
-        // The middle operand is a same-operator `and` group built right-leaning;
-        // flattening the whole `and` spine drops the inner parens.
         let p = local("p");
         let math = local("math");
         let typeof_number = eq(
@@ -1762,7 +1513,6 @@ mod tests {
         let p_gt_neg_huge = Binary::new(lv(&p), neg_huge, BinaryOperation::GreaterThan).into();
         let inner = and(p_eq_p, p_gt_neg_huge);
         let p_lt_huge = Binary::new(lv(&p), field(&math, "huge"), BinaryOperation::LessThan).into();
-        // Right-leaning as the decompiler builds it: A and (B and C).
         let spine = and(typeof_number, and(inner, p_lt_huge));
         assert_eq!(
             render(ret(spine)),
@@ -1787,10 +1537,6 @@ mod tests {
 
     #[test]
     fn reassociation_composes_with_demorgan() {
-        // not (a == b or (c == d or e == f))  -> a ~= b and c ~= d and e ~= f
-        // De Morgan distributes the `not` over the (right-leaning) `or` spine,
-        // producing a right-leaning `and` spine of negated comparators, which is
-        // then left-reassociated to print without parens.
         let a = local("a");
         let b = local("b");
         let c = local("c");
@@ -1855,12 +1601,8 @@ mod tests {
                 let facts = super::NonNanFacts {
                     locals: [locals[1].clone()].into_iter().collect(), ..Default::default()
                 };
-                // Independent construction preserves mixed cloned/uncloned
-                // tags instead of flattening them all through RValue::clone.
                 let expected = super::normalize_not_reference(expression(&mut seed.clone(), 5, &locals), assume_no_nan, &facts);
                 let actual = super::normalize_not(expression(&mut seed.clone(), 5, &locals), assume_no_nan, &facts);
-                // NaN intentionally occurs; semantic PartialEq cannot compare
-                // it to itself, so compare the complete structural debug form.
                 assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "seed {seed}, nan {assume_no_nan}");
                 let (mut expected_origins, mut actual_origins) = (Vec::new(), Vec::new());
                 origins(&expected, &mut expected_origins);
@@ -1994,8 +1736,6 @@ mod tests {
                     expression(&mut (seed + 513), 31, operation), operation);
                 binary.node_origin = node_origins::Origin::synthesized("spine_root_test");
                 let mut reference = binary.clone();
-                // Clone marks diagnostic origins. Clone both inputs identically
-                // so only the reassociation policy is under comparison.
                 binary = reference.clone();
                 reference = reference.clone();
                 let input = RValue::Binary(binary);
@@ -2030,8 +1770,6 @@ mod tests {
                     }
                     let pending = super::normalize_expression(&mut value, false, &Default::default());
                     super::finish_spine(&mut value, pending);
-                    // Consume iteratively: validate the complete canonical shape
-                    // without letting recursive formatting/drop dominate this case.
                     for i in (1..n).rev() {
                         let RValue::Binary(binary) = value else { panic!("missing spine node {i}"); };
                         assert_eq!(binary.operation, operation);

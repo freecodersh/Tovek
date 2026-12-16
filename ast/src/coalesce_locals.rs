@@ -1,13 +1,3 @@
-//! Conservative register-pressure reduction for generated source-like ASTs.
-//!
-//! SSA destruction deliberately gives every value a distinct `RcLocal`.  A
-//! large type-dispatch function can therefore contain more source locals than
-//! Luau's 255-register limit even though the original bytecode reuses those
-//! registers on mutually-exclusive branches.  This pass coalesces only
-//! unnamed, non-captured locals whose conservative lexical live ranges do not
-//! overlap.  Loop bindings and locals crossing a loop boundary remain
-//! untouched.
-
 mod pressure_scopes;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -21,9 +11,7 @@ struct Occurrence {
     loop_scope: Vec<usize>,
     read: bool,
     written: bool,
-    /// Written by a table constructor (`t = {...}`).
     builds_table: bool,
-    /// Read only as the table a store writes into (`t.k = v`).
     stores_into: bool,
 }
 
@@ -39,11 +27,6 @@ struct LocalInfo {
     loop_crossed: bool,
 }
 
-/// A representative and every local already assigned to that storage slot.
-///
-/// Checking only the representative's range is unsound: two later locals can
-/// each be disjoint from the first value while overlapping one another.  The
-/// latter pair would then be incorrectly assigned the same source variable.
 struct CoalesceGroup {
     representative: LocalInfo,
     members: Vec<LocalInfo>,
@@ -95,9 +78,6 @@ pub fn coalesce_generated_locals(block: &mut Block, protected: &FxHashSet<RcLoca
     coalesce_generated_locals_in_function(block, protected, &[], &[], Sharing::Eager);
 }
 
-/// The full occurrence collector is needed only above the source binding
-/// limit. Count exactly its local identities first, without retaining local
-/// owners, path vectors, capture sets or per-statement read/write sets.
 struct PressureCensus {
     seen: FxHashSet<u64>,
     owned: usize,
@@ -121,13 +101,8 @@ impl PressureCensus {
             {
                 return false;
             }
-            // Match collect_block's frame boundary exactly: structured
-            // blocks belong to this frame, closure bodies do not. Closure
-            // capture operands (including indexed LHSs) were read above.
             let complete = match statement {
                 Statement::If(branch) => {
-                    // The two arms may deliberately share one Arc. Release
-                    // its guard before acquiring the next arm's lock.
                     let then_complete = {
                         let block = branch.then_block.lock();
                         self.block(&block)
@@ -152,9 +127,6 @@ impl PressureCensus {
 fn pressure_within_limit(block: &Block, parameters: &[RcLocal], upvalues: &[RcLocal], limit: usize) -> bool {
     let Some(available) = limit.checked_sub(parameters.len()) else { return false; };
     let mut census = PressureCensus {
-        // Preseeding excludes both incoming upvalues and parameter identities
-        // from owned bindings; parameters.len still counts unused/duplicate
-        // parameter slots exactly as the established pressure rule does.
         seen: parameters.iter().chain(upvalues).map(RcLocal::stable_id).collect(),
         owned: 0,
         available,
@@ -175,24 +147,12 @@ thread_local! {
 /// Locals a Luau function may declare at once.
 pub const LOCAL_LIMIT: usize = 200;
 
-/// How freely locals share storage in a function over [`LOCAL_LIMIT`]. A
-/// decompile starts `Apart` and retries with the next level while the
-/// finished output still declares too many ([`declared_locals_exceed_limit`])
-/// or needs too many registers
-/// ([`crate::register_pressure::registers_exceed_limit`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Sharing {
-    /// None in a function holding inlined copies: each local a copy declares
-    /// is a local of the call the de-inliner rebuilds, gone with it.
     #[default]
     Apart,
-    /// Temporaries later passes fold into their use stay apart.
     Deferred,
-    /// Every unnamed temporary, and source locals of one name (`do local a
-    /// = ... end` repeated past the limit becomes one reassigned `a`).
     Eager,
-    /// Source locals of any names too; a slot holding several names takes
-    /// none of them (naming infers one), which no source spelled.
     AnyName,
 }
 
@@ -233,9 +193,6 @@ fn coalesce_generated_locals_in_function_ex(
     allow_branch_ancestor: bool,
 ) {
     let _phase = crate::telemetry::Span::new("GENERATED_LOCAL_COALESCE");
-    // A retry (`Eager` on) also comes when the finished output needed more
-    // registers than Luau has ([`crate::register_pressure`]): the locals
-    // then leave room for the widest statement's temporaries as well.
     let limit = match sharing {
         Sharing::Apart | Sharing::Deferred => LOCAL_LIMIT,
         _ => LOCAL_LIMIT.min(
@@ -282,10 +239,6 @@ fn coalesce_generated_locals_in_function_ex(
         if !allow_branch_ancestor {
             info.blocked |= info.loop_crossed;
         } else if !info.blocked && info.loop_crossed {
-            // Project occurrences inside nested loops to conservative
-            // read+write brackets spanning the entire outermost crossed loop
-            // at its enclosing `branch_scope`, so storage stays reserved across
-            // the whole inner loop while remaining reusable before/after it.
             let base_depth = info.loop_scope.len();
             let mut projected = Vec::with_capacity(info.occurrences.len());
             let mut seen_loops = FxHashSet::default();
@@ -315,18 +268,12 @@ fn coalesce_generated_locals_in_function_ex(
             }
             projected.sort_by_key(|o| o.position);
             info.occurrences = projected;
-            // Require a definite write dominating the crossed loop so we never
-            // carry a stale value from a prior slot occupant into an inner loop.
             if is_loop_carried(info) {
                 info.blocked = true;
             }
         }
     }
 
-    // Count declarations along a lexical scope chain, not across the entire
-    // function. Hundreds of locals in separate dispatch arms never occupy
-    // registers at the same time. Coalescing those functions needlessly makes
-    // unrelated computations share identities and hides inline helper shapes.
     let mut scope_sizes: FxHashMap<(Vec<usize>, Vec<(usize, bool)>), usize> = FxHashMap::default();
     for info in infos.values().filter(|info|
         !parameter_set.contains(&info.local) && !external_set.contains(&info.local)) {
@@ -336,13 +283,6 @@ fn coalesce_generated_locals_in_function_ex(
     }
     *scope_sizes.entry((Vec::new(), Vec::new())).or_default() += parameters.len();
     if !scope_pressure_exceeds(&scope_sizes, limit) { return; }
-
-    // Do not split branch-private identities here.  That transformation needs
-    // block/region liveness and definite-assignment facts; a local may be live
-    // into or out of a nested loop even when a shallow sibling walk cannot see
-    // the use.  Keeping the conservative interval coalescer is preferable to
-    // manufacturing fresh, uninitialised cells.  Large functions that still
-    // exceed the register limit are left for the certified fallback.
 
     let mut values = infos.into_values().collect::<Vec<_>>();
     values.sort_by_key(|info| (info.first, info.last, info.local.stable_id()));
@@ -376,11 +316,6 @@ fn scope_pressure_exceeds(sizes: &FxHashMap<ScopeKey, usize>, limit: usize) -> b
     })
 }
 
-/// Minimum eligible position over source-ordered groups. A group containing a
-/// member first used directly in its declaration scope certainly interferes
-/// until that member's last use: its first occurrence shares the scope prefix
-/// with every later candidate. Other branch-sensitive groups still undergo the
-/// unchanged all-member proof; the index only skips certified conflicts.
 #[derive(Default)]
 struct GroupAvailability {
     size: usize,
@@ -466,7 +401,6 @@ pub fn declared_locals_exceed_limit(block: &Block) -> bool {
     let mut exceeded = own_locals_exceed_limit(&block.0, 0);
     crate::functions::each_function(block, |function|
         exceeded = exceeded || own_locals_exceed_limit(&function.body.0, function.parameters.len()));
-    // Not for a function no longer in the tree.
     exceeded && scope(&block.0, 0)
 }
 
@@ -698,8 +632,6 @@ pub fn recoalesce_over_limit_functions(block: &mut Block, sharing: Sharing) {
                 upvalues.iter().chain(parameters),
             );
             *body = triomphe::Arc::try_unwrap(wrapped).unwrap().into_inner();
-            // Refill synthetic names cleared before coalescing so huge functions
-            // that exceed `refine_final_names` budgets never fall back to `UNNAMED_<hash>`.
             name_unnamed_own_locals(body, parameters, enclosing);
         }
         if own_locals_exceed_limit(&body.0, parameters.len())
@@ -909,13 +841,6 @@ fn match_const_sel_assign(stmt: &Statement, sel: &RcLocal) -> Option<i64> {
     as_exact_int(&assign.right[0])
 }
 
-/// Exact backward AST-CFG liveness and greedy graph coloring fallback, run only
-/// when a structured function still declares more than [`LOCAL_LIMIT`] locals
-/// after lexical interval coalescing. Keeps captured, parameter, enclosing,
-/// preserved, and loop-control bindings separate, routes constant selector
-/// edges inside structured state-machine `while` loops directly to their target
-/// arm, and materializes `v = nil` for any coalesced empty `local v` that is
-/// live-out so uninitialized `nil` semantics stay exact even across loops.
 fn color_over_limit_function_cfg(
     body: &mut Block,
     parameters: &[RcLocal],
@@ -1272,7 +1197,6 @@ fn color_over_limit_function_cfg(
     while changed && iters < 256 {
         changed = false;
         iters += 1;
-        // Nodes are created post-order (successors generally have lower indices).
         for nid in 0..nnodes {
             scratch_out.fill(0);
             for &succ in &builder.nodes[nid].succs {
@@ -1344,9 +1268,6 @@ fn color_over_limit_function_cfg(
         let off = nid * words;
         add_clique(&mut adj, &live_in[off..off + words]);
         if builder.nodes[nid].empty_decl_id.is_some() {
-            // Only empty declarations that are actually live-out are kept as
-            // `v = nil`; dead hoisted `local v1, v2, ...` entries are dropped
-            // and must not form a false interference clique.
             let mut any = false;
             for w in 0..words {
                 let ld = builder.nodes[nid].defs[w] & live_out[off + w];
@@ -1411,8 +1332,6 @@ fn color_over_limit_function_cfg(
         return false;
     }
 
-    // Preserve explicit `v = nil` resets for any empty `local v` that is
-    // live-out and now shares storage with another variable.
     let mut empty_decl_live: FxHashMap<usize, usize> = FxHashMap::default();
     for (nid, node) in builder.nodes.iter().enumerate() {
         if let Some(did) = node.empty_decl_id {
@@ -1533,14 +1452,11 @@ fn color_over_limit_function_cfg(
 /// blocks (`do local u = i; local function c() ... end; t[i] = c end`): each
 /// run of statements from a declaration to the last statement using what the
 /// run declares, unless the run already ends its block.
-// shortcut: runs are found by rescanning from each declaration, quadratic in
-// a block of long-lived declarations; only functions over the limit pay it.
 pub fn scope_declarations_over_limit(block: &mut Block) {
     scope_function(block, 0);
 }
 
 fn scope_function(body: &mut Block, parameters: usize) {
-    // The function's own block first; nested blocks only if that is not enough.
     if own_locals_exceed_limit(&body.0, parameters) {
         scope_runs(body, None);
         if own_locals_exceed_limit(&body.0, parameters) {
@@ -1556,7 +1472,6 @@ fn scope_function(body: &mut Block, parameters: usize) {
     });
 }
 
-/// [`declared_locals_exceed_limit`] for one function, its closures apart.
 fn own_locals_exceed_limit(statements: &[Statement], mut active: usize) -> bool {
     statements.iter().any(|statement| {
         let nested = match statement {
@@ -1576,7 +1491,6 @@ fn own_locals_exceed_limit(statements: &[Statement], mut active: usize) -> bool 
     })
 }
 
-/// Every closure of the function `body` belongs to, nested blocks included.
 fn for_each_closure(body: &mut Block, visit: &mut impl FnMut(&mut crate::Function)) {
     for statement in &mut body.0 {
         statement.traverse_rvalues(&mut |value| {
@@ -1602,8 +1516,6 @@ fn for_each_nested_block(statement: &mut Statement, visit: &mut impl FnMut(&mut 
     }
 }
 
-/// Every local `statement` reads or writes, its nested blocks included (a
-/// closure reads what it captures).
 fn for_each_reference(statement: &Statement, visit: &mut impl FnMut(&RcLocal)) {
     statement.visit_local_reads(&mut |local| { visit(local); true });
     statement.visit_local_writes(&mut |local| { visit(local); true });
@@ -1621,7 +1533,6 @@ fn for_each_reference(statement: &Statement, visit: &mut impl FnMut(&RcLocal)) {
     }
 }
 
-/// [`scope_runs`] in every block nested in `block`, closures apart.
 fn scope_nested_runs(block: &mut Block) {
     for statement in &mut block.0 {
         if let Statement::Repeat(node) = statement {
@@ -1637,8 +1548,6 @@ fn scope_nested_runs(block: &mut Block) {
     }
 }
 
-/// Wraps the runs of `block` in scopes. `trailing` reads after the block's
-/// last statement (a `repeat` condition).
 fn scope_runs(block: &mut Block, trailing: Option<&RValue>) {
     let count = block.0.len();
     let mut last_use = FxHashMap::<RcLocal, usize>::default();
@@ -1672,8 +1581,6 @@ fn scope_runs(block: &mut Block, trailing: Option<&RValue>) {
             runs.push(start..end + 1);
             index = end + 1;
         } else {
-            // A run reaching the block's end (`local M = {}` returned last)
-            // can still hold runs of its own.
             index += 1;
         }
     }
@@ -1697,7 +1604,6 @@ fn scope_runs(block: &mut Block, trailing: Option<&RValue>) {
     }
 }
 
-/// Whether control can leave `statement` for a label: a scope would hide it.
 fn jumps(statement: &Statement) -> bool {
     matches!(statement, Statement::Goto(_) | Statement::Label(_))
         || match statement {
@@ -1710,12 +1616,6 @@ fn jumps(statement: &Statement) -> bool {
         }
 }
 
-/// A temporary later passes fold into its one use, which a storage slot
-/// shared with other temporaries would forbid, leaving one local reassigned
-/// throughout (`Players = game:GetService("ReplicatedStorage")`): a value
-/// the very next statement reads (`t = game:GetService("X"); services.X =
-/// t`), or a table built by stores into it and then read once (`t = {...};
-/// t.X = x; ...; Services = t`).
 fn folds_into_its_use(info: &LocalInfo) -> bool {
     match info.occurrences.as_slice() {
         [definition, use_] if use_.position == definition.position + 1 => {
@@ -1731,7 +1631,6 @@ fn folds_into_its_use(info: &LocalInfo) -> bool {
     }
 }
 
-/// The replacements, and the slots that took locals of other names.
 fn coalesce_values(
     values: Vec<LocalInfo>,
     sharing: Sharing,
@@ -1817,19 +1716,12 @@ fn can_join_group(group: &CoalesceGroup, info: &LocalInfo, sharing: Sharing, is_
             .all(|member| !ranges_interfere(member, info) || sharing >= Sharing::Eager && hands_over(member, info))
 }
 
-/// Whether `last` is read for the last time by the statement that only writes
-/// `next` (`y2 = y + x`): Luau reads the values of an assignment before it
-/// stores any.
 fn hands_over(last: &LocalInfo, next: &LocalInfo) -> bool {
     let only = |local: &LocalInfo, writes: bool| local.occurrences.iter().filter(|occurrence| occurrence.position == next.first)
         .all(|occurrence| occurrence.written == writes && occurrence.read != writes);
     last.last == next.first && only(last, false) && only(next, true)
 }
 
-/// Capture records are reads at closure construction, but their cells can
-/// remain live after the last shallow read. Protect Copy and Ref captures and
-/// include closures in indexed assignment targets; never descend into a child
-/// function's body as though that body executed in this lexical scope.
 fn collect_statement_captures(statement: &Statement, captured: &mut FxHashSet<RcLocal>) {
     statement.traverse_rvalues_ref(&mut |value| {
         if let RValue::Closure(closure) = value {
@@ -1844,9 +1736,6 @@ fn is_unnamed(local: &RcLocal) -> bool {
     !local.preserve_binding() && local.0.0.lock().0.is_none()
 }
 
-/// The spelling a local brings to a shared storage slot: `Some(None)` for an
-/// unnamed temporary, `Some(Some(name))` from `Eager` on for a source local
-/// whose debug intervals all name it the same, `None` when it keeps its own.
 fn storage_spelling(local: &RcLocal, sharing: Sharing) -> Option<Option<String>> {
     if is_unnamed(local) {
         return Some(None);
@@ -1928,8 +1817,6 @@ fn ranges_interfere(left: &LocalInfo, right: &LocalInfo) -> bool {
         return false;
     }
     if !left.loop_scope.is_empty() && (is_loop_carried(left) || is_loop_carried(right)) {
-        // Loop-carried values can stay live across the back-edge; fall back to
-        // the conservative lexical-range overlap check on compatible branches.
         return left.occurrences.iter().any(|left_occurrence| {
             right.occurrences.iter().any(|right_occurrence| {
                 !paths_are_exclusive(&left_occurrence.branches, &right_occurrence.branches)
@@ -1940,10 +1827,6 @@ fn ranges_interfere(left: &LocalInfo, right: &LocalInfo) -> bool {
             })
         });
     }
-    // Check whether either local can be live at any occurrence of the other
-    // along a compatible (non-exclusive) branch path. Using per-path kills
-    // avoids false interference when two disjoint temporaries are duplicated
-    // into mutually-exclusive arms of an `if`/`else`.
     right
         .occurrences
         .iter()
@@ -1954,14 +1837,12 @@ fn ranges_interfere(left: &LocalInfo, right: &LocalInfo) -> bool {
             .any(|occ| live_at_occurrence(right, occ.position, &occ.branches))
 }
 
-/// `local = {...}`.
 fn builds_table(statement: &Statement, local: &RcLocal) -> bool {
     matches!(statement, Statement::Assign(assign)
         if matches!(assign.left.as_slice(), [crate::LValue::Local(written)] if written == local)
             && matches!(assign.right.as_slice(), [RValue::Table(_)]))
 }
 
-/// `local.k = v` / `local[k] = v` reading `local` nowhere else.
 fn stores_into(statement: &Statement, local: &RcLocal) -> bool {
     let Statement::Assign(assign) = statement else { return false };
     let mut base = false;
@@ -2106,12 +1987,6 @@ fn collect_block(
                 loop_spans.insert(id, (lstart, position.saturating_sub(1), branches.clone()));
             }
             Statement::Repeat(repeat_statement) => {
-                // `repeat ... until true` executes at most once (a breakable
-                // lexical block with no back-edge); pushing `branch_scope`
-                // preserves its distinct scope and prevents interior writes
-                // from acting as dominating kills across `break`, without
-                // falsely marking cross-block values loop-blocked or
-                // loop-carried.
                 if matches!(repeat_statement.condition, RValue::Literal(crate::Literal::Boolean(true))) {
                     let id = *branch_id;
                     *branch_id += 1;
@@ -2231,8 +2106,6 @@ mod tests {
         for parameter_count in [0, 1, 180, 200, 201] {
             for local_count in [0, 1, 19, 20, 21, 199, 200, 201, 205] {
                 let mut parameters: Vec<_> = (0..parameter_count).map(|_| RcLocal::default()).collect();
-                // Retain the old count of declared slots even if a hand-built
-                // parameter vector contains repeated identities.
                 if parameters.len() > 1 { parameters[1] = parameters[0].clone(); }
                 let upvalues: Vec<_> = (0..3).map(|_| RcLocal::default()).collect();
                 let locals: Vec<_> = (0..local_count).map(|_| RcLocal::default()).collect();
@@ -2446,9 +2319,6 @@ mod tests {
 
     #[test]
     fn coalesce_group_rejects_overlap_between_nonrepresentatives() {
-        // The first value is disjoint from both later values, but the later
-        // values overlap one another.  A representative-only check would
-        // incorrectly put all three in one source local.
         let representative = synthetic_info(0, 0);
         let first_later = synthetic_info(2, 10);
         let overlapping_later = synthetic_info(5, 6);
@@ -2551,7 +2421,6 @@ mod tests {
             )
             .into(),
         ];
-        // Trigger the pressure pass without changing the three-value shape.
         for _ in 0..240 {
             statements.push(
                 Assign::new(
@@ -2650,9 +2519,6 @@ mod tests {
 
     #[test]
     fn temporaries_folded_into_their_use_keep_their_identity_unless_eager() {
-        // `t = n; callback(t)` and a table built by stores then read once: a
-        // shared slot would leave one local reassigned throughout; the caller
-        // falls back to eager sharing when the finished function overflows.
         let build = || {
             let table = RcLocal::default();
             let mut block = Block(vec![
@@ -2778,8 +2644,6 @@ mod tests {
         );
         let loop_statement = NumericFor::new(
             RValue::Literal(Literal::Number(1.0)),
-            // A zero-trip loop must not be treated as a definite write before
-            // the value is consumed after the enclosing branch.
             RValue::Literal(Literal::Number(0.0)),
             RValue::Literal(Literal::Number(1.0)),
             counter,
@@ -2949,12 +2813,6 @@ mod tests {
 
     #[test]
     fn coalesces_branch_duplicated_disjoint_temporaries_across_arms() {
-        // Two arms of an `if`/`else` each define and consume 210 sequential
-        // temporaries in order, reusing the same `RcLocal` identities across
-        // both arms (as happens when a shared tail is duplicated into both
-        // arms). Global `[first, last]` intervals span both arms and overlap
-        // pairwise, yet on every compatible branch path the temporaries are
-        // strictly disjoint and should coalesce well below `LOCAL_LIMIT`.
         let temps: Vec<RcLocal> = (0..210).map(|_| RcLocal::default()).collect();
         let make_arm = |base: f64| {
             let mut stmts = Vec::with_capacity(temps.len() * 2);
@@ -3005,9 +2863,6 @@ mod tests {
 
     #[test]
     fn preserves_initial_nil_across_sibling_arm_when_read_after_branch() {
-        // `carried` is written only in the `then` arm and read after the `if`,
-        // so in the `else` arm it must preserve its initial `nil` and MUST NOT
-        // share storage with `else_tmp` written in the `else` arm.
         let carried = RcLocal::default();
         let else_tmp = RcLocal::default();
         let mut stmts = vec![
@@ -3071,9 +2926,6 @@ mod tests {
 
     #[test]
     fn scope_runs_handles_repeat_local_read_by_until_condition() {
-        // In `repeat local x = 1; local y = 2 until x`, `x`'s last_use is `count`
-        // (the trailing `until` condition past `block.0.len()`). `scope_runs` must
-        // not index `&block.0[count]` when scanning a run that reaches the condition.
         let x = RcLocal::default();
         let y = RcLocal::default();
         let mut a1 = Assign::new(

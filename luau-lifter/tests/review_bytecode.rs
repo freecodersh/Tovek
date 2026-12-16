@@ -89,7 +89,6 @@ fn ad(op: u8, a: u8, d: i16) -> u32 {
     u32::from(op) | (u32::from(a) << 8) | (u32::from(d as u16) << 16)
 }
 
-/// One prototype of a hand-built v6 module: 8 registers, no debug info.
 struct Proto {
     upvalues: u8,
     code: Vec<u32>,
@@ -97,14 +96,13 @@ struct Proto {
     children: Vec<u8>,
 }
 
-/// A v6 module whose main prototype is the last one.
 fn module(strings: &[&[u8]], protos: &[Proto]) -> Vec<u8> {
     let mut bytes = vec![6, 3, strings.len() as u8];
     for string in strings {
         bytes.push(string.len() as u8);
         bytes.extend_from_slice(string);
     }
-    bytes.push(0); // no userdata type names
+    bytes.push(0);
     bytes.push(protos.len() as u8);
     for proto in protos {
         bytes.extend([8, 0, proto.upvalues, 0, 0, 0, proto.code.len() as u8]);
@@ -117,7 +115,7 @@ fn module(strings: &[&[u8]], protos: &[Proto]) -> Vec<u8> {
         }
         bytes.push(proto.children.len() as u8);
         bytes.extend(&proto.children);
-        bytes.extend([0, 0, 0, 0]); // line defined, name, no line info, no debug info
+        bytes.extend([0, 0, 0, 0]);
     }
     bytes.push(protos.len() as u8 - 1);
     bytes
@@ -131,15 +129,11 @@ fn decompile(bytes: &[u8]) -> Result<String, String> {
     try_decompile_bytecode_with_options(bytes, 1, None, Default::default())
 }
 
-/// `t:<method>()` on a fresh table, with the method name as string constant 1.
 fn method_call(method: &[u8]) -> Vec<u8> {
     main_only(&[method], vec![abc(53, 0, 0, 0), 0, abc(20, 1, 0, 0), 0, abc(21, 1, 2, 1), abc(22, 0, 1, 0)],
         vec![vec![3, 1]])
 }
 
-/// Only `object:name(...)` compiles to NAMECALL, and no other call keeps
-/// its dispatch (`__namecall`), its one read of the object or its frame: a
-/// method no identifier names is refused.
 #[test]
 fn namecall_keys_that_are_not_identifiers_are_refused() {
     assert!(decompile(&method_call(b"Timeout")).unwrap().contains(":Timeout()"));
@@ -155,7 +149,6 @@ fn namecall_must_be_followed_by_its_call() {
     for code in [
         vec![abc(20, 1, 0, 0), 0, abc(22, 0, 1, 0)],
         vec![abc(53, 0, 0, 0), 0, abc(20, 1, 0, 0), 0, abc(21, 2, 2, 1), abc(22, 0, 1, 0)],
-        // A branch into the CALL separates it from its NAMECALL.
         vec![abc(53, 0, 0, 0), 0, ad(23, 0, 2), abc(20, 1, 0, 0), 0, abc(21, 1, 2, 1), abc(22, 0, 1, 0)],
     ] {
         let error = decompile(&main_only(&[b"Run"], code, constants())).unwrap_err();

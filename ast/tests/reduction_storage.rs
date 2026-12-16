@@ -1,5 +1,4 @@
 #![feature(box_patterns)]
-//! Pre-storage-reuse oracle with deliberate semantic corrections. No skipped or extra reduction calls.
 use ast::*;
 use by_address::ByAddress;
 use parking_lot::Mutex;
@@ -26,12 +25,9 @@ fn is_boolean(r: &RValue) -> bool {
         }) => is_boolean(left) && is_boolean(right),
         RValue::Unary(unary) if unary.operation == ast::UnaryOperation::Not => true,
         RValue::Literal(Literal::Boolean(_)) => true,
-        // strings, numbers and tables are intentionally not matched: callers run
-        // after reduce_condition, so a constant would already be folded.
         _ => false,
     }
 }
-
 
 impl LegacyReduce for RValue {
     fn legacy_reduce(self) -> RValue {
@@ -65,11 +61,8 @@ impl LegacyReduce for RValue {
     }
 }
 
-
 impl LegacyReduce for Binary {
     fn legacy_reduce(self) -> RValue {
-        // TODO: true == true, true == false, etc.
-        // really anything without side effects should be true if l == r
         match (self.left.legacy_reduce(), self.right.legacy_reduce(), self.operation) {
             (
                 RValue::Unary(Unary {
@@ -222,16 +215,8 @@ impl LegacyReduce for Binary {
                 RValue::Literal(Literal::Boolean(right)),
                 BinaryOperation::And | BinaryOperation::Or,
             ) => match self.operation {
-                // `X and true` -> X, `X or false` -> X: the literal is the
-                // identity here, so X is preserved.
                 BinaryOperation::And if right => left.legacy_reduce(),
                 BinaryOperation::Or if !right => left.legacy_reduce(),
-                // `X and false` -> false, `X or true` -> true: the literal decides
-                // the result, but X (the LEFT operand) is ALWAYS evaluated in Lua,
-                // so it may only be dropped when it is both side-effect-free and
-                // unable to raise; otherwise keep `X <op> <literal>` so X still
-                // runs. `has_side_effects()` alone misses indexing, arithmetic,
-                // and dynamic table-key errors.
                 _ if ast::is_total_pure(&left) => RValue::Literal(Literal::Boolean(right)),
                 operation => {
                     Binary::new(left, RValue::Literal(Literal::Boolean(right)), operation).into()
@@ -248,12 +233,9 @@ impl LegacyReduce for Binary {
     }
 }
 
-
 impl LegacyReduce for Unary {
     fn legacy_reduce(self) -> RValue {
-        // TODO: unnecessary clone
         let does_reduce = |r: &RValue| &r.clone().legacy_reduce_condition() != r;
-
 
         let ensure_boolean = |r| {
             if is_boolean(&r) {
@@ -284,16 +266,8 @@ impl LegacyReduce for Unary {
                 RValue::Literal(Literal::Number(-value))
             }
             (RValue::Literal(Literal::String(value)), UnaryOperation::Length) => {
-                // TODO: is this accurate w/ unicode in Luau?
                 RValue::Literal(Literal::Number(value.len() as f64))
             }
-            // NOTE (C1): `not (a < b)` is intentionally NOT rewritten to `a >= b`
-            // (and the `<=`/`>`/`>=` variants likewise). Those flips are unsound for
-            // NaN: `not (nan < 1)` is `true`, but `nan >= 1` is `false`. Ordering
-            // comparisons in normal branch conditions already arrive operand-swapped
-            // (`a >= b` ⇒ `b <= a`), which is NaN-correct, so dropping these flips only
-            // affects an explicit `not (a <rel> b)` expression — kept verbatim here.
-            // The equality flips below stay: `not (a == b)` ≡ `a ~= b` even for NaN.
             (
                 RValue::Binary(Binary {
                     left,
@@ -333,7 +307,6 @@ impl LegacyReduce for Unary {
                 }),
                 UnaryOperation::Not,
             ) if (operation == BinaryOperation::And || operation == BinaryOperation::Or)
-            // TODO: unnecessary clones
                 && (does_reduce(&Unary {
                     node_origin: Default::default(),
                     value: left.clone(),
@@ -382,18 +355,9 @@ impl LegacyReduce for Unary {
     }
 
     fn legacy_reduce_condition(self) -> RValue {
-        // Only `not` consumes a condition. __unm consumes the original value
-        // and may return any type or raise; retain value-context reduction.
         if self.operation == UnaryOperation::Negate {
             return self.legacy_reduce();
         }
-        // `#X` evaluates X as a VALUE (not a condition) and, when it succeeds,
-        // yields a number — always truthy. But it can run a `__len` metamethod,
-        // raise on a non-lengthable X (`#5`, `#nil`), and X itself may have side
-        // effects. Reduce X in value context (so a string/table stays itself) and
-        // only fold to `true` for a string or total table literal, where none of
-        // that applies; otherwise keep `#X` as the condition. A computed nil/NaN
-        // table key can raise even though `has_side_effects()` is false.
         if self.operation == UnaryOperation::Length {
             let value = self.value.legacy_reduce();
             return if ast::is_total_pure(&value)
@@ -412,7 +376,6 @@ impl LegacyReduce for Unary {
             };
         }
 
-        // TODO: unnecessary clone
         let does_reduce = |r: &RValue| &r.clone().legacy_reduce_condition() != r;
 
         match (self.value.legacy_reduce_condition(), self.operation) {
@@ -430,10 +393,6 @@ impl LegacyReduce for Unary {
             (RValue::Literal(Literal::Number(value)), UnaryOperation::Negate) => {
                 RValue::Literal(Literal::Number(-value))
             }
-            // NOTE (C1): see `reduce` above — the `not (a <rel> b)` → flipped-relation
-            // rewrites are omitted here too because they are NaN-unsound, and as a
-            // branch condition this is exactly the case that would silently change
-            // control flow. The equality flip below is NaN-safe and kept.
             (
                 RValue::Binary(Binary {
                     left,
@@ -473,7 +432,6 @@ impl LegacyReduce for Unary {
                 }),
                 UnaryOperation::Not,
             ) if (operation == BinaryOperation::And || operation == BinaryOperation::Or)
-            // TODO: unnecessary clones
                 && (does_reduce(&Unary {
                     node_origin: Default::default(),
                     value: left.clone(),
@@ -520,7 +478,6 @@ impl LegacyReduce for Unary {
     }
 }
 
-
 impl LegacyReduce for IfExpression {
     fn legacy_reduce(self) -> RValue {
         Self {
@@ -542,7 +499,6 @@ impl LegacyReduce for IfExpression {
         .into()
     }
 }
-
 
 fn run(value: RValue, condition: bool, direct: bool, legacy: bool) -> RValue {
     match (value, direct, condition, legacy) {
@@ -643,8 +599,6 @@ fn reused_operand_storage_matches_recursive_legacy_rules_and_metadata() {
     for seed in 1..=2048u64 {
         for condition in [false, true] {
             for rounds in 1..=3 {
-                // Direct struct APIs deliberately discard their root origin;
-                // RValue APIs inherit it. Both contracts must remain exact.
                 let direct = seed % 4 == 0;
                 let mut actual = expression(&mut seed.clone(), 3, &locals, &function);
                 for _ in 0..rounds { actual = run(actual, condition, direct, false); }
@@ -713,7 +667,6 @@ fn repeated_reduction_still_has_legacy_non_idempotent_steps() {
     let once = value.reduce_condition();
     assert_eq!(once.to_string(), "-1");
     assert_eq!(once.reduce_condition().to_string(), "true");
-    // Luau keeps the texts of a longer `..` chain apart, so they stay apart.
     let value: RValue = Binary::new(Literal::String(b"a".to_vec()).into(),
         Literal::String(b"b".to_vec()).into(), BinaryOperation::Concat).into();
     assert_eq!(value.reduce_condition().to_string(), "\"a\" .. \"b\"");

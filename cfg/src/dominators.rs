@@ -1,9 +1,3 @@
-//! Immediate dominators of a function CFG in dense arrays.
-//!
-//! Cooper, Harvey and Kennedy's iterative algorithm over reverse postorder.
-//! Immediate dominators are unique, so the answers equal those of
-//! `petgraph::algo::dominators::simple_fast`, without its keyed hash map.
-
 use petgraph::{
     stable_graph::{NodeIndex, StableDiGraph},
     visit::NodeIndexable,
@@ -14,15 +8,12 @@ const NONE: u32 = u32::MAX;
 
 pub struct Dominators {
     root: NodeIndex,
-    /// Immediate dominator per node index; the root is its own; `NONE` for
-    /// nodes that are unreachable from the root (or holes).
     idom: Vec<u32>,
 }
 
 impl Dominators {
     pub fn new<N, E>(graph: &StableDiGraph<N, E>, root: NodeIndex) -> Self {
         let bound = graph.node_bound();
-        // Postorder numbers of the nodes reachable from the root.
         let mut post = vec![NONE; bound];
         let mut order = Vec::new();
         let mut visited = vec![false; bound];

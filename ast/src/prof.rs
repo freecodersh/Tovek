@@ -1,5 +1,3 @@
-//! Env-gated (`MEDAL_PROF`) phase counters in nanoseconds, shared by every
-//! crate of the pipeline. Disabled counters cost one cached flag check.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 

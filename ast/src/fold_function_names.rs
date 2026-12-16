@@ -1,20 +1,3 @@
-//! The late half of the SSA inliner's function-name fold. A function whose
-//! binder only feeds the store of its own name (`local function F ... end;
-//! ...; M.F = F`) prints as `function M.F`. The SSA inliner proves that move
-//! and marks the closure ([`crate::Function::named_store_fold`]) but leaves
-//! both statements, since Luau `-O2` may have inlined every call of `F`: the
-//! statement de-inliner rebuilds those calls from the binder first. This pass
-//! makes the move for each marked binder that gained no other read, so a
-//! helper without a rebuilt call prints exactly as the SSA fold printed it.
-//!
-//! The move is the SSA inliner's own, proven there. It is checked once more
-//! on the final block: the store must still be the binder's only read, in the
-//! same block after it, and no statement in between may write a local the
-//! closure captures by value, whose value it would otherwise take at the
-//! store (`local x = 1; local function F() return x end; x = 2; M.F = F`).
-//! A capture by reference reads the cell when the function runs, which it
-//! cannot before the store.
-
 use rustc_hash::FxHashMap;
 
 use crate::{
@@ -23,7 +6,6 @@ use crate::{
 };
 
 pub fn fold_function_names(body: &mut Block) {
-    // Each marked binder, with the reads of it the module has.
     let mut reads: FxHashMap<RcLocal, usize> = FxHashMap::default();
     collect_binders(&body.0, &mut reads);
     if reads.is_empty() {
@@ -37,7 +19,6 @@ pub fn fold_function_names(body: &mut Block) {
     fold_block(&mut body.0, &reads);
 }
 
-/// `local F = function ... end` of a closure the SSA inliner marked.
 fn marked_binder(statement: &Statement) -> Option<&RcLocal> {
     let Statement::Assign(assign) = statement else { return None };
     match (assign.left.as_slice(), assign.right.as_slice()) {
@@ -50,7 +31,6 @@ fn marked_binder(statement: &Statement) -> Option<&RcLocal> {
     }
 }
 
-/// Calls `visit` on every block nested in `statement`, closure bodies aside.
 fn each_nested_block(statement: &Statement, visit: &mut impl FnMut(&[Statement])) {
     match statement {
         Statement::If(branch) => {
@@ -65,8 +45,6 @@ fn each_nested_block(statement: &Statement, visit: &mut impl FnMut(&[Statement])
     }
 }
 
-/// Calls `visit` on the body of every closure `statement` creates, at any
-/// depth of its values.
 fn each_closure_body(statement: &Statement, visit: &mut impl FnMut(&[Statement])) {
     statement.traverse_rvalues_ref(&mut |value| {
         if let RValue::Closure(closure) = value {
@@ -85,9 +63,6 @@ fn collect_binders(stmts: &[Statement], reads: &mut FxHashMap<RcLocal, usize>) {
     }
 }
 
-/// Every read of a binder in `stmts`, nested blocks and closure bodies
-/// included. A capture counts too, and again for each read in the body
-/// capturing it: any capture is a read besides the store.
 fn count_reads(stmts: &[Statement], reads: &mut FxHashMap<RcLocal, usize>) {
     for statement in stmts {
         statement.visit_local_reads(&mut |local| {
@@ -120,7 +95,6 @@ fn fold_block(stmts: &mut Vec<Statement>, reads: &FxHashMap<RcLocal, usize>) {
             }
         });
     }
-    // The moves of this block, last first so earlier indices stay valid.
     let mut moves: Vec<(usize, usize)> = Vec::new();
     for (at, statement) in stmts.iter().enumerate() {
         let Some(binder) = marked_binder(statement) else { continue };
@@ -149,8 +123,6 @@ fn fold_block(stmts: &mut Vec<Statement>, reads: &FxHashMap<RcLocal, usize>) {
             moves.push((at, store));
         }
     }
-    // Each closure goes into its store first; the declarations go after,
-    // last first, so no index moves before it is used.
     for &(at, store) in &moves {
         let Statement::Assign(declaration) = std::mem::replace(&mut stmts[at], crate::Empty {}.into()) else { unreachable!() };
         let LValue::Local(binder) = &declaration.left[0] else { unreachable!() };
@@ -176,9 +148,6 @@ fn fold_block(stmts: &mut Vec<Statement>, reads: &FxHashMap<RcLocal, usize>) {
     }
 }
 
-/// Whether `statement` builds a table holding `binder` in the field of the
-/// function's own name (`{ F = F }`): the SSA inliner's store `t.F = F`,
-/// which its table pass then wrote into the constructor of `t`.
 fn named_field_of(statement: &Statement, binder: &RcLocal) -> bool {
     let name = {
         let local = binder.0.lock();
@@ -287,7 +256,6 @@ mod tests {
             Return::new(vec![table.into()]).into(),
         ]);
         fold_function_names(&mut body);
-        // `g` sits in a field of another name: it stays a local.
         assert_eq!(body.0.len(), 2);
         let Statement::Return(ret) = &body.0[1] else { panic!() };
         let RValue::Table(table) = &ret.values[0] else { panic!() };

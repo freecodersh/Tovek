@@ -1,64 +1,36 @@
-//! Argument snapshots for call reconstruction. Local spelling and type hints
-//! cannot prove that a cell stays unchanged during a reconstructed helper body.
 use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{Block, LValue, Literal, RValue, Statement, Traverse, Upvalue};
 
 #[derive(Default)]
 pub(crate) struct CaptureSafety {
     references: FxHashSet<u64>,
-    /// Locals assigned after their declaration, anywhere in the module.
     rebound: FxHashSet<u64>,
-    /// [`Self::rebound`] by a statement: a loop variable its loop rebinds
-    /// alone is one value through each iteration, where the closures
-    /// capturing it are made and called.
     assigned: FxHashSet<u64>,
-    /// Locals a function assigns as its upvalue: only those can change
-    /// while their declaring function runs a call.
     closure_written: FxHashSet<u64>,
     captured: FxHashSet<u64>,
-    /// Globals the module assigns somewhere.
     written_globals: FxHashSet<Vec<u8>>,
-    /// The module names `getfenv` or `setfenv` (`_G.setfenv` too).
     dynamic_environment: bool,
-    /// A text reads `getfenv` or `setfenv`, whatever it is for.
     environment_text: bool,
-    /// How the module reaches `debug.info`, which reads call frames.
     frames: FrameReads,
-    /// The locals each function reads as upvalues, by its identity.
     upvalues: FxHashMap<usize, std::rc::Rc<FxHashSet<u64>>>,
-    /// Shared function bodies whose closure occurrences disagree on incoming locals.
     ambiguous_upvalues: FxHashSet<usize>,
-    /// Value captures read a snapshot, not a later value of the same SSA-coalesced local.
     copied_upvalues: FxHashMap<usize, FxHashSet<u64>>,
-    /// The walk's steps that tell when each local is written and copied, and
-    /// what they come to ([`Self::copy_timing`]).
     events: Vec<Event>,
     copy_timing: std::cell::OnceCell<FxHashMap<u64, CopyTiming>>,
-    /// Each function's closure: the function creating it, the order of that
-    /// statement, and the loops around it there ([`Self::copies_agree_at`]).
     created: FxHashMap<usize, (Option<usize>, u32, usize)>,
-    /// The order of the statement being walked, counting from the module's first.
     order: u32,
     statement_order: u32,
-    /// The loops around it in its function.
     loops: usize,
-    /// Who may run a function that assigns a cell (see [`Self::private_writers`]).
     calls: CallGraph,
     visited: FxHashSet<usize>,
     nodes: usize,
     literal_bytes: usize,
-    /// Read timing ignores literal contents and walks expression children iteratively.
     read_timing: bool,
-    /// The caller guarantees that numbers will not be respelled through libraries.
     literal_numbers: bool,
-    /// The constants out of the tree while copies are matched.
     kept_constants: std::rc::Rc<crate::deinline::kept_constants::Kept>,
     exhausted: bool,
 }
 
-/// Reads of the `debug` library, against those that only call `debug.info`
-/// or fetch another member by name: any other use lets `debug.info` run
-/// under another name.
 #[derive(Default)]
 struct FrameReads {
     library: u32,
@@ -66,62 +38,39 @@ struct FrameReads {
     info: u32,
     info_calls: u32,
     computed: bool,
-    /// Some `debug.info` call reads which frames run ([`reads_frame_identity`]).
     read: bool,
-    /// Some `debug.info` call may hand out a function (`f`), which can then
-    /// run without its name.
     functions: bool,
-    /// The calls of [`frame_scan`] loops.
     scans: FxHashSet<usize>,
-    /// The functions making such a call that one more frame below them may
-    /// change ([`reads_beyond_caller`]), by identity.
     callers: FxHashSet<usize>,
-    /// The locals naming every function that reads call frames, itself or
-    /// through another such call; `None` when one also runs otherwise.
     observers: Option<FxHashSet<u64>>,
 }
 
-/// How the module's functions reach each other, by function identity: what
-/// tells whether code other than a named call may run a function.
 #[derive(Default)]
 struct CallGraph {
-    /// The local of each read, and each call by a local's name (`f(...)`).
     reads: Vec<u64>,
     called: Vec<Called>,
     counted: std::cell::OnceCell<Counted>,
-    /// Each function's closure expressions, and the one local declarations
-    /// bind them to (`local function f`), when every one of them does.
     closures: FxHashMap<usize, u32>,
     bound: FxHashMap<usize, (u32, Option<u64>)>,
-    /// The functions assigning each cell.
     writers: FxHashMap<u64, FxHashSet<usize>>,
     private_writers: std::cell::RefCell<FxHashMap<u64, Option<std::rc::Rc<FxHashSet<u64>>>>>,
 }
 
-/// A call by a local's name, made in `owner`.
 struct Called {
     callee: u64,
     owner: Option<usize>,
-    /// The argument positions (below 64) where it passes a literal; none for
-    /// a call the de-inliners rebuilt.
     literals: u64,
 }
 
-/// What [`CallGraph`] lists, by local: few censuses are asked.
 #[derive(Default)]
 struct Counted {
-    /// Reads of each local, and those calling it by name.
     reads: FxHashMap<u64, u32>,
     callee_reads: FxHashMap<u64, u32>,
     literal_arguments: FxHashMap<u64, u64>,
-    /// The functions calling each local.
     callers: FxHashMap<u64, FxHashSet<usize>>,
-    /// The function declaring each local (`None`: the chunk). A call it
-    /// makes runs on its own activation's cells, never on another's.
     declared_in: FxHashMap<u64, Option<usize>>,
 }
 
-/// A step of the walk, for [`CaptureSafety::copy_timing`].
 enum Event {
     Declared { local: u64, owner: Option<usize>, parameter: bool },
     Written { local: u64, owner: Option<usize>, order: u32 },
@@ -132,25 +81,16 @@ enum Event {
     FunctionEnd,
 }
 
-/// How much a census traversal records: [`SHAPE`] only its size, depth and
-/// literal bounds; [`CAPTURES`] also captured locals and upvalues; [`FULL`]
-/// everything [`CaptureSafety::new`] answers.
 const SHAPE: u8 = 0;
 const CAPTURES: u8 = 1;
 const FULL: u8 = 2;
 
-/// A local's writes against the closures capturing it, within its declaring
-/// function: every copy holds its final value when no write follows a
-/// capture. A loop runs again, so in a loop the local outlives, writes count
-/// at its end and captures at its start.
 struct CopyTiming {
     owner: Option<usize>,
     loop_depth: usize,
     last_write: Option<u32>,
-    /// Every write, as the orders it may run between.
     writes: Vec<(u32, u32)>,
     first_capture: u32,
-    /// Written by another function, or a loop variable: no order holds.
     unordered: bool,
 }
 
@@ -197,9 +137,6 @@ impl CaptureSafety {
         !result.exhausted
     }
 
-    /// [`FrameReads::observers`]: from each function calling `debug.info`,
-    /// to the functions calling it by name, as long as each is only ever
-    /// called by its one name (see [`Self::private_writers`]).
     fn frame_observers(&self) -> Option<FxHashSet<u64>> {
         let calls = &self.calls;
         let mut pending: Vec<usize> = self.frames.callers.iter().copied().collect();
@@ -226,14 +163,7 @@ impl CaptureSafety {
         Some(names)
     }
 
-    /// The locals naming every function that may assign `cell`, directly or
-    /// by calling one that does, when each such function is only ever called
-    /// by that name: then nothing but a call `f(...)` of one of them changes
-    /// `cell` while an expression runs. `None` when one may run otherwise
-    /// (passed as a value, stored, returned, rebound), so any call or
-    /// metamethod might.
     fn private_writers(&self, cell: u64) -> Option<std::rc::Rc<FxHashSet<u64>>> {
-        // `debug.info(1, "f")` hands out the running function itself.
         if self.exhausted || self.frames.functions || self.call_frames_untracked() {
             return None;
         }
@@ -330,9 +260,6 @@ impl CaptureSafety {
         }))
     }
 
-    /// The order of the statement creating `function`'s closure, or the one
-    /// around it, in `timing`'s function, when it is created there once and
-    /// every closure on the way copies `local`.
     fn creation_in(&self, mut function: Option<usize>, local: u64, timing: &CopyTiming) -> Option<u32> {
         while function != timing.owner {
             let identity = function?;
@@ -372,12 +299,9 @@ impl CaptureSafety {
         })
     }
 
-    /// When each local is written and copied, in statement order (see [`Self::copies_unchanged`]).
     fn copy_timing(&self) -> &FxHashMap<u64, CopyTiming> {
         self.copy_timing.get_or_init(|| {
             let mut timings: FxHashMap<u64, CopyTiming> = FxHashMap::default();
-            // The loops around the event in its function: the loop statement's
-            // order, and the locals declared outside it that it writes.
             let mut loops: Vec<(u32, Vec<u64>)> = Vec::new();
             let mut around = Vec::new();
             for event in &self.events {
@@ -401,7 +325,6 @@ impl CaptureSafety {
                     }
                     Event::Captured { local, owner, order } => {
                         let timing = timings.entry(local).or_insert_with(CopyTiming::unordered);
-                        // A capture inside another function runs after its creator's own one.
                         if timing.owner == owner {
                             let order = loops.get(timing.loop_depth).map_or(order, |(start, _)| *start);
                             timing.first_capture = timing.first_capture.min(order);
@@ -425,7 +348,6 @@ impl CaptureSafety {
         })
     }
 
-    /// Walk a loop's body: its writes to locals declared outside it count at its end.
     fn loop_body<const FACTS: u8, const NODE_LIMIT: usize>(&mut self, statements: &[Statement], depth: usize, upvalues: &FxHashSet<u64>, owner: Option<usize>) {
         if FACTS >= FULL {
             self.events.push(Event::LoopStart(self.statement_order));
@@ -457,7 +379,6 @@ impl CaptureSafety {
         !self.exhausted && self.calls.closures.values().all(|&occurrences| occurrences == 1)
     }
 
-    /// A census that knows nothing, as one past its budget.
     #[cfg(test)]
     pub(crate) fn exhausted_for_tests() -> Self {
         Self { exhausted: true, ..Self::default() }
@@ -578,14 +499,8 @@ impl CaptureSafety {
             RValue::Literal(crate::Literal::Nil | crate::Literal::Boolean(_) | crate::Literal::String(_)) => true,
             RValue::Literal(crate::Literal::Number(n)) => self.literal_numbers || (n.is_finite()
                 && n.abs().to_bits() != std::f64::consts::PI.to_bits()),
-            // Bytecode vector constants are values, not constructor lookups.
             RValue::Literal(crate::Literal::Vector(x, y, z)) => [x, y, z].iter().all(|n| n.is_finite()),
             RValue::Literal(crate::Literal::VectorD(x, y, z)) => [x, y, z].iter().all(|n| n.is_finite()),
-            // A cell shared by reference changes only through an assignment
-            // after its declaration. One a nested closure re-captures from
-            // its parent (`LCT_UPVAL`) is a reference to a cell that, written
-            // once, never changes: each activation and loop iteration
-            // declares a fresh one.
             RValue::Local(local) => {
                 !self.exhausted
                     && !(self.references.contains(&local.stable_id()) && self.rebound.contains(&local.stable_id()))
@@ -617,15 +532,12 @@ impl CaptureSafety {
         !self.exhausted
     }
 
-    /// `upvalues`: the locals the function owning `statements` reads as
-    /// upvalues; `owner`: its identity (`None`: the chunk).
     fn block<const FACTS: u8, const NODE_LIMIT: usize>(&mut self, statements: &[Statement], depth: usize, upvalues: &FxHashSet<u64>, owner: Option<usize>) {
         if FACTS >= FULL {
             self.frames.scans.extend((0..statements.len()).filter_map(|at| frame_scan(statements, at)));
         }
         for statement in statements {
             if !self.spend::<NODE_LIMIT>(depth) { return; }
-            // Check wide containers before Traverse allocates their root list.
             let width = match statement {
                 Statement::Assign(s) => s.left.len().saturating_mul(2).saturating_add(s.right.len()),
                 Statement::Return(s) => s.values.len(),
@@ -646,7 +558,6 @@ impl CaptureSafety {
                         self.rebound.extend(node.res_locals.iter().map(crate::RcLocal::stable_id));
                     }
                     Statement::Call(call) => self.call(call, owner),
-                    // `local function f` / `local f = function`: the closure's name.
                     Statement::Assign(assign) if assign.prefix => {
                         for left in &assign.left {
                             if let LValue::Local(local) = left {
@@ -671,7 +582,6 @@ impl CaptureSafety {
                         LValue::Global(global) => {
                             self.written_globals.insert(global.0.clone());
                         }
-                        // `math.foo = f` replaces a library member.
                         LValue::Index(index) => {
                             self.dynamic_environment |= names_environment_function(&index.right);
                             let mut base = &*index.left;
@@ -685,8 +595,6 @@ impl CaptureSafety {
                         LValue::Local(local) if !assign.prefix => {
                             self.rebound.insert(local.stable_id());
                             self.assigned.insert(local.stable_id());
-                            // NEWCLOSURE stores the closure before running its
-                            // captures, so `f = function() f() end` captures the new `f`.
                             let self_capture = matches!(assign.right.as_slice(), [RValue::Closure(closure)]
                                 if assign.left.len() == 1 && closure.upvalues.iter().any(|capture|
                                     matches!(capture, Upvalue::Ref(captured) | Upvalue::Copy(captured) if captured == local)));
@@ -723,7 +631,6 @@ impl CaptureSafety {
         }
     }
 
-    /// A call by a local's name, made in `owner`.
     fn call(&mut self, call: &crate::Call, owner: Option<usize>) {
         if let RValue::Local(callee) = call.value.as_ref() {
             let literals = if call.rebuilt.is_some() { 0 } else {
@@ -761,7 +668,6 @@ impl CaptureSafety {
                 true
             });
             if self.exhausted { return; }
-            // Keep the original census order, including shared closure occurrences.
             pending[start..].reverse();
         }
     }
@@ -812,8 +718,6 @@ impl CaptureSafety {
                         if reads_beyond_caller(call) && !self.frames.scans.contains(&(call as *const crate::Call as usize)) {
                             self.frames.callers.extend(owner);
                         }
-                        // The options come last: `debug.info(level, options)`,
-                        // `debug.info(thread, level, options)`, `debug.info(f, options)`.
                         self.frames.functions |= !matches!(call.arguments.last(),
                             Some(RValue::Literal(Literal::String(options))) if !options.contains(&b'f'));
                     }
@@ -828,8 +732,6 @@ impl CaptureSafety {
         }
     }
 
-    /// Refuses a container of more than the nodes left, before its children
-    /// are listed.
     fn admits(&mut self, width: usize) -> bool {
         self.exhausted |= width > 200_000usize.saturating_sub(self.nodes);
         !self.exhausted
@@ -866,12 +768,10 @@ impl CaptureSafety {
                 if matches!(capture, Upvalue::Copy(_)) {
                     self.copied_upvalues.entry(identity).or_default().insert(local.stable_id());
                 }
-                // A cell's closure may copy it into a nested one at any later time.
                 self.events.push(Event::Captured { local: local.stable_id(), owner, order: self.statement_order });
             }
         }
         if self.visited.insert(identity) {
-            // Only the full census reads a function's upvalues (writes to them).
             let upvalues = if FACTS >= FULL { self.upvalues[&identity].clone() } else { Default::default() };
             let (loops, statement_order) = (std::mem::take(&mut self.loops), self.statement_order);
             let function = closure.function.0.lock();
@@ -890,7 +790,6 @@ impl CaptureSafety {
     }
 }
 
-/// The global `name`, or `_G.name` (`_G["name"]`).
 fn names_global(value: &RValue, name: &[u8]) -> bool {
     match value {
         RValue::Global(global) => global.0 == name,
@@ -900,13 +799,10 @@ fn names_global(value: &RValue, name: &[u8]) -> bool {
     }
 }
 
-/// `debug`, or `_G.debug`.
 fn is_debug_library(value: &RValue) -> bool {
     names_global(value, b"debug")
 }
 
-/// For `debug.<name>`, `Some(Some(name))`; for a computed member of
-/// `debug`, `Some(None)`; anything else `None`.
 fn debug_member(value: &RValue) -> Option<Option<&[u8]>> {
     let RValue::Index(index) = value else { return None };
     if !is_debug_library(&index.left) {
@@ -925,12 +821,6 @@ pub(crate) fn names_environment_function(value: &RValue) -> bool {
         if matches!(name.as_slice(), b"getfenv" | b"setfenv"))
 }
 
-/// Whether a `debug.info` call reads which frames run. One frame more, a
-/// helper's, changes no answer of `debug.info(1, "s"/"l")`: the running
-/// function stays in this script (`s`), and no decompiled line keeps its
-/// number anyway (`l`). A function (`f`), name (`n`) or arity (`a`), or a
-/// caller (level 2 or deeper, which may be in another script), may name
-/// another frame.
 fn reads_frame_identity(call: &crate::Call) -> bool {
     !matches!(call.arguments.as_slice(), [
         RValue::Literal(Literal::Number(level)),
@@ -938,12 +828,6 @@ fn reads_frame_identity(call: &crate::Call) -> bool {
     ] if *level == 1.0 && options.iter().all(|option| matches!(option, b's' | b'l')))
 }
 
-/// Whether a `debug.info` call in a function that code in a helper calls may
-/// see the frame the helper adds, or one it shifts. The function's own frame
-/// (level 1) stays; its caller (level 2) becomes the helper, in the same
-/// script (`s`) and on no line the output keeps anyway (`l`). Its name (`n`),
-/// identity (`f`) or arity (`a`), or a frame above (level 3 or deeper), may
-/// change.
 fn reads_beyond_caller(call: &crate::Call) -> bool {
     !matches!(call.arguments.as_slice(), [
         RValue::Literal(Literal::Number(level)),
@@ -951,10 +835,6 @@ fn reads_beyond_caller(call: &crate::Call) -> bool {
     ] if *level == 1.0 || (*level == 2.0 && options.iter().all(|option| matches!(option, b's' | b'l'))))
 }
 
-/// The call of `repeat level += 1 until debug.info(level, "s") ~=
-/// debug.info(1, "s")`, where `level` only tells `error` the frame to blame:
-/// the first one of another script. A frame a helper adds is this script's,
-/// so the loop passes it and finds the same frame.
 fn frame_scan(statements: &[Statement], at: usize) -> Option<usize> {
     let block = match &statements[at] {
         Statement::Repeat(scan) => &scan.block,
@@ -990,7 +870,6 @@ fn frame_scan(statements: &[Statement], at: usize) -> Option<usize> {
     let blames = |statement: &Statement| matches!(statement, Statement::Call(call)
         if matches!(call.value.as_ref(), RValue::Global(crate::Global(name)) if name == b"error")
             && matches!(call.arguments.as_slice(), [message, blamed] if reads(blamed) && !crate::LocalRw::values_read(message).contains(&level)));
-    // `if warn then error(msg, level) else print(msg) end` blames it too.
     fn only_blames(statement: &Statement, level: &crate::RcLocal, blames: &dyn Fn(&Statement) -> bool) -> bool {
         blames(statement)
             || crate::deinline::count_local_reads(std::slice::from_ref(statement), level) == 0
@@ -1006,14 +885,6 @@ fn frame_scan(statements: &[Statement], at: usize) -> Option<usize> {
     .then(|| call(&test.left, &reads))?
 }
 
-/// Whether `value` calls `debug.info` reading which frames run, or
-/// `debug.traceback`, which lists them, closure bodies aside: a helper taking
-/// a trace itself lists one more frame once its copies are calls. Unlike a
-/// `debug.info` call, a trace taken elsewhere (in a function the code calls,
-/// in an error handler, `xpcall(f, debug.traceback)`) marks nothing for the
-/// module: it is the diagnostic of an error, like the position `error`
-/// prefixes, and tracking its callers closed every Promise library, whose
-/// error handler (an anonymous closure) takes one.
 fn calls_debug_info(value: &RValue) -> bool {
     match value {
         RValue::Closure(_) => false,
@@ -1027,7 +898,6 @@ fn calls_debug_info(value: &RValue) -> bool {
     }
 }
 
-/// Whether `value` calls one of `names` (`f(...)`), closure bodies aside.
 fn calls_any(value: &RValue, names: &FxHashSet<u64>) -> bool {
     match value {
         RValue::Closure(_) => return false,
@@ -1041,7 +911,6 @@ fn calls_any(value: &RValue, names: &FxHashSet<u64>) -> bool {
     !value.visit_rvalues(&mut |child| !calls_any(child, names))
 }
 
-/// The root global of an import path (up to three names) and its field count.
 fn import_root(value: &RValue) -> Option<(&[u8], usize)> {
     fn root(value: &RValue, depth: usize) -> Option<(&[u8], usize)> {
         match value {
@@ -1055,12 +924,6 @@ fn import_root(value: &RValue) -> Option<(&[u8], usize)> {
     root(value, 0)
 }
 
-/// Classify builtin/library names (`print`, `math.max`, `Enum.KeyCode.E`);
-/// an external environment can still make their lookup observable.
-/// A builtin global or a member of a fixed library table (`print`,
-/// `math.max`): GETIMPORT reads it without raising. A member's own field
-/// may not exist (`math.abs.missing` indexes a function), and `Enum`
-/// raises for a name it lacks (`Enum.KeyCode.E` included).
 fn import_cannot_raise(value: &RValue) -> bool {
     import_root(value).is_some_and(|(name, fields)| match fields {
         0 => builtin_global(name),
@@ -1073,9 +936,6 @@ pub fn library_import(value: &RValue) -> bool {
     import_root(value).is_some_and(|(name, fields)| if fields == 0 { builtin_global(name) } else { fixed_library(name) })
 }
 
-/// What a chunk's bytecode shows about its globals, for passes that run
-/// before an AST census ([`CaptureSafety`]) exists. The default knows of no
-/// assignment and no environment change.
 #[derive(Clone, Debug, Default)]
 pub struct ChunkGlobals {
     /// The chunk names `getfenv` or `setfenv`: a function may get globals of
@@ -1113,7 +973,6 @@ impl ChunkGlobals {
     }
 }
 
-/// Names of globals Luau and Roblox provide.
 fn builtin_global(name: &[u8]) -> bool {
     fixed_library(name)
         || matches!(
@@ -1127,7 +986,6 @@ fn builtin_global(name: &[u8]) -> bool {
         )
 }
 
-/// Names commonly used for library tables.
 fn fixed_library(name: &[u8]) -> bool {
     matches!(
         name,
@@ -1147,10 +1005,6 @@ pub(crate) struct SearchBudget {
     remaining: std::cell::Cell<usize>,
     exhausted: std::cell::Cell<bool>,
 }
-/// Node units one module's de-inline search may spend. The largest real
-/// module (GardenVisualRegistry, 2,300 lines, 60 helpers) spends about 23M
-/// with the value-site result modes and discard variants; past the budget
-/// every remaining site is refused, so it bounds pathological inputs only.
 const SEARCH_BUDGET: usize = 32_000_000;
 
 impl Default for SearchBudget {
@@ -1185,11 +1039,9 @@ mod tests {
         for value in [math(), max(), print()] {
             assert!(facts.unchanged_by_calls(&value));
         }
-        // A script table or global may run __index or be set by another chunk.
         let shared = RValue::from(crate::Index::new(crate::Global::from("Shared").into(), Literal::String(b"max".to_vec()).into()));
         assert!(!facts.unchanged_by_calls(&shared));
         assert!(!facts.unchanged_by_calls(&crate::Global::from("handler").into()));
-        // `math.max = f` anywhere in the module replaces the member.
         let write = crate::Assign::new(vec![LValue::Index(crate::Index::new(math(), Literal::String(b"max".to_vec()).into()))],
             vec![Literal::Nil.into()]);
         assert!(!CaptureSafety::new(&Block(vec![write.into()])).unchanged_by_calls(&max()));
@@ -1212,9 +1064,6 @@ mod tests {
             let body = Block(vec![capture(copies_first), capture(!copies_first), write.clone().into()]);
             assert!(!CaptureSafety::new(&body).copies_unchanged(identity));
         }
-        // A loop variable only its loop rebinds is one value through each
-        // iteration, where its closures are made and called; one the body
-        // assigns is not.
         let for_loops = |body: Block| {
             let numeric = crate::NumericFor::new(Literal::Number(1.0).into(), Literal::Number(3.0).into(),
                 Literal::Number(1.0).into(), cell.clone(), body.clone());
@@ -1246,16 +1095,12 @@ mod tests {
         let write = || Statement::from(crate::Assign::new(vec![cell.clone().into()], vec![Literal::Number(2.0).into()]));
         let in_loop = |body| Statement::from(crate::While::new(Literal::Boolean(true).into(), Block(body)));
         let unchanged = |body| CaptureSafety::new(&Block(body)).copies_unchanged(identity);
-        // `local x = 1; x = 2; f = function() x end`: every copy sees 2.
         assert!(unchanged(vec![declare.clone(), write(), copy()]));
         assert!(!unchanged(vec![declare.clone(), copy(), write()]));
-        // A later iteration writes after this one's copy, unless the loop declares the local.
         assert!(!unchanged(vec![declare.clone(), in_loop(vec![write(), copy()])]));
         assert!(unchanged(vec![in_loop(vec![declare.clone(), write(), copy()])]));
         assert!(unchanged(vec![declare.clone(), in_loop(vec![write()]), copy()]));
-        // A cell's closure may copy it into a nested closure while it runs.
         assert!(!unchanged(vec![declare.clone(), capture(Upvalue::Ref(cell.clone())), write(), copy()]));
-        // `f = function() f() end` captures the closure it stores.
         let store_self = Statement::from(crate::Assign::new(vec![cell.clone().into()], vec![closure(Upvalue::Copy(cell.clone()))]));
         assert!(unchanged(vec![declare.clone(), store_self.clone()]));
         assert!(!unchanged(vec![declare, copy(), store_self]));
@@ -1308,8 +1153,6 @@ mod tests {
         for count in [0, 1, 2047, 2048, 2049, 4096] {
             check(&Block(vec![Statement::Empty(crate::Empty {}); count]));
         }
-        // Width is a conservative allocation guard, not the node count: local
-        // assignment destinations are not values visited by this census.
         check(&Block(vec![crate::Assign::new(
             (0..2048).map(|_| crate::RcLocal::default().into()).collect(), vec![]).into()]));
         for bytes in [8 * 1024 * 1024, 8 * 1024 * 1024 + 1] {
@@ -1329,8 +1172,6 @@ mod tests {
             }))),
             upvalues: vec![Upvalue::Copy(local.clone()), Upvalue::Ref(local)],
         };
-        // Each occurrence charges its captures; the shared function body is
-        // visited only once, including when reached through an LHS operand.
         check(&Block(vec![crate::Assign::new(
             vec![crate::Index::new(closure.clone().into(), Literal::Nil.into()).into()],
             vec![closure.clone().into(), closure.into()],
@@ -1361,7 +1202,6 @@ mod tests {
             Block(vec![crate::Assign::new(vec![locals[3].clone().into()], vec![outer.clone().into()]).into()]),
             Block(vec![crate::Return::new(vec![outer.clone().into(), outer.into()]).into()]),
         ];
-        // Past the node budget both censuses know nothing.
         bodies.push(Block(vec![Statement::Empty(crate::Empty {}); 200_001]));
         for body in &bodies {
             let full = CaptureSafety::new(body);
@@ -1412,7 +1252,6 @@ mod tests {
             assert!(safety.complete());
             assert!(safety.upvalue_of(&cell, Some(identity)));
         }
-        // Break the deliberately cyclic fixture's Arc ownership after checking the visited set.
         closure.function.lock().body.0.pop();
     }
 
@@ -1441,7 +1280,6 @@ mod tests {
                 assert_eq!(safety.complete(), count == 199_999);
             }
         }
-        // A tiny instance of the same node bound also limits pending children.
         let value = crate::Table::new(vec![(None, Literal::Nil.into()); 4]);
         let body = Block(vec![crate::Return::new(vec![value.into()]).into()]);
         let mut safety = CaptureSafety { read_timing: true, ..Default::default() };
@@ -1484,9 +1322,6 @@ mod tests {
         assert!(CaptureSafety::writes_for_read_timing(&huge).complete());
     }
 
-    /// `local total; local function bump() total += 1 end`: while `bump` is
-    /// only called by name, nothing but `bump()` changes `total`; once it is
-    /// passed as a value, any call or metamethod might.
     #[test]
     fn only_calls_of_named_writers_change_a_cell_until_one_escapes() {
         let (total, bump, object) = (crate::RcLocal::default(), crate::RcLocal::default(), crate::RcLocal::default());
@@ -1531,9 +1366,6 @@ mod tests {
             vec![crate::Literal::Number(1.0).into()]).into()));
     }
 
-    /// A reference capture changes a cell only if something assigns it after
-    /// its declaration; a nested closure's re-capture of a parent upvalue is
-    /// such a reference to a cell written once.
     #[test]
     fn a_reference_capture_of_a_once_written_cell_is_stable() {
         let (once, rebound) = (crate::RcLocal::default(), crate::RcLocal::default());
@@ -1566,8 +1398,6 @@ mod tests {
         CaptureSafety::new(&Block(values.into_iter().map(|value| crate::Return::new(vec![value]).into()).collect()))
     }
 
-    /// `setfenv` reached through `_G` changes the environment as much as the
-    /// bare global does.
     #[test]
     fn environment_functions_count_however_they_are_named() {
         assert!(!census(vec![global("print")]).dynamic_environment());
@@ -1576,10 +1406,6 @@ mod tests {
         assert!(census(vec![member(global("_G"), "getfenv")]).dynamic_environment());
     }
 
-    /// A direct `debug.info(...)` call reads frames; any other use of the
-    /// library may call it under another name. Code calling
-    /// `debug.traceback(...)` itself reads frames too, but marks nothing for
-    /// the module.
     #[test]
     fn debug_info_is_tracked_by_its_calls() {
         let call = |callee: RValue| -> RValue { crate::Call::new(callee, vec![]).into() };
@@ -1603,8 +1429,6 @@ mod tests {
         }
     }
 
-    /// `level` blames the first frame of another script; printed, it counts
-    /// this one's.
     #[test]
     fn a_frame_scan_finds_one_frame_whatever_this_script_adds() {
         let level = crate::RcLocal::default();
@@ -1629,9 +1453,6 @@ mod tests {
         assert!(CaptureSafety::new(&body("print")).call_frames_untracked());
     }
 
-    /// One frame more keeps the running function's source and moves no
-    /// line that survives anyway; a caller's (level 2) may be in another
-    /// script, and only `f` hands out a function.
     #[test]
     fn debug_info_levels_and_options() {
         let info = |arguments: Vec<RValue>| -> RValue {
@@ -1647,10 +1468,6 @@ mod tests {
         assert!(census(vec![info(vec![number(1.0), global("options")])]).frames.functions);
     }
 
-    /// `function Text:Render() local source = debug.info(2, "s") end`: called
-    /// from a helper, the method sees the helper, in the same script, where it
-    /// saw the helper's caller; its callers need no tracking, so a method may
-    /// read it. Its caller's name, or the frame above, still may change.
     #[test]
     fn a_method_reading_its_callers_source_keeps_the_module_open() {
         let info = |arguments: Vec<RValue>| -> RValue {
@@ -1678,9 +1495,6 @@ mod tests {
         assert!(CaptureSafety::new(&method(info(vec![global("level"), string("s")]))).call_frames_untracked());
     }
 
-    /// `error(message, level)`, at any level, reads no frame: the level only
-    /// picks the position prefixed to a string message, which a decompile
-    /// does not keep. `error` passed on as a value is no frame read either.
     #[test]
     fn error_levels_read_no_frames() {
         let number = |n: f64| RValue::Literal(Literal::Number(n));

@@ -1,5 +1,3 @@
-//! Presentation constraints chosen while values are still SSA definitions.
-//! No graph, evaluation order, capture group or close proof is changed here.
 use ast::{LocalRw, RcLocal, Statement};
 use rustc_hash::FxHashSet;
 
@@ -12,7 +10,6 @@ pub fn preserve_conditional_results(function: &Function, captured: &FxHashSet<Rc
     if function.graph().node_count() > 512 { return; }
     let locals = function.blocks().flat_map(|(_, block)| block.iter().flat_map(|s| s.values()))
         .collect::<std::collections::BTreeSet<_>>();
-    // Splitting can increase register pressure; retain headroom for the emitter.
     if locals.len() > 160 { return; }
     let (results, dropped) = crate::provenance::select_results(function, "binding_preservation");
     if dropped != 0 { return; }
@@ -36,15 +33,10 @@ pub fn preserve_conditional_results(function: &Function, captured: &FxHashSet<Rc
             .find(|p| p.stable_id() == result.binding) else { continue; };
         if captured.contains(parameter) || parameter.has_source_binding()
             || parameter.0.lock().4.parameter { continue; }
-        // SSA identity makes observations in later dominated blocks refer to
-        // this definition. A lone return or plain reassignment is insufficient.
         let (reads, returned) = observations.get(&parameter.stable_id()).copied().unwrap_or_default();
         if reads >= 2 && returned {
             let mut local = parameter.0.lock();
             local.4.conditional_result = true;
-            // Normalizing one optional argument (e.g. index = #items) keeps
-            // that argument's role. A new selected role is justified when
-            // choosing between two distinct incoming parameter identities.
             local.4.separate_from_parameter = [result.then_value, result.else_value].iter()
                 .all(|id| function.parameters.iter().any(|p| p.stable_id() == *id));
         }

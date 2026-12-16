@@ -1,8 +1,3 @@
-//! The paths Luau's compiler calls builtins by (`Compiler/src/Builtins.cpp`),
-//! by builtin id. A FASTCALL runs the builtin of its id; the call after it,
-//! which runs instead when the environment is not the standard one, names the
-//! builtin by one of these paths.
-
 /// Whether some call takes all results of a builtin that gives one: at -O2
 /// Luau takes that one.
 pub(crate) fn spreads_one_result(chunk: &crate::deserializer::chunk::Chunk) -> bool {

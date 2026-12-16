@@ -1,7 +1,3 @@
-//! Synthesize a finite numeric loop from an exact ordered accumulation.
-//! This is equivalence-based presentation, not evidence of a unique source loop.
-
-
 use crate::inline_temps::{collect_closures_in_statement, collect_usage, Usages};
 use crate::{
     Assign, Binary, BinaryOperation, Block, Comment, LValue, Literal, Local, NumericFor, RValue,
@@ -28,9 +24,6 @@ struct Candidate {
 }
 
 pub fn reroll_arithmetic(body: &mut Block) {
-    // The later arithmetic de-inliner has stronger source evidence: retain its
-    // patterns and their possible sites instead of hiding them inside loops.
-    // A module-wide shape veto deliberately over-refuses outside lexical scope.
     let mut protected = [false; MAX_ITERATIONS + 1];
     crate::deinline::each_closure_decl(&body.0, &mut |_, function| {
         if let Some(pattern) = crate::expr_deinline::arithmetic::pattern(&function.lock()) {
@@ -243,8 +236,6 @@ fn candidate(stmts: &[Statement], usage: &Usages) -> Option<Candidate> {
     if locals.contains(&&matched_term.value) {
         return None;
     }
-    // Do not erase intentionally distinct source names. Unrolled updates of one
-    // debug binding share its spelling; absent names supply no stronger evidence.
     let final_names: Vec<String> = previous.0.lock().2.iter().map(|b| b.name.clone()).collect();
     for local in &locals[..locals.len() - 1] {
         let names = &local.0.lock().2;

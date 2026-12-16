@@ -1,6 +1,3 @@
-//! Sources are semantic-roundtrip fixtures, pinned with Luau c2ec0d4e5ca50796ba174a7565298f59aa572268.
-//! Compile with --binary --fflags=false and the O/g profile in each filename.
-
 fn decompile(bytes: &[u8]) -> String {
     luau_lifter::try_decompile_bytecode_with_options(bytes, 1, None, Default::default())
         .expect("final-AST presentation fixture decompiles")

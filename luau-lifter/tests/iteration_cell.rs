@@ -1,11 +1,3 @@
-//! CLOSEUPVALS provenance must reach the source-structuring decision.
-//!
-//! The accompanying source was compiled with Luau c2ec0d4:
-//! `luau-compile --binary -O0 -g0 --fflags=false iteration_cell.luau`.
-//! The root prototype's PC 22 (byte offset 128) closes register 5, captured
-//! by reference at PC 20. Replacing that one instruction leaves valid loop
-//! bytecode whose callbacks share an open cell across iterations.
-
 use luau_lifter::{
     ControlFlowOutputPolicy, DecompileOptions, try_decompile_bytecode_artifact_with_diagnostics,
 };

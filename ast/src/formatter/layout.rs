@@ -1,39 +1,21 @@
-//! Line layout: which groups print on one line, how much room a call's
-//! arguments get, and how a long `and`/`or` condition wraps. Every decision
-//! is one flat preview bounded by a line's width and the preview's value
-//! budget, so formatting stays linear in the output size.
-
 use std::fmt::{self, Write};
 
 use super::{FlatWidth, Formatter, IndentationMode, PREFERRED_LINE_WIDTH};
 use crate::{BinaryOperation, Literal, RValue, Select, Table, UnaryOperation};
 
-/// A table printed on one line by the short-table rule, and a statement body
-/// on its header's line, ends by this column.
 const ONE_LINE_COLUMN: usize = 100;
-/// A call's arguments get at least this many columns wherever it starts, so
-/// a short call deep in a UI tree stays on one line.
 const MIN_GROUP_WIDTH: usize = 60;
-/// A one-line table holds calls at most this long.
 const SHORT_CALL_WIDTH: usize = 30;
-/// Short-table rule: at most this many keyed entries...
 const SHORT_KEYED_ENTRIES: usize = 4;
-/// ...or this many array elements, every one atomic.
 const SHORT_ARRAY_ENTRIES: usize = 8;
 
-/// How a call lays out its arguments.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Arguments {
-    /// On the call's line (a trailing function's body breaks on its own).
     Flat,
-    /// On the call's line up to a trailing table constructor, which puts one
-    /// entry per line: `f(a, {`.
     Hug,
-    /// One argument per line.
     Lines,
 }
 
-/// How a flat preview ended.
 #[derive(Clone, Copy)]
 pub(super) struct Preview {
     /// Everything printed within the room, on one line.
@@ -42,16 +24,12 @@ pub(super) struct Preview {
     pub(super) multiline: bool,
 }
 
-/// The operands of a left-nested `and`/`or` chain, each with whether it
-/// prints parenthesized.
 struct Spine<'v> {
     operation: BinaryOperation,
     operands: Vec<(&'v RValue, bool)>,
 }
 
 impl<'v> Spine<'v> {
-    /// `a or b or c` (left-nested, as conditions are normalized); a
-    /// lower-precedence group stays one parenthesized operand.
     fn of(value: &'v RValue) -> Option<Self> {
         let RValue::Binary(top) = value else { return None };
         if !matches!(top.operation, BinaryOperation::And | BinaryOperation::Or) {
@@ -84,7 +62,6 @@ impl<W: fmt::Write> Formatter<'_, W> {
         };
         self.position_query.map_or(self.indentation_level * indentation_width, |query| {
             let column = query(self.output).column_one_based.saturating_sub(1);
-            // Source positions count a tab as one character.
             column + if matches!(self.indentation_mode, IndentationMode::Tab) { self.indentation_level * 3 } else { 0 }
         })
     }
@@ -182,7 +159,6 @@ impl<W: fmt::Write> Formatter<'_, W> {
         let short = Self::short_table_shape(table, sequential_keys);
         let few = sequential_keys && entries <= 3 && !Self::contains_table(table);
         if self.layout_budget.is_some() {
-            // A preview measures the shapes that may stay flat as flat.
             return !(short || few);
         }
         if short
@@ -198,8 +174,6 @@ impl<W: fmt::Write> Formatter<'_, W> {
         true
     }
 
-    /// All keyed entries (at most 4, not a renumbered array) or all array
-    /// elements (at most 8), keys and values atomic.
     fn short_table_shape(table: &Table, sequential_keys: bool) -> bool {
         let limit = if sequential_keys { SHORT_ARRAY_ENTRIES } else { SHORT_KEYED_ENTRIES };
         table.0.len() + table.hash_padding().map_or(0, |(count, _)| count) <= limit
@@ -212,8 +186,6 @@ impl<W: fmt::Write> Formatter<'_, W> {
             })
     }
 
-    /// A literal, a name, a field chain, a negated number, an empty table, or
-    /// a call of atomic arguments (its length is checked in emission).
     fn atomic(value: &RValue) -> bool {
         match value {
             RValue::Literal(_) | RValue::Local(_) | RValue::Global(_) => true,
@@ -233,7 +205,6 @@ impl<W: fmt::Write> Formatter<'_, W> {
         }
     }
 
-    /// A call in a one-line table is at most 30 characters long.
     fn short_enough(&self, value: &RValue) -> bool {
         !matches!(value, RValue::Call(_) | RValue::MethodCall(_) | RValue::Select(_))
             || self.preview(SHORT_CALL_WIDTH, |preview| preview.format_rvalue(value)).fits
@@ -298,10 +269,6 @@ impl<W: fmt::Write> Formatter<'_, W> {
         result
     }
 
-    /// An operand that starts the current line of a wrapped chain. When it is
-    /// itself a chain (an `and` chain under an `or`, which needs no
-    /// parentheses) and runs past the line, its operands continue on lines of
-    /// their own at the same depth, each led by its operator.
     fn format_chain_operand(&mut self, operand: &RValue, parenthesized: bool) -> fmt::Result {
         let spine = (!parenthesized).then(|| self.overflowing_spine(operand, "", "")).flatten();
         let Some(spine) = spine else {
@@ -318,9 +285,6 @@ impl<W: fmt::Write> Formatter<'_, W> {
         Ok(())
     }
 
-    /// The chain `value` is, when `keyword value closer` (either may be
-    /// empty) runs past the line. One already broken by a function or table
-    /// keeps its layout.
     fn overflowing_spine<'v>(&self, value: &'v RValue, keyword: &str, closer: &str) -> Option<Spine<'v>> {
         let RValue::Binary(binary) = value else { return None };
         if !matches!(binary.operation, BinaryOperation::And | BinaryOperation::Or) || self.layout_budget.is_some() {
@@ -394,7 +358,6 @@ mod tests {
         Index::new(base, string(name)).into()
     }
 
-    /// `callee` may be a dotted path (`UDim2.fromScale`).
     fn call(callee: &str, arguments: Vec<RValue>) -> RValue {
         let mut names = callee.split('.');
         let root = global(names.next().unwrap());
@@ -426,7 +389,6 @@ mod tests {
         })
     }
 
-    /// `statement` inside `depth` loops, so it prints `depth` tabs deep.
     fn nested(statement: Statement, depth: usize) -> Block {
         let mut block = Block(vec![statement]);
         for _ in 0..depth {
@@ -439,7 +401,6 @@ mod tests {
         Block(vec![Return::new(vec![value]).into()]).to_string()
     }
 
-    /// Short tables of atomic entries print on one line, never past column 100.
     #[test]
     fn short_tables_stay_on_one_line() {
         let gem = keyed(&[("Asset", string("Gem")), ("Amount", number(500.0))]);
@@ -454,17 +415,14 @@ mod tests {
         assert!(returned(nine).starts_with("return {\n\t1,"));
         let calls = keyed(&[("Size", call("UDim2.fromScale", vec![number(1.0), number(0.0)])), ("Empty", array(vec![]))]);
         assert_eq!(returned(calls), "return { Size = UDim2.fromScale(1, 0), Empty = {} }");
-        // A nested table, a function or a mixed table keeps one entry per line.
         let nested_table = keyed(&[("inner", keyed(&[("x", number(1.0))]))]);
         assert!(returned(nested_table).starts_with("return {\n"));
         let callback = keyed(&[("run", closure(vec![], false))]);
         assert!(returned(callback).starts_with("return {\n"));
         let mixed = RValue::Table(Table::new(vec![(None, number(1.0)), (Some(string("x")), number(2.0))]));
         assert!(returned(mixed).starts_with("return {\n"));
-        // A line that would end past column 100 does not stay one line.
         let long = keyed(&[("Message", string(&"m".repeat(70))), ("Code", number(404.0))]);
         assert!(returned(long).starts_with("return {\n"));
-        // 48 columns of indentation: the 56-column table would end at 104.
         let message = || keyed(&[("Message", string(&"m".repeat(40)))]);
         let deep = nested(Return::new(vec![message()]).into(), 12).to_string();
         assert!(deep.contains("return {\n"), "{deep}");
@@ -472,8 +430,6 @@ mod tests {
         assert!(shallow.contains("return { Message = "), "{shallow}");
     }
 
-    /// Two or more elements go one per line once any spans lines; a single
-    /// element keeps hugging its braces.
     #[test]
     fn a_multi_line_element_puts_every_element_on_its_own_line() {
         let child = |name: &str| -> RValue {
@@ -489,8 +445,6 @@ mod tests {
         assert!(one.starts_with("return { New({\n"), "{one}");
     }
 
-    /// A call short enough for 60 columns stays on one line however deep it
-    /// starts; a trailing function hugs; an overlong call still breaks.
     #[test]
     fn call_arguments_get_sixty_columns_and_hug_a_trailing_function() {
         let weight = field(field(global("Enum"), "FontWeight"), "ExtraBold");
@@ -507,8 +461,6 @@ mod tests {
         assert!(Block(vec![wide]).to_string().starts_with("report(\n\t\""));
     }
 
-    /// A long `and`/`or` condition wraps StyLua-style, one operand per line;
-    /// a short one does not; a lower-precedence group stays parenthesized.
     #[test]
     fn long_conditions_wrap_one_operand_per_line() {
         let state = |name: &str| {
@@ -523,7 +475,6 @@ mod tests {
         );
         let short = If::new(binary(global("a"), BinaryOperation::Or, global("b")), Block::default(), Block::default());
         assert_eq!(Block(vec![short.into()]).to_string(), "if a or b then\nend");
-        // `ready and (long or chain)`: the group is one operand, kept intact.
         let grouped = binary(global("ready"), BinaryOperation::And, any);
         let looped = While::new(grouped, Block(vec![Call::new(global("step"), vec![]).into()]));
         let text = Block(vec![looped.into()]).to_string();
@@ -531,8 +482,6 @@ mod tests {
         assert!(text.ends_with(")\ndo\n\tstep()\nend"), "{text}");
     }
 
-    /// An assigned or returned chain hangs; an `and` chain under an `or` that
-    /// still overflows continues one operand per line at the same depth.
     #[test]
     fn assigned_chains_hang_their_operators() {
         let long = |name: &str| call(name, vec![string(&"v".repeat(40))]);
@@ -550,9 +499,6 @@ mod tests {
         assert!(text.starts_with("return enabled\n\tand first("), "{text}");
     }
 
-    /// Printing fixes: no truncation parentheses around a backtick string, a
-    /// comparison inside a comparison parenthesized, `@native` and
-    /// `--!native` from the prototype flags.
     #[test]
     fn printing_fixes() {
         let interpolated = |format: &str| -> RValue {

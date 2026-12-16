@@ -1,4 +1,3 @@
-//! Emit actual pass-boundary inputs, including a pinned-compiler register witness.
 use ast::{Assign, Block, Call, Closure, Function, Global, If, Index, LValue, Literal,
           Local, NumericFor, RValue, RcLocal, Return, Statement};
 use by_address::ByAddress;
@@ -21,9 +20,6 @@ fn closure(parameters: Vec<RcLocal>, body: Block) -> RValue {
 }
 fn returning(value: RValue) -> Statement { Return::new(vec![value]).into() }
 
-// Durations that print long and have no exact fraction: the pass leaves a
-// short number (`1`, `-0`) or an exact fraction (`7 / 60`) in place, so only
-// numbers like these exercise its budget, role, scope and collision rules.
 const WAIT: f64 = 0.123456789;
 const DELAY: f64 = 2.123456789;
 
@@ -46,8 +42,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "introduced": introduced, "expected_introduced": expected}));
         Ok(())
     };
-    // The arguments are globals to avoid constructing mismatched RcLocal IDs.
-    // A global read costs no fewer registers than the identical local witness.
     let durations = || Block(vec![wait(WAIT), wait(WAIT), wait(WAIT),
         Call::new(field(global("task"), "delay"), vec![number(DELAY), global("callback")]).into(),
         Call::new(field(global("task"), "delay"), vec![number(DELAY), global("callback")]).into(),
@@ -67,8 +61,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     add("hidden_loop_registers", 180, loop_body, 0)?;
     add("branch_order", 0, Block(vec![wait(WAIT), If::new(global("flag"),
         Block(vec![wait(WAIT), wait(WAIT)]), Block(vec![wait(DELAY)])).into()]), 1)?;
-    // Signed zeros print short, so neither is hoisted; the runtime control
-    // still proves the driver tells `-0` from `0`.
     add("signed_zero", 0, Block(vec![wait(0.0), wait(-0.0), wait(0.0),
         wait(-0.0), wait(0.0), wait(-0.0)]), 0)?;
     add("different_roles", 0, Block(vec![wait(WAIT), wait(WAIT),

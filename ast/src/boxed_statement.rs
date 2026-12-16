@@ -1,5 +1,3 @@
-//! Keep uncommon loop payloads out of every Statement slot. The forwarding
-//! implementations preserve each payload's selectors and early-stop behavior.
 use crate::{GenericForNext, LValue, LocalRw, NumForInit, NumForNext, NumericFor, RValue, RcLocal, SideEffects, Statement, Traverse};
 use crate::traverse::PreOrPost;
 use itertools::Either;
@@ -90,7 +88,6 @@ mod tests {
     fn compact_layout_and_boxed_dispatch_preserve_payload_selectors() {
         assert!(std::mem::size_of::<Statement>() < std::mem::size_of::<NumForInit>());
         #[cfg(target_pointer_width = "64")]
-        // Source line spans stay inline, without per-node allocations.
         assert_eq!(std::mem::size_of::<Statement>(), 144);
         let a = RcLocal::default(); let b = RcLocal::default(); let c = RcLocal::default();
         let statements: Vec<Statement> = vec![

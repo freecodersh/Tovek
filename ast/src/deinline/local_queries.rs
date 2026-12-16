@@ -1,9 +1,3 @@
-//! Presence queries used by matching. Counting every occurrence or collecting
-//! all locals allocates even when the first operand answers the question.
-//! These borrow the tree and stop at that operand. Closure bodies participate,
-//! just as in `count_local_reads` and `collect_written`, including closures in
-//! assignment addresses. In particular, SETLIST counts as a write here.
-
 use crate::{LValue, LocalRw, RValue, RcLocal, Statement, Traverse};
 
 pub(super) fn reads(statements: &[Statement], local: &RcLocal) -> bool {
@@ -131,7 +125,6 @@ mod tests {
             }
             let leaves = vec![
                 Return::new(vec![value.clone()]).into(),
-                // The closure is in an indexed assignment's address, not its RHS.
                 Assign::new(vec![LValue::Index(Index::new(value.clone(), nil()))], vec![nil()]).into(),
                 SetList::new(locals[4].clone(), 1, vec![value.clone()], Some(value)).into(),
             ];

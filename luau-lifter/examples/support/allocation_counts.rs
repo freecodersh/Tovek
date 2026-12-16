@@ -1,5 +1,3 @@
-//! Requested Rust allocation payloads, not allocator arenas or OS working set.
-//! Keep all hooks allocation-free and delegate the original layouts unchanged.
 use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -19,7 +17,6 @@ fn increase(bytes: usize) {
 }
 
 // Safety: the wrapper never changes pointers, layouts, alignment or ownership.
-// It performs only non-allocating atomic bookkeeping around the inner allocator.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { self.0.alloc(layout) };
@@ -71,8 +68,6 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
             #[cfg(feature = "phase-allocation-trace")]
             ast::telemetry::allocation::reallocated(layout.size(), new_size);
             REALLOCS.fetch_add(1, Relaxed);
-            // Count the whole new request, not just its growth. In-place
-            // reallocations therefore still contribute requested bytes.
             REQUESTED.fetch_add(new_size as u64, Relaxed);
             if new_size >= layout.size() {
                 increase(new_size - layout.size());
@@ -108,7 +103,6 @@ pub fn begin() -> Snapshot {
 }
 
 pub fn finish(before: Snapshot) -> serde_json::Value {
-    // Capture every counter before JSON construction can allocate.
     let allocs = ALLOCS.load(Relaxed) - before.allocs;
     let reallocs = REALLOCS.load(Relaxed) - before.reallocs;
     let deallocs = DEALLOCS.load(Relaxed) - before.deallocs;

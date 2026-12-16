@@ -1,6 +1,3 @@
-//! Register/PC indexes for compiler metadata. Original ordinals are retained:
-//! overlapping ranges must keep the same ambiguity and first-hint semantics.
-
 #[derive(Clone, Copy)]
 struct Range {
     start: usize,
@@ -11,8 +8,6 @@ struct Range {
 #[derive(Default)]
 struct Register {
     ranges: Vec<Range>,
-    // Complete binary tree of maximum exclusive ends. It skips expired
-    // subtrees even when a long enclosing range overlaps many short ranges.
     max_end: Vec<usize>,
     leaves: usize,
 }
@@ -87,7 +82,7 @@ mod tests {
     fn interval_queries_match_linear_metadata_with_overlap_and_invalid_lifetimes() {
         let mut ranges = vec![(0, 0, 1000), (0, 3, 3), (0, 9, 2), (2, 1, 7)];
         ranges.extend((0..250).map(|i| ((i % 4) as u8, i * 2, i * 2 + 3)));
-        ranges.reverse(); // Compiler order need not be sorted by start.
+        ranges.reverse();
         let index = RegisterRanges::new(ranges.iter().copied());
         for register in 0..5 {
             for pc in 0..505 {

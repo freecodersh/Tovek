@@ -1,12 +1,3 @@
-//! What the de-inliners rebuilt and refused in one script, for
-//! `luau-lifter --stats-json` and `scripts/scorecard.py`.
-//!
-//! Rebuilt calls are counted in the final tree, from each call's
-//! [`crate::Call::rebuilt`] producer, so the count does not depend on the
-//! wording or placement of any comment. Refusals are recorded while the
-//! de-inliners run, inside a [`Scope`]; outside one, recording a refusal
-//! costs one thread-local check.
-
 use std::{cell::RefCell, collections::BTreeMap, marker::PhantomData, rc::Rc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -16,7 +7,6 @@ use crate::{Block, LValue, RValue, RcLocal, Select, Statement, Traverse, call_or
 
 #[derive(Default)]
 struct State {
-    /// The reason each helper (by binder id) was last refused as a target.
     refused_helpers: FxHashMap<u64, &'static str>,
     refused_sites: BTreeMap<&'static str, usize>,
 }
@@ -70,7 +60,6 @@ pub(crate) fn refuse_site(reason: &'static str) {
     with_state(|state| *state.refused_sites.entry(reason).or_default() += 1);
 }
 
-/// One script's numbers.
 #[derive(Debug, Default, Serialize)]
 pub struct Stats {
     /// Calls rebuilt from inlined copies, as printed (a copied function body
@@ -104,7 +93,6 @@ pub struct Calls {
     pub arithmetic: usize,
 }
 
-/// One helper's rebuilt calls.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct HelperCalls {
     /// The prototype the helper's function was lifted from; `None` when the
@@ -126,11 +114,9 @@ impl Scope {
     /// The numbers for `body`, the final tree, with the refusals recorded.
     pub fn finish(self, body: &Block) -> Stats {
         let mut stats = Stats::default();
-        // Rebuilt calls per helper binding, with the binding.
         let mut callees: FxHashMap<u64, (RcLocal, usize)> = FxHashMap::default();
         let mut unbound = 0;
         let mut synthesized = FxHashSet::default();
-        // The prototype of each binding defined as a lifted function.
         let mut protos: FxHashMap<u64, usize> = FxHashMap::default();
         count_block(body, &mut protos, &mut |call| {
             let callee = match &*call.value {
@@ -171,14 +157,10 @@ impl Scope {
             }
             stats.refused_sites = state.refused_sites;
         }
-        // Dropping the scope restores the enclosing one.
         stats
     }
 }
 
-/// Every call in `block`: nested blocks, and each closure literal's body as
-/// often as it is printed. Records, in `protos`, the prototype of every local
-/// defined as a lifted function (`local function f`, `f = function`).
 fn count_block(block: &Block, protos: &mut FxHashMap<u64, usize>, visit: &mut impl FnMut(&crate::Call)) {
     for statement in &block.0 {
         match statement {
@@ -225,9 +207,6 @@ mod tests {
         Call::new(callee.clone().into(), vec![]).reconstructed(kind)
     }
 
-    /// Statement, expression and arithmetic sites count; a synthesized
-    /// helper's calls and ordinary calls do not; a closure body counts once
-    /// per printed copy.
     #[test]
     fn counts_rebuilt_calls_by_producer_in_the_final_tree() {
         let named = |name: &str| RcLocal::new(crate::Local::new(Some(name.into())));
@@ -262,8 +241,6 @@ mod tests {
         ]);
     }
 
-    /// Two helpers that print alike stay two entries, each with the
-    /// prototype its definition was lifted from.
     #[test]
     fn helpers_that_print_alike_stay_apart_by_prototype() {
         let named = |name: &str| RcLocal::new(crate::Local::new(Some(name.into())));
@@ -288,8 +265,6 @@ mod tests {
         assert_eq!(stats.helpers.reconstructed, 2);
     }
 
-    /// A helper's last refusal counts, unless it was accepted later or one
-    /// of its calls was rebuilt; site refusals count every attempt.
     #[test]
     fn refusals_count_per_helper_and_per_site_attempt() {
         let scope = enter(true);
@@ -307,8 +282,6 @@ mod tests {
         assert_eq!(stats.refused_sites, BTreeMap::from([("ambiguous", 2)]));
     }
 
-    /// Outside a scope nothing is recorded, and a nested scope leaves the
-    /// outer one's records alone.
     #[test]
     fn scopes_nest_and_record_nothing_when_disabled() {
         refuse_site("outside");

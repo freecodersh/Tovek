@@ -1,54 +1,21 @@
-//! Fully folded copies of pure helpers (plan E2, rule (b) of the evidence
-//! layer: the constant ledger).
-//!
-//! `task.wait(frames(13))`, for `local function frames(n) return n / 60
-//! end`, compiles at `-O2` to `task.wait(0.21666666666666667)`: the copy is
-//! one constant, with no structure left to unify. Line info still tells it
-//! apart: Luau keeps the helper's line on the constant's load, and the
-//! census counts such loads per function and value
-//! ([`evidence::Copies::constant_copies`]). A literal becomes the call only
-//! where three counts agree, all or nothing for each value in each
-//! function:
-//! - every reference to that number constant in the function's bytecode is
-//!   such a copy of one helper (a `task.wait(0.1)` written by hand next to a
-//!   `frames(6)` copy refuses 0.1 there);
-//! - the function's tree holds exactly as many literals of it, each where
-//!   the helper is in scope: the copies outside other copies, or those and
-//!   the ones inside copies of other helpers not rebuilt yet;
-//! - an argument folds back to the value bit for bit ([`fold::solve`]),
-//!   with the helper's one parameter read once.
-//!
-//! The helper is pure ([`fold::PureHelpers`]): its call has no effect and,
-//! with a constant argument, gives what the compiler folded, so the call is
-//! exact wherever the literal stands. Line info only says where to look;
-//! without it nothing here applies.
-
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{evidence, fold, FnPtr};
 use crate::{Block, Call, LValue, Literal, RValue, RcLocal, Statement, Traverse};
 
-/// What [`rebuild`] rewrote: the helpers it rebuilt calls of, and the
-/// function bodies holding them (`None`: the chunk).
 #[derive(Default)]
 pub(super) struct Rebuilt {
     pub(super) binders: FxHashSet<RcLocal>,
     pub(super) bodies: FxHashSet<Option<FnPtr>>,
 }
 
-/// One value in one function's prototype whose every reference is a fully
-/// folded copy of one helper: the helper, its copies there, and the
-/// arguments of its call once solved.
 struct Planned {
     binder: RcLocal,
-    /// The helper's prototype.
     helper: usize,
     copies: evidence::ConstantCopies,
     arguments: Option<Option<Vec<RValue>>>,
 }
 
-/// The literals of one value in one function body, and those of them
-/// where the planned helper is in scope.
 #[derive(Default)]
 struct Counted {
     literals: usize,
@@ -65,8 +32,6 @@ pub(super) fn rebuild(body: &mut Block, copies: &evidence::Copies, write_counts:
     let mut declarations = Vec::new();
     crate::functions::each_declared(body, |binder, function| declarations.push((binder.clone(), function.clone())));
     let helpers = fold::PureHelpers::of(&declarations, write_counts);
-    // The helpers whose copies may fold whole, by prototype: one parameter
-    // read once, by an operation (the copy is no argument passed through).
     let mut by_proto: FxHashMap<usize, Option<RcLocal>> = FxHashMap::default();
     for (binder, helper) in helpers.iter() {
         let Some(proto) = helper.proto else { continue };
@@ -77,8 +42,6 @@ pub(super) fn rebuild(body: &mut Block, copies: &evidence::Copies, write_counts:
             by_proto.entry(proto).and_modify(|other| *other = None).or_insert(Some(binder.clone()));
         }
     }
-    // Each value in each prototype that every reference of is a fully
-    // folded copy of one helper.
     let mut plan: FxHashMap<(usize, u64), Option<Planned>> = FxHashMap::default();
     for (&(caller, helper, bits), &counted) in &copies.constant_copies {
         let Some(Some(binder)) = by_proto.get(&(helper as usize)) else { continue };
@@ -87,15 +50,12 @@ pub(super) fn rebuild(body: &mut Block, copies: &evidence::Copies, write_counts:
             continue;
         }
         let planned = Planned { binder: binder.clone(), helper: helper as usize, copies: counted, arguments: None };
-        // Two helpers for one value cannot both have every reference.
         plan.entry((caller as usize, bits)).and_modify(|other| *other = None).or_insert(Some(planned));
     }
     let mut plan: FxHashMap<(usize, u64), Planned> = plan.into_iter().filter_map(|(key, planned)| Some((key, planned?))).collect();
     if plan.is_empty() {
         return Rebuilt::default();
     }
-    // Count the literals in each function body (each instance of a
-    // prototype has its own: the same code, lifted again), then decide.
     let mut walk = Walk { plan: &plan, decided: None, counted: FxHashMap::default(), shared: FxHashSet::default(), visited: FxHashSet::default(), rebuilt: Rebuilt::default() };
     walk.function(&mut body.0, Some(copies.main), None, &mut Vec::new());
     let (counted, shared) = (std::mem::take(&mut walk.counted), std::mem::take(&mut walk.shared));
@@ -136,27 +96,16 @@ pub(super) fn rebuild(body: &mut Block, copies: &evidence::Copies, write_counts:
     walk.rebuilt
 }
 
-/// One walk over the tree, counting the planned literals or rewriting the
-/// decided ones, with the planned helpers in scope at each point.
 struct Walk<'a> {
     plan: &'a FxHashMap<(usize, u64), Planned>,
-    /// The literals to rewrite, by function body and value, with the
-    /// arguments of their calls; `None` while counting.
     decided: Option<&'a FxHashMap<(Option<FnPtr>, u64), Vec<RValue>>>,
-    /// While counting: the literals of each planned value in each function
-    /// body, with its prototype.
     counted: FxHashMap<(Option<FnPtr>, u64, usize), Counted>,
-    /// Function bodies met twice (one body under two literals), whose
-    /// literals are refused: each place may see other helpers in scope.
     shared: FxHashSet<FnPtr>,
     visited: FxHashSet<FnPtr>,
     rebuilt: Rebuilt,
 }
 
 impl Walk<'_> {
-    /// The statements of a function body of prototype `proto`, `pointer`
-    /// its function (`None`: the chunk); `active` holds the planned helpers
-    /// declared around it.
     fn function(&mut self, stmts: &mut [Statement], proto: Option<usize>, pointer: Option<FnPtr>, active: &mut Vec<RcLocal>) {
         let depth = active.len();
         self.block(stmts, proto, pointer, active);
@@ -197,7 +146,6 @@ impl Walk<'_> {
                 Statement::GenericFor(node) => self.block(&mut node.block.lock().0, proto, pointer, active),
                 _ => {}
             }
-            // A helper is in scope after its declaration.
             if let Statement::Assign(assign) = &*statement
                 && assign.prefix
                 && let [LValue::Local(binder)] = assign.left.as_slice()

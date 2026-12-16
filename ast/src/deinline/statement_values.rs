@@ -1,6 +1,3 @@
-//! Allocation-free counterparts of the de-inliner's shallow statement lists.
-//! Assignment RHS comes before indexed LHS operands. Internal loop markers,
-//! nested blocks and closure bodies deliberately remain outside this selector.
 use crate::{LValue, RValue, Statement, Traverse};
 
 pub(crate) fn visit_stmt_rvalues<'a, F: FnMut(&'a RValue) -> bool + ?Sized>(
@@ -102,8 +99,6 @@ mod tests {
 
     #[test]
     fn shallow_statement_visitors_match_independent_legacy_lists_and_early_stop() {
-        // The original Vec helpers are retained unchanged and do not call these
-        // visitors, so pointer order and omitted variants have an independent oracle.
         for statement in fixtures() {
             let expected: Vec<_> = super::super::stmt_rvalues(&statement).into_iter()
                 .map(|value| value as *const RValue).collect();

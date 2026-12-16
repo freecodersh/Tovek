@@ -1,6 +1,3 @@
-//! Optional folder cache. The executable, decoded bytes, key, every option,
-//! output naming context and analysis mode are part of the key. Output paths
-//! and export identities are applied afresh by decompile_core after each hit.
 use crate::decompile_core::{atomic_write_contained, publish_contained_guarded, sha256_hex};
 use luau_lifter::{DecompileArtifact, DecompileOptions};
 use parking_lot::Mutex;
@@ -71,8 +68,6 @@ pub(crate) struct Cache {
     no_shared_tail: bool,
     max_bytes: u64,
     inventory: Mutex<Inventory>,
-    // Only publication holds this lock. Never hold a lock across decompilation:
-    // nested Rayon work may re-enter another folder task on the same worker.
     stripes: [Mutex<()>; 64],
     counters: Counters,
 }
@@ -143,7 +138,6 @@ impl Cache {
             if !entry_name(&name) {
                 continue;
             }
-            // Does not follow links, and on Windows opens no file.
             let metadata = item.metadata().map_err(|e| e.to_string())?;
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 return Err("cache entry is not a regular file".into());
@@ -189,7 +183,6 @@ impl Cache {
             stripes: std::array::from_fn(|_| Mutex::new(())),
             counters: Counters::default(),
         };
-        // A lower quota takes effect even when every subsequent request hits.
         {
             let mut inventory = cache.inventory.lock();
             while inventory.bytes > cache.max_bytes {
@@ -208,8 +201,6 @@ impl Cache {
         analysis: bool,
     ) -> Key {
         Key {
-            // v2 verifies the exact embedded payload bytes before parsing it,
-            // so a warm hit never needs to reserialize an owned artifact.
             schema_version: 2,
             executable_sha256: self.executable_sha256.clone(),
             bytecode_sha256: sha256_hex(bytecode),
@@ -243,7 +234,7 @@ impl Cache {
             return Ok(artifact);
         }
         self.counters.misses.fetch_add(1, Ordering::Relaxed);
-        let artifact = compute()?; // Failures and panics are never cached.
+        let artifact = compute()?;
         let _stripe = self.stripes[stripe].lock();
         if let Some(existing) = self.read(&name, &key) {
             if existing != artifact {
@@ -284,8 +275,6 @@ impl Cache {
             if !key.analysis && artifact.upvalue_analysis.is_some() {
                 return Err("unexpected cached analysis".into());
             }
-            // Best effort recency across processes. Failure to update file
-            // timestamps does not invalidate the verified artifact.
             let _ = file.set_times(fs::FileTimes::new().set_modified(SystemTime::now()));
             Ok(Some(artifact))
         };
@@ -316,9 +305,6 @@ impl Cache {
             self.counters.bypasses.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         };
-        // RawValue embeds the already serialized payload verbatim. The bounded
-        // envelope writer still enforces the full entry limit, including key
-        // and checksum, without traversing/escaping the artifact a second time.
         let raw_payload = serde_json::from_slice::<&serde_json::value::RawValue>(&payload)
             .map_err(|e| e.to_string())?;
         let Some(bytes) = serialize_bounded(
@@ -375,8 +361,6 @@ impl Cache {
             .ok_or("cache quota cannot be satisfied")?;
         let target = self.root.join(&oldest);
         reject_link(&target).map_err(|e| e.to_string())?;
-        // Only plain hex names immediately below this canonical marked root.
-        // No recursive deletion or path supplied by a serialized entry.
         match fs::remove_file(&target) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -487,7 +471,6 @@ mod tests {
     }
     impl Drop for Scratch {
         fn drop(&mut self) {
-            // Literal canonical test-owned directory; no paths from cache data.
             if self.0.parent() == fs::canonicalize(std::env::temp_dir()).ok().as_deref() {
                 let _ = fs::remove_dir_all(&self.0);
             }
@@ -604,8 +587,6 @@ mod tests {
         let entry: Entry = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(entry.key.schema_version, 2);
         assert_eq!(entry.artifact_sha256, sha256_hex(entry.artifact.get().as_bytes()));
-        // Valid JSON and the same semantic artifact, but different exact payload
-        // bytes. A payload checksum must detect this before accepting the hit.
         let text = String::from_utf8(bytes).unwrap().replace("\"artifact\":{", "\"artifact\":{ ");
         fs::write(&path, text).unwrap();
         let mut recomputed = false;
@@ -870,7 +851,6 @@ mod tests {
             .filter(|e| e.file_type().is_file())
         {
             let relative = item.path().strip_prefix(&baseline).unwrap();
-            // Generation locks have no source/metadata content contract.
             if relative.to_string_lossy().ends_with(".lock") {
                 continue;
             }

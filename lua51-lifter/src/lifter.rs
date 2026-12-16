@@ -38,10 +38,10 @@ mod setlist_regressions {
     fn vararg_flags_initialize_only_the_compatibility_slot() {
         for flags in [0, 1, 2, 3, 7] {
             let mut bytes = vec![0; 12];
-            bytes.extend([0, 1, flags, 3]); // one fixed parameter, three registers
+            bytes.extend([0, 1, flags, 3]);
             bytes.extend(1u32.to_le_bytes());
-            bytes.extend((30u32 | (1 << 23)).to_le_bytes()); // RETURN no values
-            bytes.extend([0; 20]); // constants, closures, positions, locals, upvalues
+            bytes.extend((30u32 | (1 << 23)).to_le_bytes());
+            bytes.extend([0; 20]);
             let (_, prototype) = BytecodeFunction::parse(&bytes).unwrap();
             let (function, _) = Lifter::lift(&prototype, &mut Vec::new());
             assert_eq!(function.is_variadic, flags & 2 != 0);
@@ -64,20 +64,18 @@ mod setlist_regressions {
     #[test]
     fn parsed_setlist_reaches_the_original_array_index() {
         for block in [255u32, 256, 257, 511, 512] {
-            // NEWTABLE r0; LOADK r1, 42; SETLIST r0, 1, block;
-            // RETURN r0. C=0 uses an extra raw word above the 9-bit range.
             let mut words = vec![10, 1 | (1 << 6), 34 | (1 << 23)];
             if block > 511 { words.push(block); }
             else { words[2] |= block << 14; }
             words.push(30 | (2 << 23));
-            let mut bytes = vec![0; 12]; // name and line ranges
-            bytes.extend([0, 0, 0, 2]); // upvalues, parameters, vararg, stack
+            let mut bytes = vec![0; 12];
+            bytes.extend([0, 0, 0, 2]);
             bytes.extend((words.len() as u32).to_le_bytes());
             bytes.extend(words.into_iter().flat_map(u32::to_le_bytes));
-            bytes.extend(1u32.to_le_bytes()); // one number constant
+            bytes.extend(1u32.to_le_bytes());
             bytes.push(3);
             bytes.extend(42f64.to_le_bytes());
-            bytes.extend([0; 16]); // closures, positions, locals, upvalues
+            bytes.extend([0; 16]);
             let (_, prototype) = BytecodeFunction::parse(&bytes).unwrap();
             let (function, _) = Lifter::lift(&prototype, &mut Vec::new());
             let indices: Vec<_> = function.graph().node_weights()
@@ -108,9 +106,6 @@ impl<'a, 'b> Lifter<'a, 'b> {
         }
     }
 
-    // TODO: support jumps to invalid destinations
-    // including cases where there is usize::MAX instructions and the last instruction
-    // skips forward, overflowing
     fn create_block_map(&mut self) {
         self.nodes.insert(0, self.function.new_block());
         for (insn_index, insn) in self.bytecode.code.iter().enumerate() {
@@ -205,13 +200,11 @@ impl<'a, 'b> Lifter<'a, 'b> {
         }
     }
 
-    // TODO: rename to one of: lift_instructions, lift_range, lift_instruction_range, lift_block?
     fn lift_instruction(&mut self, start: usize, end: usize, statements: &mut Vec<Statement>) {
         if end > start {
             statements.reserve(end - start + 1);
         }
         let mut top: Option<(ast::RValue, u8)> = None;
-        // TODO: we should consume the instructions, reducing clones
         let mut iter = self.bytecode.code[start..=end].iter();
         while let Some(instruction) = iter.next() {
             match instruction {
@@ -524,8 +517,6 @@ impl<'a, 'b> Lifter<'a, 'b> {
                         .into(),
                     );
 
-                    // The copy runs only on the edge into the jump after
-                    // TESTSET, a block other jumps may share.
                     let assign = ast::Assign::new(
                         vec![self.locals[destination].clone().into()],
                         vec![value.clone()],
@@ -642,7 +633,6 @@ impl<'a, 'b> Lifter<'a, 'b> {
                         top = Some((vararg.into(), destination.0));
                     }
                 }
-                // TODO: STYLE: rename to NewClosure?
                 Instruction::Closure {
                     destination,
                     function,
@@ -729,7 +719,6 @@ impl<'a, 'b> Lifter<'a, 'b> {
                     statements.push(setlist.into());
                 }
                 Instruction::Close(start) => {
-                    // TODO: REFACTOR: self.locals.iter() + skip
                     let locals = (start.0..self.bytecode.maximum_stack_size)
                         .map(|i| self.locals[&Register(i)].clone())
                         .collect();
@@ -855,7 +844,6 @@ impl<'a, 'b> Lifter<'a, 'b> {
         }
     }
 
-    // TODO: REFACTOR: this function doesnt need to exist
     fn get_node(&'a self, index: &'a usize) -> NodeIndex {
         self.nodes[index]
     }
@@ -863,9 +851,6 @@ impl<'a, 'b> Lifter<'a, 'b> {
     fn lift_blocks(&mut self) {
         let ranges = self.code_ranges();
         for (start, end) in ranges {
-            // TODO: gotta be a better way
-            // we need to do this in case that the body of a for loop is after the for loop instruction
-            // see: IterateNumericForLoop
             let mut statements =
                 std::mem::take(self.function.block_mut(self.nodes[&start]).unwrap());
             self.lift_instruction(start, end, &mut statements);
@@ -969,20 +954,15 @@ impl<'a, 'b> Lifter<'a, 'b> {
         };
 
         context.create_block_map();
-        // Lua 5.1 encodes HASARG=1, ISVARARG=2 and NEEDSARG=4 separately.
         context.function.is_variadic = bytecode.is_variadic();
         context.allocate_locals();
         if !root { context.upvalues.extend(context.vararg_counter.iter().cloned()); }
         context.lift_blocks();
 
-        // TODO: STYLE: instead of naming NodeIndex vars `{}_node`, we should name them
-        // `{}_index`, or if it's the corresponding var for `block`, `block_index`
         let stack_init_node = context.function.new_block();
         let stack_init_block = context.function.block_mut(stack_init_node).unwrap();
         stack_init_block.reserve(context.locals.len());
         if root && let Some(counter) = &context.vararg_counter {
-            // The VM creates arg without consulting globals. Capture the
-            // standard runtime helper before recovered code can replace select.
             stack_init_block.push(ast::Assign::new(vec![counter.clone().into()],
                 vec![ast::Global(b"select".to_vec()).into()]).into());
         }
@@ -992,9 +972,6 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 let value = if bytecode.needs_arg_table()
                     && register.0 == bytecode.number_of_parameters
                 {
-                    // The compatibility slot is initialized by the VM, not nil.
-                    // A constructor preserves holes and select counts trailing
-                    // nils, unlike #arg. Keep varargs in the open tail position.
                     ast::Table::new(vec![
                         (Some(ast::Literal::String(b"n".to_vec()).into()),
                          ast::Select::Call(ast::Call::new(

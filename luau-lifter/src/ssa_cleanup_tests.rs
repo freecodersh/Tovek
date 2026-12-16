@@ -7,8 +7,6 @@ type OriginView = Option<(Vec<ast::node_origins::Input>, bool, bool, Option<&'st
 fn semantic_debug(function: &Function, fresh_ids: std::ops::Range<u64>) -> String {
     let mut value = format!("{function:?}");
     let mut cursor = 0;
-    // Preserve existing local/closure heap identities. Only a replayed fresh
-    // local's allocation address is normalized, using its deterministic ID.
     while let Some(offset) = value[cursor..].find(" @ 0x") {
         let start = cursor + offset;
         let end = start + 5 + value[start + 5..].bytes().take_while(u8::is_ascii_hexdigit).count();
@@ -74,7 +72,6 @@ fn compare(function: &Function, locals: &[RcLocal], groups: &IndexMap<RcLocal, R
         cleanup_ssa::<false>(&mut expected, &local_groups, &mut CellGroups { upvalue_to_group: &mut expected_groups,
             protected: &mut expected_protected, readonly_ids: &readonly }, &Default::default(), budget)));
     let end = ast::current_local_id();
-    // Counts of the code, which the snapshots show.
     expected.settled = None;
     let expected_snapshot = snapshot(&expected, base..end);
     let metadata = locals.iter().map(|local| local.0.lock().clone()).collect::<Vec<_>>();

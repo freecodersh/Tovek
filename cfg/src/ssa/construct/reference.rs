@@ -1,5 +1,3 @@
-// The step-by-step construction that renames statements and edges in place,
-// retained as an independent oracle for the numbered one.
 use super::*;
 use crate::ssa::upvalues::UpvaluesOpen;
 use itertools::Itertools;
@@ -222,7 +220,6 @@ impl SsaConstructor<'_> {
                     let version = self.fresh_local(node, stat_index, local_index, local);
                     *self.function.block_mut(node).unwrap()[stat_index].values_written_mut()[local_index] = version;
                 }
-                // we do read after bc of recursive closures
                 if closure { self.read(node, stat_index); }
             }
             let filled = self.dfs.iter().take(i + 1).copied().collect::<FxHashSet<_>>();

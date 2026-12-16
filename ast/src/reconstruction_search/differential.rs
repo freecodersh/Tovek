@@ -26,8 +26,6 @@ fn assert_order(candidates: &[usize], caller: Option<usize>) {
     assert_eq!(actual, expected);
     assert_eq!(actual_calls.into_inner(), expected_calls.into_inner(), "callback invocation order");
 }
-/// `priority_keys` is the key `prioritize` sorts on: a stable partition by
-/// it gives the same order, from any candidate subset.
 fn assert_keys(candidates: &[usize], caller: Option<usize>) {
     let helpers: Vec<usize> = candidates.iter().map(|&i| identity(i)).collect();
     let partitioned = match priority_keys(caller, &helpers) {
@@ -63,8 +61,6 @@ fn random_eager_oracle_preserves_regions_priority_duplicates_and_callback_order(
         let _actual = enter(lines.clone());
         let _expected = reference::enter(lines);
         for proto in 0..count { register(identity(proto), proto); }
-        // Unknown identities, duplicate candidate indices and overwritten mappings
-        // exercise the same stable sort and function callback behavior.
         if count > 2 { register(identity(1), 2); }
         let candidates: Vec<_> = (0..count + 3).rev().chain([0, 1, 1]).collect();
         assert_order(&candidates, None);
@@ -219,7 +215,6 @@ fn registration_capacity_and_duplicate_replacement_match_reference() {
     let _actual = enter(vec![vec![Some(8)], vec![Some(8)], vec![Some(9)]]);
     let _expected = reference::enter(vec![vec![Some(8)], vec![Some(8)], vec![Some(9)]]);
     for index in 0..50_000 { register(identity(index), index % 3); }
-    // Original registration refuses even an existing-key update once full.
     register(identity(0), 2);
     register(identity(50_001), 0);
     assert_order(&[0, 1, 2, 50_001], Some(identity(0)));

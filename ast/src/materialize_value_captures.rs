@@ -37,16 +37,12 @@ use crate::{
 /// a snapshot: no AST shape could tell the two meanings of that statement apart.
 pub fn materialize_value_captures(block: &mut Block) {
     if crate::functions::any_creating(block, |body, _| may_rewrite(body)) {
-        // A shared function is told by its owners.
         crate::functions::unowned(block, |block| {
             materialize_in_block(block, &FxHashSet::default(), &[]);
         });
     }
 }
 
-/// Whether a closure of this function captures by value a local the function
-/// writes other than by declaring it before, which every rewrite needs.
-/// `copied`: the locals captured so far; `stored`: those written.
 fn may_rewrite(body: &Block) -> bool {
     fn scan(block: &Block, in_loop: bool, copied: &mut FxHashSet<u64>, stored: &mut FxHashSet<u64>) -> bool {
         block.0.iter().any(|statement| {
@@ -60,7 +56,6 @@ fn may_rewrite(body: &Block) -> bool {
                 }
             });
             let is_loop = matches!(statement, Statement::NumericFor(_) | Statement::GenericFor(_));
-            // `loop_mutated_set` takes the variables of a loop in a loop for stored.
             let declares = is_loop && !in_loop || matches!(statement, Statement::Assign(assign) if assign.prefix);
             found = found || !statement.visit_local_writes(&mut |local| {
                 if !declares {
@@ -76,17 +71,6 @@ fn may_rewrite(body: &Block) -> bool {
     scan(body, false, &mut FxHashSet::default(), &mut FxHashSet::default())
 }
 
-/// `loop_mutated`: the locals the enclosing loops write, which a closure made
-/// in one may outlive; `later`: for each enclosing block, the locals written
-/// after the statement holding this one ([`RcLocal::stable_id`]). A `Copy`
-/// capture of a local either holds is the C6 bug: the closure, by reference in
-/// source, would see the later write (a loop's next iteration, or a value
-/// coalescing put in the same local after the closure was made).
-///
-/// Statements run last to first, so the writes after each one are known when
-/// it runs, and a nested block hands its writes up instead of being walked
-/// again at every level. Returns the locals `block` writes, nested blocks
-/// included, closure bodies aside.
 fn materialize_in_block(
     block: &mut Block,
     loop_mutated: &FxHashSet<RcLocal>,
@@ -102,7 +86,6 @@ fn materialize_in_block(
                 || written_after.contains(&id)
                 || later.iter().any(|writes| writes.contains(&id))
         };
-        // Closure bodies are a fresh scope: their own loops, not this one.
         let mut functions = Vec::new();
         let mut captures_by_value = false;
         let mut snapshots_needed = false;
@@ -121,10 +104,6 @@ fn materialize_in_block(
         for function in functions {
             materialize_in_block(&mut function.lock().body, &FxHashSet::default(), &[]);
         }
-        // Nested control flow: an `if` inherits the enclosing loop; a nested loop
-        // adds its own mutated locals to the enclosing set. A closure in the
-        // nested loop may capture an outer loop variable, so replacing the set
-        // would lose the snapshot requirement for that variable.
         let nested_loop = |block: &Block, variables: &[RcLocal]| {
             let mut mutated = loop_mutated_set(block, variables);
             mutated.extend(loop_mutated.iter().cloned());
@@ -148,8 +127,6 @@ fn materialize_in_block(
                         let mutated = nested_loop(&repeat.block.lock(), &[]);
                         materialize_in_block(&mut repeat.block.lock(), &mutated, &chain)
                     }
-                    // A `for` binds its variables anew on every trip, as a
-                    // `local` does: only writes in its body change them.
                     Statement::NumericFor(numeric_for) => {
                         let mutated = nested_loop(&numeric_for.block.lock(), &[]);
                         materialize_in_block(&mut numeric_for.block.lock(), &mutated, &chain)
@@ -173,11 +150,6 @@ fn materialize_in_block(
                 }
             }
         }
-        // Snapshot mutated value-captures, declared right before the
-        // statement that creates the closure.
-        // A self capture assigned to an existing binding must also get
-        // its own declaration. The fresh-binding case above has already
-        // converted the self capture to a reference.
         let may_capture_self = captures_by_value && matches!(&block.0[index],
             Statement::Assign(assign) if matches!(assign.right.as_slice(), [RValue::Closure(_)]));
         let snapshots = if snapshots_needed || may_capture_self {
@@ -185,8 +157,6 @@ fn materialize_in_block(
         } else {
             Vec::new()
         };
-        // Still a write of the same locals when a self capture moved its
-        // closure into the statements before it.
         block.0[index].visit_local_writes(&mut |local| {
             written_after.insert(local.stable_id());
             true
@@ -199,12 +169,6 @@ fn materialize_in_block(
     written_after
 }
 
-/// Loop variable(s) plus every local assigned in the loop body OUTSIDE a
-/// nested closure (a closure's writes are to its own private copy of a
-/// captured value). A `local` statement in the body binds its locals anew on
-/// every trip: a closure of one trip keeps that trip's binding, which only a
-/// later assignment changes (also counted after the closure, as
-/// `written_after`), so the declaration alone is no write of the loop.
 fn loop_mutated_set(block: &Block, loop_vars: &[RcLocal]) -> FxHashSet<RcLocal> {
     let mut set: FxHashSet<RcLocal> = loop_vars.iter().cloned().collect();
     collect_written_outside_closures(block, &mut set);
@@ -240,10 +204,6 @@ fn collect_written_outside_closures(block: &Block, set: &mut FxHashSet<RcLocal>)
     }
 }
 
-/// For every `Upvalue::Copy(L)` in a closure embedded in `statement`'s expressions
-/// where `L` is `mutated` (written again while the closure may run), replace
-/// `L` with a fresh `snap` in the closure body and the upvalue, returning the
-/// `local snap = L` declarations to insert.
 fn snapshot_value_captures(statement: &mut Statement, mutated: &dyn Fn(&RcLocal) -> bool) -> Vec<Statement> {
     let mut snapshots = Vec::new();
     if let Some(mut definition) = define_self_capture(statement) {
@@ -264,16 +224,6 @@ fn snapshot_value_captures(statement: &mut Statement, mutated: &dyn Fn(&RcLocal)
                     _ => None,
                 })
                 .collect();
-            // De-inline duplicates a region by SHALLOW-cloning the `RValue::Closure`,
-            // so sibling duplicates can share one Function Arc while keeping separate
-            // `upvalues` vectors. Snapshotting mutates the function body recursively;
-            // sharing would leak the L->snap rename to siblings (which do not receive
-            // this instance's declaration). Clone the entire function/closure tree,
-            // including nested closure bodies, before applying the map. A memo preserves
-            // recursive closure graphs without minting duplicate nodes indefinitely.
-            // A body only this closure holds is renamed in place: a clone would
-            // share its parameters with the dropped original, and a parameter
-            // nothing reads would no longer look unused.
             if !to_snapshot.is_empty() && Arc::strong_count(&closure.function.0) > 1 {
                 let mut memo = FxHashMap::default();
                 closure.function = ByAddress(clone_function_tree(&closure.function.0, &mut memo));
@@ -294,9 +244,6 @@ fn snapshot_value_captures(statement: &mut Statement, mutated: &dyn Fn(&RcLocal)
     snapshots
 }
 
-/// `L = function() ... L ... end` capturing `L` by value, where `L` is declared
-/// in this block and assigned nowhere else: each run of the block has its own
-/// `L`, holding this closure, so capturing it by reference is the same.
 fn captures_own_fresh_binding(statements: &[Statement], index: usize) -> Option<RcLocal> {
     let Statement::Assign(assign) = &statements[index] else { return None };
     let [crate::LValue::Local(target)] = assign.left.as_slice() else { return None };
@@ -315,8 +262,6 @@ fn captures_own_fresh_binding(statements: &[Statement], index: usize) -> Option<
     (writes == 1).then(|| target.clone())
 }
 
-/// Assignments to `local` in `statements` and their nested blocks, closure
-/// bodies aside, bare declarations (`declares`) not counted.
 fn count_writes(statements: &[Statement], local: &RcLocal, declares: &dyn Fn(&Statement) -> bool, writes: &mut usize) {
     for statement in statements {
         if !declares(statement) {
@@ -336,12 +281,6 @@ fn count_writes(statements: &[Statement], local: &RcLocal, declares: &dyn Fn(&St
     }
 }
 
-/// `L = function() ... L ... end` capturing `L` by value captures itself: the
-/// VM stores the closure before it reads the captures, so no snapshot taken
-/// before the statement holds it. The closure gets a binding of its own that
-/// nothing else assigns, `local own; own = function() ... own ... end`, and
-/// the statement assigns that (`L = own`). Returns the two statements to put
-/// before it.
 fn define_self_capture(statement: &mut Statement) -> Option<[Statement; 2]> {
     let Statement::Assign(assign) = statement else { return None };
     let [crate::LValue::Local(target)] = assign.left.as_slice() else { return None };
@@ -351,7 +290,6 @@ fn define_self_capture(statement: &mut Statement) -> Option<[Statement; 2]> {
     }
     let target = target.clone();
     let own = RcLocal::default();
-    // The body may be shared with de-inline duplicates (see below).
     closure.function = ByAddress(clone_function_tree(&closure.function.0, &mut FxHashMap::default()));
     replace_locals(&mut closure.function.lock().body, &FxHashMap::from_iter([(target.clone(), own.clone())]));
     for upvalue in &mut closure.upvalues {
@@ -378,8 +316,6 @@ pub(crate) fn clone_function_tree(
         return existing.clone();
     }
 
-    // Install a placeholder before descending so a self/mutually recursive
-    // closure graph resolves back to the same clone instead of recursing forever.
     let clone = Arc::new(Mutex::new(Function::default()));
     memo.insert(key, clone.clone());
 
@@ -512,10 +448,6 @@ mod tests {
         assert!(matches!(&copy.right[0], RValue::Local(local) if local == own));
     }
 
-    /// `local x; for i = 1, 3 do x = i; for j = 1, 3 do slot = function()
-    /// return x end end end`: `x` outlives the outer loop, which writes it, so
-    /// the inner closure snapshots it. A `for` variable itself is new on every
-    /// trip and is copied as it is ([`a_for_variable_needs_no_snapshot`]).
     #[test]
     fn nested_loop_preserves_enclosing_mutated_capture_snapshot() {
         let outer_counter = local("i");
@@ -579,9 +511,6 @@ mod tests {
         ));
     }
 
-    /// `for i = 1, 3 do slot = function() return i end end`: Luau gives every
-    /// trip its own `i` (the closures return 1, 2, 3), so the copy needs no
-    /// snapshot.
     #[test]
     fn a_for_variable_needs_no_snapshot() {
         let counter = local("i");
@@ -602,11 +531,6 @@ mod tests {
         assert_eq!(block[0].as_numeric_for().unwrap().block.lock().len(), 1);
     }
 
-    /// `for i = 1, 3 do local function h() end; slot = function() return h
-    /// end end`: the `local` statement binds `h` anew on every trip, so the
-    /// closure keeps its trip's `h` without a snapshot (one would make Luau
-    /// stop sharing the literal, as `h`'s own literal lets it). Assigned again
-    /// in the body, `h` is a write of the loop, and gets its snapshot.
     #[test]
     fn a_local_the_loop_body_declares_needs_no_snapshot() {
         let run = |assigned_again: bool| -> Block {
@@ -641,9 +565,6 @@ mod tests {
         assert_eq!(run(true).len(), 4, "a snapshot of one the body assigns again");
     }
 
-    /// A body only its closure holds is renamed where it is: a copy would
-    /// share the parameters with the dropped original, and an unused one would
-    /// no longer read as `_`.
     #[test]
     fn an_unshared_body_is_renamed_in_place() {
         let counter = local("i");

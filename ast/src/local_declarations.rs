@@ -5,8 +5,6 @@ use triomphe::Arc;
 
 use crate::{Assign, Block, LValue, LocalRw, RcLocal, Statement, dense::{LocalIndex, LocalVec}};
 
-/// A block, or the two arms of an `if` together, with the statement of its
-/// parent holding it.
 struct Scope {
     block: Option<Arc<Mutex<Block>>>,
     parent: usize,
@@ -14,8 +12,6 @@ struct Scope {
     depth: usize,
 }
 
-/// The innermost scope of every use of a local met so far, and its first
-/// statement there using the local.
 struct Usage {
     local: RcLocal,
     scope: usize,
@@ -26,12 +22,8 @@ struct Usage {
 /// first statement there using it.
 pub struct LocalDeclarer {
     scopes: Vec<Scope>,
-    /// The scopes being visited, outermost first.
     path: Vec<usize>,
-    /// By first use.
     usages: Vec<Usage>,
-    /// Each local's place in `usages`, the first being 1; `IGNORED` for one
-    /// this pass does not declare here.
     places: LocalVec<usize>,
     index: LocalIndex,
 }
@@ -39,7 +31,6 @@ pub struct LocalDeclarer {
 const IGNORED: usize = usize::MAX;
 
 impl Default for LocalDeclarer {
-    /// Of locals with any ids.
     fn default() -> Self {
         Self::new(1 << 63)
     }
@@ -67,8 +58,6 @@ impl LocalDeclarer {
                 *self.place(local) = self.usages.len();
             }
             place => {
-                // Scopes are visited in order, so the first statement using
-                // the local stays the first at every scope it moves out to.
                 let usage = &mut self.usages[place - 1];
                 while self.path.get(self.scopes[usage.scope].depth) != Some(&usage.scope) {
                     let scope = &self.scopes[usage.scope];
@@ -91,8 +80,6 @@ impl LocalDeclarer {
                 self.record_usage(index, local);
                 true
             });
-            // Loop binders are declared by the source loop header. They are not
-            // assignments in the parent scope and must not be predeclared there.
             if !matches!(statement, Statement::GenericFor(_) | Statement::NumericFor(_)) {
                 statement.visit_local_writes(&mut |local| {
                     self.record_usage(index, local);
@@ -148,9 +135,6 @@ impl LocalDeclarer {
     }
 }
 
-/// Prefix decisions still run in descending original-statement order. Delay
-/// physical insertions until those decisions finish so each old statement is
-/// shifted at most once, even when many separate declarations are needed.
 fn apply_declarations(block: &mut Block, mut declarations: Vec<(usize, RcLocal)>) {
     let mut first = None;
     let mut rest = Vec::new();
@@ -161,7 +145,6 @@ fn apply_declarations(block: &mut Block, mut declarations: Vec<(usize, RcLocal)>
         if let Statement::Assign(assign) = &mut block[index]
             && assign.left.iter().all(|left| left.as_local().is_some_and(|left| locals.iter().any(|(_, local)| local == left)))
         {
-            // A declaration's initializer cannot read the local it declares.
             let reads_declared_local = assign.right.iter().any(|value| {
                 value.any_local_read(&mut |read| assign.left.iter().any(|left| left.as_local() == Some(read)))
             });
@@ -203,8 +186,6 @@ fn insert_declarations(
     let old_len = read;
     let mut write = read + 1 + rest.len();
     block.resize_with(write, || Statement::Empty(crate::Empty {}));
-    // The unused suffix consists of empty slots. Swaps move those holes back
-    // toward the next insertion while moving actual statements only forward.
     for (index, statement) in std::iter::once(first).chain(rest) {
         debug_assert!(index < read);
         while read > index {
@@ -221,8 +202,6 @@ fn insert_declarations(
 
 #[cfg(test)]
 mod tests {
-    // Keep the original insertion implementation independent of the batched
-    // mover, including prefixing, duplicate destinations and self reads.
     fn legacy_apply_declarations(
         block: &mut crate::Block,
         declarations: std::collections::BTreeMap<usize, crate::FxIndexSet<crate::RcLocal>>,
@@ -313,12 +292,8 @@ mod tests {
         }
     }
 
-    /// Random nested blocks of calls reading locals: a local's declaration
-    /// opens the statement its uses' paths first differ at.
     #[test]
     fn declarations_sit_in_the_innermost_block_of_all_uses() {
-        // Each use's way down: the statement index in every block passed,
-        // and which child block of it comes next.
         type Path = Vec<(usize, usize)>;
         fn fill(random: &mut impl FnMut() -> usize, locals: &[RcLocal], depth: usize, path: &Path, uses: &mut Vec<Vec<Path>>) -> Block {
             Block((0..1 + random() % 4).map(|index| {
@@ -351,8 +326,6 @@ mod tests {
             LocalDeclarer::default().declare_locals(root.clone(), &FxHashSet::default());
             for (local, uses) in locals.iter().zip(&uses) {
                 let Some(first) = uses.first() else { continue };
-                // The blocks all uses share; two arms of one `if` share its
-                // statement only.
                 let shared = (0..first.len() - 1).take_while(|&level| uses.iter().all(|path|
                     path.len() > level + 1 && path[level] == first[level])).count();
                 let mut block = root.clone();

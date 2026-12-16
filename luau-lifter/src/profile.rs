@@ -1,4 +1,3 @@
-//! Export optional pass diagnostics after all workers finish.
 use serde::{ser::SerializeSeq, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufWriter, Write};

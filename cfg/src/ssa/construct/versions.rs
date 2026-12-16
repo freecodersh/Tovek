@@ -1,7 +1,3 @@
-//! SSA versions as numbers: renaming, copy propagation and the removal of
-//! block parameters with one value decide everything on them, and a version
-//! gets its local only where something will name it. Ids follow the order of
-//! creation, named or not.
 use std::ops::Range;
 
 use ast::{FxIndexMap as IndexMap, LocalRw, RcLocal};
@@ -17,10 +13,8 @@ use crate::{function::Function, ssa::inline::{Reads, Usages}};
 
 const NONE: u32 = u32::MAX;
 
-/// More (block, register) pairs than this are hashed.
 const DENSE_DEFINITIONS: usize = 1 << 20;
 
-/// The version each block last gave each register.
 struct Definitions {
     registers: usize,
     dense: Vec<u32>,
@@ -53,36 +47,23 @@ impl Definitions {
 struct Version {
     register: usize,
     local: Option<RcLocal>,
-    /// Loads nil.
     nil: bool,
     reads: u32,
-    /// Flows into a parameter.
     joined: bool,
-    /// Decides a branch.
     tested: bool,
-    /// Defined in an inlined copy of a function.
     copied: bool,
-    /// Assigned a copy the output keeps.
     assigned: bool,
-    /// Where it is defined and last read in the bytecode, and how many
-    /// statements read it.
     defined: u64,
     last_read: u64,
     readers: u32,
-    /// Starts as a table a constructor fills.
     table: bool,
-    /// The line of the statement defining it, and whether that loads a constant
-    /// or copies the version given.
     line: u32,
     constant: bool,
     copy_of: u32,
-    /// Written by a `for` loop: its control.
     loop_control: bool,
-    /// The version it stands for; itself unless it copies another.
     value: u32,
 }
 
-/// `left = right` between two locals.
 struct Copy {
     block: usize,
     statement: usize,
@@ -90,55 +71,37 @@ struct Copy {
     to: u32,
 }
 
-// based on "Simple and Efficient Construction of Static Single Assignment Form" (https://pp.info.uni-karlsruhe.de/uploads/publikationen/braun13cc.pdf)
 pub(super) struct Constructor<'a> {
     pub function: &'a mut Function,
     pub dfs: Vec<NodeIndex>,
-    /// The incoming edges of every block of `dfs`, and their sources in it.
     incoming: Vec<(EdgeIndex, usize)>,
     incoming_of: Vec<Range<usize>>,
-    /// Where every block of `dfs` starts in the bytecode, one past it; 0 for
-    /// one that is not of it.
     starts: Vec<u64>,
     sealed: Vec<bool>,
     incomplete: Vec<Vec<u32>>,
-    /// Of every block: its parameters, and where their arguments start in
-    /// `arguments`, one per incoming edge.
     parameters: Vec<Vec<(u32, usize)>>,
     arguments: Vec<u32>,
-    /// Locals minted while lifting, numbered by id; any other follows them.
     lifted: Range<u64>,
     other_registers: FxHashMap<u64, usize>,
     registers: Vec<Option<RcLocal>>,
-    /// Which incoming upvalue a register is.
     upvalues: Vec<Option<usize>>,
     upvalues_in: IndexMap<RcLocal, FxHashSet<RcLocal>>,
     definitions: Definitions,
     first_id: u64,
     versions: Vec<Version>,
-    /// The versions every statement reads, then those it writes.
     operands: Vec<u32>,
     copies: Vec<Copy>,
-    /// Some closure captures by reference: an incoming upvalue, or a register.
     captures_upvalue: bool,
     captures_register: bool,
     closes: bool,
     original_parameters: Vec<RcLocal>,
-    /// Registers some statement loads nil into.
     nil_loads: Vec<bool>,
     assigned: Vec<Assigned>,
-    /// Versions with the one of their register their value reads, and the
-    /// temporary that holds it first, if one does.
     updates: Vec<(u32, u32, Option<u32>)>,
     assignments: Vec<(RcLocal, RcLocal)>,
-    /// Entry-live-in non-parameter, non-upvalue versions that must be
-    /// initialized to `nil` in the entry block so SSA destruction always
-    /// sees a defining site.
     entry_nils: Vec<u32>,
 }
 
-/// A version an assignment defines that may replace the value of a variable:
-/// its block, and the version of the register before it there if one is known.
 struct Assigned {
     block: usize,
     before: Option<u32>,
@@ -227,12 +190,10 @@ impl<'a> Constructor<'a> {
         version
     }
 
-    /// Reads of a statement are at 1, writes at 2.
     fn place(&self, block: usize, statement: usize, at: u64) -> u64 {
         if self.starts[block] == 0 { 0 } else { self.starts[block] << 32 | statement as u64 * 2 + at }
     }
 
-    /// The statement of `block` that defines `version`.
     fn computed_at(&self, block: usize, version: u32) -> Option<usize> {
         let defined = self.versions[version as usize].defined;
         (defined != 0 && defined >> 32 == self.starts[block]).then_some((defined as u32 / 2).checked_sub(1)? as usize)
@@ -243,7 +204,6 @@ impl<'a> Constructor<'a> {
         self.versions[version as usize].local.get_or_insert_with(|| RcLocal::with_id(id))
     }
 
-    /// The version of a local [`Self::local`] returned.
     fn version(&self, local: &RcLocal) -> u32 {
         (local.stable_id() - self.first_id) as u32
     }
@@ -306,7 +266,6 @@ impl<'a> Constructor<'a> {
     fn find(&mut self, block: usize, register: usize) -> u32 {
         if let Some(version) = self.definitions.get(block, register) { return version; }
         let version = if !self.sealed[block] {
-            // Incomplete CFG
             let version = self.phi(block, register);
             self.incomplete[block].push(version);
             version
@@ -408,7 +367,6 @@ impl<'a> Constructor<'a> {
 
             let mut seal = seals.heads[block];
             while seal != usize::MAX {
-                // Parameters are sealed in the order they were created.
                 for parameter in std::mem::take(&mut self.incomplete[seal]) {
                     if self.upvalues[self.versions[parameter as usize].register].is_none() {
                         self.add_arguments(seal, parameter);
@@ -418,10 +376,8 @@ impl<'a> Constructor<'a> {
                 seal = seals.next[seal];
             }
         }
-        // TODO: this is a bit meh, maybe don't use argument_map directly
         let incomplete = std::mem::take(&mut self.incomplete[0]);
         let mut param_registers = Vec::with_capacity(self.function.parameters.len());
-        // A captured parameter's cell holds its entry value, read or not.
         if !incomplete.is_empty() || self.captures_register {
             for index in 0..self.function.parameters.len() {
                 let parameter = self.function.parameters[index].clone();
@@ -434,11 +390,6 @@ impl<'a> Constructor<'a> {
                 self.function.parameters[index] = new;
             }
         }
-        // Any remaining entry-live-in version belongs to a non-parameter,
-        // non-upvalue register read before being written on some path. In Luau
-        // every frame slot starts as `nil` at function entry; materialize an
-        // explicit entry `nil` definition so SSA destruction never encounters
-        // an undefined local.
         for &version in &incomplete {
             let register = self.versions[version as usize].register;
             if self.upvalues[register].is_none() && !param_registers.contains(&register) {
@@ -469,7 +420,6 @@ impl<'a> Constructor<'a> {
             ast::Statement::Close(_) => self.closes = true,
             _ => {}
         }
-        // A closure may capture the variable it is assigned to.
         let closure = if closure {
             let mut version = NONE;
             statement.visit_local_writes(&mut |local| {
@@ -518,16 +468,12 @@ impl<'a> Constructor<'a> {
         {
             let register = self.versions[version as usize].register;
             let line = assign.node_origin.1.first().unwrap_or(0);
-            // An interpolation formats the string it loaded on its first line.
             let formats = matches!(&assign.right[..], [ast::RValue::MethodCall(call) | ast::RValue::Select(ast::Select::MethodCall(call))]
                 if call.method == "format" && matches!(*call.value, ast::RValue::Local(_)));
             let before = reads.iter().find(|&&read| self.versions[read as usize].register == register).map(|&before| {
-                // A constant loaded on a line above was a variable's.
                 let constant = &self.versions[before as usize];
                 (before, (constant.constant && !formats && (1..line).contains(&constant.line)).then_some(NONE))
             }).or_else(|| reads.iter().find_map(|&read| {
-                // So is one copied for the value, on its line: a temporary is
-                // computed where it goes.
                 let copy = &self.versions[read as usize];
                 (copy.copy_of != NONE && copy.line != 0 && copy.line == line
                     && self.versions[copy.copy_of as usize].register == register).then_some((copy.copy_of, Some(NONE)))
@@ -536,8 +482,6 @@ impl<'a> Constructor<'a> {
         }
     }
 
-    /// Name every operand, parameter and argument after its value, and drop
-    /// the copies that are `gone`, in order of block and statement.
     fn write(&mut self, gone: &[(usize, usize)], keep_closes: bool) {
         let _timer = ast::prof::Timer::new(&ast::prof::C_APPLY_MAP);
         let _phase = ast::telemetry::Span::new("SSA_CONSTRUCT_APPLY_MAP");
@@ -612,12 +556,8 @@ impl<'a> Constructor<'a> {
         version
     }
 
-    /// What [`apply_local_map`] does to the source evidence of the versions in
-    /// `renamed`, and to the sets of cell versions.
     fn inherit(&mut self, renamed: &[u32], passed: &mut FxHashMap<RcLocal, FxHashMap<(NodeIndex, usize), FxHashSet<RcLocal>>>) {
         if let Some(trace) = &mut self.function.provenance {
-            // Like apply_local_map, record each direct edge in stable ID
-            // order, before chasing chains for the final source evidence.
             let mut ordered = renamed.to_vec();
             ordered.sort_unstable();
             for version in ordered {
@@ -633,7 +573,6 @@ impl<'a> Constructor<'a> {
         }
         let mut upvalues_in = std::mem::take(&mut self.upvalues_in);
         for group in upvalues_in.values_mut().chain(passed.values_mut().flat_map(|groups| groups.values_mut())) {
-            // Rebuilding a group may change its order, which reaches coalescing.
             let stays = |local: &RcLocal| {
                 let version = self.version(local);
                 self.versions[version as usize].value == version
@@ -655,7 +594,6 @@ impl<'a> Constructor<'a> {
         if self.function.provenance.is_some() { super::record_provenance(self.function); }
 
         let mut passed = FxHashMap::default();
-        // As before the first copy is propagated.
         self.inherit(&[], &mut passed);
         self.function.iteration_capture_proofs.clear();
         self.function.iteration_capture_obligations.clear();
@@ -677,7 +615,6 @@ impl<'a> Constructor<'a> {
         self.join_assigned_cells(&replaced, &mut passed);
         let again = self.assigned_again(&passed);
         let stores = again.iter().map(|&(version, _)| version).filter(|&version| !self.versions[version as usize].tested).collect::<FxHashSet<_>>();
-        // What the arms of an `if` statement store; `a and b or c` tests `b`.
         let stored = self.joins().into_iter().filter(|(_, arguments)| arguments.iter().all(|argument| stores.contains(argument)))
             .map(|(parameter, _)| parameter).collect::<Vec<_>>();
         replaced.extend(again);
@@ -709,8 +646,6 @@ impl<'a> Constructor<'a> {
         self.finish(local_count, passed)
     }
 
-    /// The pairs of versions of one variable, `replaced` the values each
-    /// assignment replaces; `stored` the joins of what arms store.
     fn record_assignments(&mut self, replaced: Vec<(u32, Vec<u32>)>, stored: Vec<u32>) {
         let assignments = replaced.into_iter().flat_map(|(version, replaced)| replaced.into_iter().map(move |before| (version, before)))
             .filter(|&(version, before)| {
@@ -719,8 +654,6 @@ impl<'a> Constructor<'a> {
             })
             .collect::<Vec<_>>();
         let arguments = self.joins().into_iter().map(|(parameter, arguments)| (parameter, arguments.to_vec())).collect::<FxHashMap<_, _>>();
-        // An expression may give a value where paths meet, unless the value
-        // comes back to it.
         let expression = |version: u32, before: u32| {
             let mut pending = vec![before];
             let mut seen = FxHashSet::default();
@@ -740,8 +673,6 @@ impl<'a> Constructor<'a> {
         }).collect();
     }
 
-    /// No loop variable is among the captures, so no certificate depends on
-    /// the registers or the closes.
     fn record_captured_upvalues(&mut self) {
         if self.captures_upvalue { crate::ssa::close_provenance::record(self.function, &FxHashMap::default()); }
     }
@@ -764,22 +695,15 @@ impl<'a> Constructor<'a> {
         )
     }
 
-    /// The versions `assigned` replaces, where it surely assigns the variable
-    /// that held them: one declared nil that nothing has read yet, or one a
-    /// closure holds by reference, which Luau does for a variable assigned
-    /// again, that nothing else assigns.
     fn replaced(
         &self,
         assigned: &Assigned,
         passed: &FxHashMap<RcLocal, FxHashMap<(NodeIndex, usize), FxHashSet<RcLocal>>>,
         joins: &FxHashSet<u32>,
-        // [`Self::loop_held`].
         held: &FxHashSet<u32>,
     ) -> Option<Vec<u32>> {
         let version = &self.versions[assigned.version as usize];
         let found = self.before(assigned)?;
-        // `for i = 1, 10 do ... end; local n = 0.5`: a new variable in a
-        // register the loop held, no earlier value of it.
         if found.iter().any(|before| held.contains(before)) { return None; }
         let declared = matches!(&found[..], &[before] if self.versions[before as usize].nil && self.versions[before as usize].reads == 0 && !self.versions[before as usize].joined);
         let alone = || {
@@ -791,10 +715,6 @@ impl<'a> Constructor<'a> {
         (declared || alone().is_some()).then_some(found)
     }
 
-    /// Luau keeps the register of a variable for it throughout its scope: what
-    /// is written to it before its last read further down is assigned to it, as
-    /// is what is computed from it: a temporary is read once, and a new
-    /// variable takes the register of none its value still reads.
     fn assigned_again(
         &self,
         passed: &FxHashMap<RcLocal, FxHashMap<(NodeIndex, usize), FxHashSet<RcLocal>>>,
@@ -860,8 +780,6 @@ impl<'a> Constructor<'a> {
         found
     }
 
-    /// The versions a `for` loop holds in its register: its control, and the
-    /// joins of those.
     fn loop_held(&self) -> FxHashSet<u32> {
         let mut held: FxHashSet<u32> = (0..self.versions.len() as u32).filter(|&version| self.versions[version as usize].loop_control).collect();
         while !held.is_empty() {
@@ -878,8 +796,6 @@ impl<'a> Constructor<'a> {
         held
     }
 
-    /// The versions the register held before `assigned`. `None` where some
-    /// path gives it no value: no variable lived there.
     fn before(&self, assigned: &Assigned) -> Option<Vec<u32>> {
         if let Some(before) = assigned.before { return Some(vec![before]); }
         let register = self.versions[assigned.version as usize].register;
@@ -888,7 +804,6 @@ impl<'a> Constructor<'a> {
         let mut found = Vec::new();
         while let Some(block) = pending.pop() {
             let edges = &self.incoming[self.incoming_of[block].clone()];
-            // shortcut: 64 blocks, look further if a variable assigned far from its declaration matters.
             if edges.is_empty() || seen.len() == 64 { return None; }
             for &(_, from) in edges {
                 if !seen.insert(from) { continue; }
@@ -900,25 +815,20 @@ impl<'a> Constructor<'a> {
         }
         found.sort_unstable();
         found.dedup();
-        // A loop brings the version itself back.
         found.retain(|&version| version != assigned.version);
         Some(found)
     }
 
-    /// Luau never reuses the register of a parameter: a closure that captures
-    /// one holds every value assigned to it.
     fn join_parameter_cells(&self, passed: &mut FxHashMap<RcLocal, FxHashMap<(NodeIndex, usize), FxHashSet<RcLocal>>>) {
         for (parameter, entry) in self.original_parameters.iter().zip(&self.function.parameters) {
             let Some(cells) = passed.get_mut(parameter) else { continue };
             let Some(&opened) = cells.keys().min() else { continue };
             let register = self.register_of(parameter);
-            // The entry value has no register of its own where nothing reads it.
             *cells = FxHashMap::from_iter([(opened, self.versions.iter().filter(|version| Some(version.register) == register)
                 .filter_map(|version| version.local.clone()).chain([entry.clone()]).collect())]);
         }
     }
 
-    /// A closure that captures a variable holds every value assigned to it.
     fn join_assigned_cells(
         &self,
         replaced: &[(u32, Vec<u32>)],
@@ -929,7 +839,6 @@ impl<'a> Constructor<'a> {
             let edges = self.incoming_of[block].len();
             parameters.iter().map(move |&(parameter, first)| (parameter, first..first + edges))
         }).collect::<FxHashMap<_, _>>();
-        // A cell nothing but a join gives its value was assigned before it.
         let joined = passed.iter().filter(|(register, _)| !self.function.inlined_elsewhere && self.function.reassigned_captures.contains(*register))
             .flat_map(|(_, cells)| cells.values())
             .filter(|cell| cell.iter().all(|member| arguments.contains_key(&self.version(member))))
@@ -964,8 +873,6 @@ impl<'a> Constructor<'a> {
         }
     }
 
-    /// The values `if x == K then x = y end` gives a variable: the one kept,
-    /// and where both meet.
     fn defaults(&self) -> Vec<u32> {
         let mut found = Vec::new();
         for (parameters, edges) in self.parameters.iter().zip(&self.incoming_of) {
@@ -989,14 +896,12 @@ impl<'a> Constructor<'a> {
         found
     }
 
-    /// Every parameter and its arguments.
     fn joins(&self) -> Vec<(u32, &[u32])> {
         self.parameters.iter().zip(&self.incoming_of).flat_map(|(parameters, edges)| {
             parameters.iter().map(|&(parameter, first)| (parameter, &self.arguments[first..first + edges.len()]))
         }).collect()
     }
 
-    /// What a parameter always is, if it only takes one value or itself.
     fn alike(parameters: &[(u32, &[u32])]) -> FxHashMap<u32, u32> {
         let mut alike = FxHashMap::default();
         loop {
@@ -1010,7 +915,6 @@ impl<'a> Constructor<'a> {
         alike
     }
 
-    /// The versions that join a different one of their register in a parameter.
     fn joined_versions(&self) -> FxHashSet<u32> {
         let parameters = self.joins();
         let alike = Self::alike(&parameters);
@@ -1018,8 +922,6 @@ impl<'a> Constructor<'a> {
             .flat_map(|(_, arguments)| arguments.iter().copied()).collect()
     }
 
-    /// The copies that became another name of their value: where they stand,
-    /// in order of block and statement, and what they define.
     fn propagate_copies(
         &mut self,
         passed: &FxHashMap<RcLocal, FxHashMap<(NodeIndex, usize), FxHashSet<RcLocal>>>,
@@ -1032,16 +934,11 @@ impl<'a> Constructor<'a> {
                 || register.as_ref().is_some_and(|register| !passed.is_empty() && passed.contains_key(register)))
             .collect::<Vec<_>>();
         let mut copies = std::mem::take(&mut self.copies);
-        // A parameter keeps its register throughout: a copy into it is an
-        // assignment of the source.
         let parameters = self.original_parameters.iter().filter(|_| !self.function.inlined_elsewhere)
             .map(|parameter| self.register_of(parameter)).collect::<FxHashSet<_>>();
-        // A variable assigned again keeps its values apart from what they copy,
-        // as does one whose value joins another from a second variable.
         let variables = replaced.iter().flat_map(|(version, replaced)| replaced.iter().chain([version])).copied()
             .chain(self.defaults()).collect::<FxHashSet<_>>();
         let cell = |version: u32| cells[self.versions[version as usize].register];
-        // `a or b` tests a copy of `a`.
         let takes_over = |copy: &Copy| !self.function.inlined_elsewhere && self.versions[copy.from as usize].joined && !self.versions[copy.from as usize].tested
             && self.versions[copy.to as usize].reads > 1 && !self.versions[copy.from as usize].copied
             && !cell(copy.from) && !cell(copy.to);
@@ -1069,7 +966,6 @@ impl<'a> Constructor<'a> {
         gone
     }
 
-    /// A version without a local has no source evidence.
     fn compatible(&self, left: u32, right: u32) -> bool {
         match (&self.versions[left as usize].local, &self.versions[right as usize].local) {
             (Some(left), Some(right)) => left.source_bindings_compatible(right),
@@ -1077,9 +973,6 @@ impl<'a> Constructor<'a> {
         }
     }
 
-    /// [`remove_unnecessary_params`] without cells: every argument is a local
-    /// and the edges of a block agree. A block is reached without passing it
-    /// first, so a parameter with one value never takes it from its own block.
     fn remove_parameters(&mut self) -> Vec<u32> {
         let _timer = ast::prof::Timer::new(&ast::prof::C_REMOVE_PARAMS);
         let _phase = ast::telemetry::Span::new("SSA_CONSTRUCT_REMOVE_PARAMS");
@@ -1120,8 +1013,6 @@ impl<'a> Constructor<'a> {
         crate::ssa::close_provenance::apply_local_map(self.function, &map);
     }
 
-    /// Diagnostics record the maps, and which of two type hints a version
-    /// keeps depends on their order: rewrite the function after each step.
     fn finish_in_place(
         mut self,
         local_count: usize,

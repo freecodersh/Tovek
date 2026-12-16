@@ -1,5 +1,3 @@
-//! End-to-end raw provenance fixture compiled by the real Luau compiler.
-
 use base64::Engine;
 use luau_lifter::upvalue_analysis::{AnalysisStatus, CaptureKind, UpvalueAccessKind};
 use std::collections::BTreeMap;
@@ -184,10 +182,6 @@ fn folder_artifacts_are_identical_across_thread_counts() {
 
     let single_files = collect_files(&single);
     let parallel_files = collect_files(&parallel);
-    // The audited analysis manifest intentionally records the requested worker
-    // count and exact command line, so that one metadata file differs between
-    // runs. Source outputs and all content-addressed sidecars must remain
-    // byte-identical regardless of scheduling.
     let mut single_stable = single_files.clone();
     let mut parallel_stable = parallel_files.clone();
     let manifest_path = PathBuf::from(".tovek-analysis").join("manifest.json");

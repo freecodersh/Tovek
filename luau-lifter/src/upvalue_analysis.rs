@@ -1,9 +1,3 @@
-//! Immutable upvalue provenance extracted directly from Luau bytecode.
-//!
-//! This module deliberately runs before lifting/SSA. Later passes may rename,
-//! merge, materialize, or synthesize locals and closures, but they must never be
-//! asked to reconstruct the ordered VM slots or raw VAL/REF/UPVAL capture chain.
-
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -279,28 +273,20 @@ pub struct ScriptUpvalueAnalysis {
     pub prototypes: Vec<PrototypeAnalysis>,
     pub functions: Vec<FunctionUpvalueAnalysis>,
     pub diagnostics: Vec<AnalysisDiagnostic>,
-    /// Additive V2 audit. Names are associated with binding IDs and exact input
-    /// origins; unmatched/ambiguous records remain in the denominator.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_recovery: Option<serde_json::Value>,
-    /// Inferred local names and their evidence on the final binding graph.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_inference: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding_provenance: Option<serde_json::Value>,
-    /// Bounded input-slot immutability proof, separate from name/ownership facts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_effects: Option<serde_json::Value>,
-    /// Existing conditional IR lowered to statements, including explicit refusals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditional_lowering: Option<serde_json::Value>,
-    /// Private property diamonds reconstructed with explicit selected-value locals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_constructors: Option<serde_json::Value>,
-    /// Private prefix values retained across a delayed native list constructor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_open_list_snapshots: Option<serde_json::Value>,
-    /// Vector constant spelling and any retained constructor binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub materialize_vectors: Option<serde_json::Value>,
 }
@@ -1598,9 +1584,6 @@ pub(crate) fn decode_source_lines(function: &Function) -> Vec<Option<u32>> {
         return Vec::new();
     };
 
-    // PCs and their absolute-line intervals are both visited in order. Keep
-    // their wrapping prefix sums directly instead of allocating two temporary
-    // arrays before producing the same optional line for each instruction.
     let mut last_offset = 0u8;
     let mut last_line = 0i32;
     let mut last_interval = usize::MAX;
@@ -1610,8 +1593,6 @@ pub(crate) fn decode_source_lines(function: &Function) -> Vec<Option<u32>> {
         .map(|pc| {
             let interval = pc >> gap_log2;
             if interval != last_interval {
-                // Consecutive PCs can advance by at most one interval, even
-                // when gap_log2 is zero. Missing metadata stays unknown.
                 last_interval = interval;
                 absolute_line = abs_deltas.get(interval).map(|&delta| {
                     last_line = last_line.wrapping_add(delta as i32);

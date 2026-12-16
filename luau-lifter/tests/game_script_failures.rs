@@ -1,14 +1,7 @@
-//! Shapes of game scripts that failed whole or never finished (#10, #11, #12).
-//!
-//! Each `fixtures/<name>.luau` was compiled with Luau 0.745:
-//! `luau-compile --binary -O2 -g1 <name>.luau`.
-
 fn decompile(bytecode: &[u8]) -> String {
     luau_lifter::try_decompile_bytecode_with_options(bytecode, 1, None, Default::default()).expect("fixture decompiles")
 }
 
-/// Past 64 such tests the code after them was copied into both arms of each,
-/// so memory grew without bound (#10).
 #[test]
 fn long_guard_chain_shares_its_tail() {
     let source = decompile(include_bytes!("fixtures/long_guard_chain.luaubc"));
@@ -16,8 +9,6 @@ fn long_guard_chain_shares_its_tail() {
     assert!(source.lines().count() < 1500, "{}", source.lines().count());
 }
 
-/// "residual goto/label would be invalid Luau" (#11, #12); the `while` helper
-/// decompiled, but lost what its second loop found.
 #[test]
 fn a_return_from_a_loop_skips_the_code_after_it() {
     let source = decompile(include_bytes!("fixtures/loop_return_past_code.luaubc"));
@@ -28,14 +19,12 @@ fn a_return_from_a_loop_skips_the_code_after_it() {
     assert!(region.contains(&format!("\n\t\t{found} = ")), "the second loop's result is lost:\n{source}");
 }
 
-/// "an open SETLIST without a proved native constructor" (#11).
 #[test]
 fn nested_lists_ending_in_open_calls_stay_constructors() {
     let source = decompile(include_bytes!("fixtures/table_open_list_nested.luaubc"));
     assert!(!source.contains("table.pack"), "{source}");
 }
 
-/// "cannot preserve open call results across an operation" (#11).
 #[test]
 fn builtins_take_open_call_results() {
     let source = decompile(include_bytes!("fixtures/fastpcall_open_arguments.luaubc"));
@@ -44,7 +33,6 @@ fn builtins_take_open_call_results() {
     }
 }
 
-/// "residual goto/label would be invalid Luau".
 #[test]
 fn loops_only_a_return_leaves() {
     let source = decompile(include_bytes!("fixtures/loops_without_exit.luaubc"));
@@ -53,7 +41,6 @@ fn loops_only_a_return_leaves() {
     assert!(source.contains("\n\t\t\t\treturn v.name\n"), "{source}");
 }
 
-/// "residual goto/label would be invalid Luau".
 #[test]
 fn inlined_returns_out_of_loops_meet_other_paths() {
     let source = decompile(include_bytes!("fixtures/inlined_loop_results.luaubc"));
@@ -62,7 +49,6 @@ fn inlined_returns_out_of_loops_meet_other_paths() {
     assert!(source.contains("\tdropFirst()\n\tprint(\"dropped\")"), "{source}");
 }
 
-/// "an open SETLIST without a proved native constructor".
 #[test]
 fn list_items_with_loops_stay_constructors() {
     let source = decompile(include_bytes!("fixtures/list_item_loops.luaubc"));
@@ -71,8 +57,6 @@ fn list_items_with_loops_stay_constructors() {
     }
 }
 
-/// "residual goto/label would be invalid Luau" past some length, a copy of
-/// the rest of the chain in both parts of each test before that.
 #[test]
 fn elseif_tests_with_inlined_calls_stay_a_chain() {
     let source = decompile(include_bytes!("fixtures/elseif_inlined_tests.luaubc"));
@@ -81,24 +65,18 @@ fn elseif_tests_with_inlined_calls_stay_a_chain() {
     assert_eq!(source.matches(" and peek() == ").count(), 15, "{source}");
 }
 
-/// A panic. Compiled at `-O1 -g1`.
 #[test]
 fn a_captured_parameter_nothing_reads() {
     let source = decompile(include_bytes!("fixtures/captured_parameter_unread.luaubc"));
     assert!(source.contains("(p)\n\tp = v.load()\n\treturn function()\n\t\treturn p, v.generation\n"), "{source}");
 }
 
-/// "residual goto/label would be invalid Luau". Compiled at `-O2 -g0`.
 #[test]
 fn a_captured_variable_is_not_the_loops_own() {
     let source = decompile(include_bytes!("fixtures/captured_loop_value.luaubc"));
     assert!(source.contains("\n\t\tlocal v\n\n\t\tif type(item) == \"number\" then\n\t\t\tv = item\n"), "{source}");
 }
 
-/// "residual goto/label would be invalid Luau" (fuzzing): `local n = 0.5`
-/// takes a register the `for` loop before held, and a closure captures it
-/// by reference (an assignment Luau dropped as dead code). Its value is
-/// assigned no earlier value of the loop's: a variable of its own.
 #[test]
 fn a_captured_variable_in_a_loop_register_is_its_own() {
     let source = decompile(include_bytes!("fixtures/captured_after_loop.luaubc"));

@@ -38,29 +38,16 @@ pub(crate) use has_side_effects;
 pub fn is_total_pure(value: &crate::RValue) -> bool {
     use crate::{BinaryOperation, RValue, UnaryOperation};
     match value {
-        // Leaf reads that cannot raise and have no effect. `Global` is excluded
-        // on purpose: it is modelled as side-effecting elsewhere and is kept as a
-        // statement, so excluding it here preserves that existing behaviour.
         RValue::Local(_) | RValue::Literal(_) | RValue::VarArg(_) => true,
-        // Constructing a closure never raises and has no effect.
         RValue::Closure(_) => true,
-        // `not x` cannot raise; total iff its operand is.
         RValue::Unary(unary) if unary.operation == UnaryOperation::Not => {
             is_total_pure(&unary.value)
         }
-        // `and`/`or` only short-circuit; total iff both operands are total.
-        // Equality is intentionally excluded: tables can invoke `__eq`, and a
-        // metamethod can observe state or raise even when both operands are
-        // otherwise literals. Every other binary operator can raise too.
         RValue::Binary(binary)
             if matches!(binary.operation, BinaryOperation::And | BinaryOperation::Or) =>
         {
             is_total_pure(&binary.left) && is_total_pure(&binary.right)
         }
-        // Concatenating string/number literals and arithmetic on number
-        // literals never raise and reach no metamethod (division by zero
-        // yields inf/NaN). The compiler folds the arithmetic but never the
-        // concatenation, so `"slot" .. 1` survives as a movable value.
         RValue::Binary(binary) => {
             let text = |value: &RValue| matches!(value, RValue::Literal(crate::Literal::String(_) | crate::Literal::Number(_)));
             let number = |value: &RValue| matches!(value, RValue::Literal(crate::Literal::Number(_)));
@@ -76,12 +63,7 @@ pub fn is_total_pure(value: &crate::RValue) -> bool {
                 _ => false,
             }
         }
-        // A table constructor with a computed key can raise for nil/NaN even
-        // though evaluating the key itself has no side effect. Only literal
-        // keys known to be valid table keys are total; all computed keys are
-        // conservatively retained.
         RValue::Table(table) => is_total_table(table),
-        // An if-expression raises only if one of its (evaluated) parts does.
         RValue::IfExpression(if_expression) => {
             is_total_pure(&if_expression.condition)
                 && is_total_pure(&if_expression.then_value)

@@ -1,10 +1,3 @@
-//! Recover statement-shaped construction from unreadable scalar expressions.
-//!
-//! Luau's SSA lowering turns repeated `text = text .. part` updates into one
-//! deeply left-associated concat tree. Re-emitting that tree as a single return
-//! obscures both intent and evaluation order. This pass splits only long concat
-//! spines; other expression kinds remain owned by their original collapse pass.
-
 use rustc_hash::FxHashSet;
 
 use crate::{
@@ -16,7 +9,6 @@ const MIN_CONCAT_OPERATORS: usize = 4;
 const MAX_ACTIVE_LOCALS: usize = 200;
 
 pub fn rebalance_expressions(block: &mut Block) {
-    // Every rewrite starts at one of these statements.
     let marked = crate::functions::marked(block, |body| body.any_statement(&mut |statement|
         conditional_assignment_parts(statement).is_some() || return_concat_parts_spine(statement)
             || matches!(statement, Statement::Assign(assign) if matches!(assign.right.as_slice(), [value] if long_concat_spine(value)))));
@@ -33,9 +25,6 @@ struct FunctionContext {
 }
 
 impl FunctionContext {
-    /// Only a split `return` mints a local, and no rewrite creates one. The
-    /// name snapshot precedes nested closure rewrites, so it is taken eagerly,
-    /// but only for a function that owns such a `return`.
     fn new(block: &mut Block, parameter_count: usize) -> Self {
         let mut reserved = FxHashSet::default();
         let mut local_headroom = 0;
@@ -168,7 +157,6 @@ fn conditional_assignment_parts(
     let LValue::Local(local) = &assign.left[0] else {
         return None;
     };
-    // At least two selected arms plus a fallback: the root must be `or`.
     if !matches!(&assign.right[0], RValue::Binary(binary) if binary.operation == BinaryOperation::Or) {
         return None;
     }
@@ -179,9 +167,6 @@ fn conditional_assignment_parts(
     let mut terms = Vec::new();
     collect_or_terms(&assign.right[0], &mut terms);
     let fallback = terms.pop()?;
-    // A single `condition and value or fallback` is still compact and familiar.
-    // The readability cliff starts at a chained selection with at least two
-    // conditions (the nested-if shape this recovery targets).
     if terms.len() < 2 {
         return None;
     }
@@ -199,8 +184,6 @@ fn conditional_assignment_parts(
     if assign.prefix && reads_rendered_name(&assign.right[0], local) {
         return None;
     }
-    // Clone only after every refusal gate has passed. Keep the original
-    // accepted-path copy order: fallback, then each condition/value pair.
     let fallback = clone_rebalance_part(fallback);
     let arms = terms.into_iter().map(|term| {
         let RValue::Binary(binary) = term else { unreachable!() };
@@ -292,10 +275,6 @@ fn reads_rendered_name(value: &RValue, destination: &RcLocal) -> bool {
 fn contains_global_rendered_name(value: &RValue, name: &str) -> bool {
     match value {
         RValue::Global(global) => global.0 == name.as_bytes(),
-        // Moving a closure initializer below `local name` changes lexical
-        // resolution inside its body too: an AST `Global("name")` would render
-        // as a capture of the newly introduced local. Traverse function bodies
-        // explicitly because `Closure::Traverse` intentionally stops there.
         RValue::Closure(closure) => {
             block_contains_global_rendered_name(&closure.function.lock().body, name)
         }
@@ -350,9 +329,6 @@ fn return_concat_parts_spine(statement: &Statement) -> bool {
         if matches!(return_.values.as_slice(), [value] if long_concat_spine(value)))
 }
 
-/// The collector yields one part plus one per left-spine concat. Most
-/// callers have an unrelated or short RHS: prove eligibility without
-/// cloning any of their subtrees, stopping after four operators.
 fn long_concat_spine(value: &RValue) -> bool {
     let mut spine = value;
     for _ in 0..MIN_CONCAT_OPERATORS {
@@ -423,7 +399,6 @@ mod tests {
     use parking_lot::Mutex;
     use triomphe::Arc;
 
-    // Original eager-copy paths, including every former refusal gate.
     fn conditional_assignment_parts_reference(
         statement: &Statement,
     ) -> Option<(RcLocal, bool, ConditionalArms, RValue)> {
@@ -446,9 +421,6 @@ mod tests {
         let mut terms = Vec::new();
         collect_or_terms(&assign.right[0], &mut terms);
         let fallback = super::clone_rebalance_part(terms.pop()?);
-        // A single `condition and value or fallback` is still compact and familiar.
-        // The readability cliff starts at a chained selection with at least two
-        // conditions (the nested-if shape this recovery targets).
         if terms.len() < 2 {
             return None;
         }
@@ -467,7 +439,6 @@ mod tests {
         }
         Some((local.clone(), assign.prefix, arms, fallback))
     }
-
 
     fn long_concat_parts_reference(value: &RValue) -> Option<Vec<RValue>> {
         let mut parts = Vec::new();
@@ -556,7 +527,6 @@ mod tests {
             }
         }
         for width in [64, 256, 1024] {
-            // This was formerly cloned in full even though its root is not a concat.
             let value: RValue = crate::Call::new(Global::from("observe").into(),
                 (0..width).map(|_| Literal::String(vec![0xff; 128]).into()).collect()).into();
             let (actual, clones) = measured(|| super::long_concat_parts(&value));

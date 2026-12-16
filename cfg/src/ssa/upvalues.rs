@@ -9,11 +9,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::function::Function;
 
-/// The by-reference upvalues a statement captures — closures sitting directly on
-/// an assignment's right-hand side, matching the forward pass's detection in
-/// `UpvaluesOpen::new`. (At SSA-construction time the lifter emits every
-/// `NEWCLOSURE` as its own `tmp = function … end`, so a closure passed as a call
-/// argument is still a top-level RHS here.)
 fn ref_upvalues(statement: &ast::Statement) -> impl Iterator<Item = &ast::RcLocal> {
     statement
         .as_assign()
@@ -27,19 +22,12 @@ fn ref_upvalues(statement: &ast::Statement) -> impl Iterator<Item = &ast::RcLoca
         })
 }
 
-/// How a statement defines a given (old) local — see `UpvaluesOpen::def_kind`.
 enum DefKind {
-    /// A `nil`-literal assignment (declaration shape) writing this SSA version.
     Nil(ast::RcLocal),
-    /// A definition by any other means.
     Other,
-    /// Not a definition of the local.
     NotDef,
 }
 
-/// Dense handles keep reaching-open state constant-sized per register. Union
-/// by size and path compression bound union/find work; a separate minimum site
-/// preserves the old canonical label regardless of predecessor visitation order.
 #[derive(Default)]
 struct OpenLabels {
     sites: FxHashMap<(ast::RcLocal, NodeIndex, usize), usize>,
@@ -92,15 +80,10 @@ impl OpenLabels {
 
 #[derive(Debug)]
 pub(crate) struct UpvaluesOpen<'a> {
-    // Each interval carries the stable minimum `(block, statement)` open site.
-    // During dataflow, dense union-find handles replace growing sets of sites.
-    // `mark_upvalues` uses that representative as the cell-group label; CLOSE is a transfer kill, not a name heuristic.
     pub open: FxHashMap<
         NodeIndex,
         FxHashMap<ast::RcLocal, RangeInclusiveMap<usize, IndexSet<(NodeIndex, usize)>>>,
     >,
-    // Construction keeps this immutable until every open-cell query finishes.
-    // Borrow it instead of cloning every SSA identity and register handle.
     old_locals: &'a FxHashMap<ast::RcLocal, ast::RcLocal>,
     /// Definitions reaching a loop whose cell stays open around it (see
     /// `extend_loop_carried_cells`): the register, the cell's open-location
@@ -133,7 +116,7 @@ mod tests {
         for close_before_join in [false, true] {
             let mut function = Function::new(0);
             let entry = function.new_block();
-            let join = function.new_block(); // deliberately visited before arm
+            let join = function.new_block();
             let arm = function.new_block();
             function.set_entry(entry);
             function.graph_mut().add_edge(entry, join, BlockEdge::default());
@@ -223,7 +206,6 @@ mod tests {
                     function.graph_mut().add_edge(node, target, BlockEdge::default());
                 }
             }
-            // SSA construction removes the blocks nothing reaches.
             let reached = petgraph::visit::Walker::iter(petgraph::visit::Dfs::new(function.graph(), nodes[0]), function.graph()).collect::<Vec<_>>();
             for node in nodes { if !reached.contains(&node) { function.remove_block(node); } }
             let mut reference = UpvaluesOpen::new_reference(&function, &old_locals);
@@ -354,8 +336,6 @@ mod tests {
         ]);
         assert_eq!(analysis.consumed_versions(&function), before);
         assert!(!before.contains(&child_only));
-        // LocalRw reads captures from the outer Closure value, not its shared
-        // function Arc. The immutable census cannot observe body publication.
         assert_eq!(function.block(entry).unwrap()[0].values_read(), vec![&reference, &copy]);
     }
 
@@ -368,15 +348,11 @@ impl<'a> UpvaluesOpen<'a> {
         let mut labels = OpenLabels::default();
         let mut ranges_by_node = FxHashMap::default();
         let mut incoming: FxHashMap<NodeIndex, Open> = FxHashMap::default();
-        // Nothing is open before a capture (and every block is reached).
         let mut work = function.blocks()
             .filter(|(_, block)| block.iter().any(|statement| ref_upvalues(statement).next().is_some()))
             .map(|(node, _)| node).collect::<VecDeque<_>>();
         let mut queued = work.iter().copied().collect::<FxHashSet<_>>();
 
-        // A CLOSE at statement zero erases the entire incoming interval. Its
-        // reaching sites never coexist in an output range, so merging them at
-        // the join would incorrectly identify cells from distinct close epochs.
         let killed_at_entry: FxHashMap<_, FxHashSet<_>> = function.blocks()
             .filter_map(|(node, block)| match block.first() {
                 Some(ast::Statement::Close(close)) =>
@@ -433,9 +409,6 @@ impl<'a> UpvaluesOpen<'a> {
                         }
                     }
                 }
-                // Only newly open registers need propagation. All previously
-                // emitted ranges and successor states retain label handles;
-                // unioning a late predecessor updates their cells transitively.
                 if changed && queued.insert(successor) {
                     work.push_back(successor);
                 }
@@ -477,10 +450,6 @@ impl<'a> UpvaluesOpen<'a> {
         let mut queued = FxHashSet::from_iter([entry]);
         let mut visited = FxHashSet::default();
         incoming.insert(entry, Open::default());
-        // Monotone reaching-open dataflow. A visited successor must be revisited
-        // when another predecessor contributes an open cell. The former DFS
-        // skipped that edge, splitting a conditionally-created callback's cell
-        // from a second callback created after the merge.
         while let Some(node) = work.pop_front() {
             queued.remove(&node);
             visited.insert(node);
@@ -530,9 +499,6 @@ impl<'a> UpvaluesOpen<'a> {
         this
     }
 
-    /// Two opens of the same VM register belong to one cell when a path reaches
-    /// the latter without CLOSE. Unify their site labels transitively; a CLOSE
-    /// kills the reaching set above and therefore keeps distinct epochs apart.
     #[cfg(test)]
     fn canonicalize_overlapping_opens(&mut self) {
         use std::collections::BTreeMap;
@@ -573,58 +539,11 @@ impl<'a> UpvaluesOpen<'a> {
         }
     }
 
-    /// Pull a by-reference-captured local's *cross-block `nil` initializer* into
-    /// the same open region as its captures, so every version of the cell is
-    /// grouped into one variable by `construct::mark_upvalues`.
-    ///
-    /// The forward pass above marks a captured local open only from the
-    /// closure-creating statement onward (and into successors). When the local
-    /// is declared (and `nil`-initialized) in a block that *dominates* the block
-    /// where the connection is assigned — the classic
-    /// ```text
-    /// local conn            -- entry block
-    /// if cond then
-    ///     conn = sig:Connect(function() conn:Disconnect() end)  -- successor block
-    /// end
-    /// ```
-    /// pattern — that `nil` version is never seen as open. `mark_upvalues` then
-    /// leaves it out of the upvalue group: it survives as a separate dead
-    /// `local conn = nil`, the reassignment is re-declared as a fresh `local`,
-    /// and a final captured write whose result no surviving reader references
-    /// collapses to `local _ = ...`. That is a correctness bug — the closures
-    /// call `:Disconnect()` on the still-`nil` declaration.
-    ///
-    /// The fix walks backward from each capture to the reaching definition,
-    /// carrying the *same* open-location set so the group key
-    /// (`open_locations.first()`, the only thing `mark_upvalues` reads) is
-    /// preserved and the declaration lands in the capture's group. It is
-    /// deliberately conservative to avoid absorbing unrelated values that merely
-    /// share a bytecode register (the lifter maps one register to one original
-    /// local for the whole function):
-    ///   * It never scans the capture's *own* block. A same-block reaching
-    ///     definition is already handled correctly by the forward pass, and is
-    ///     usually the `:Connect` receiver temp (`conn = sig:Connect(...)`
-    ///     reuses `conn`'s register for `sig`) — absorbing it would wrongly
-    ///     forbid inlining `sig`.
-    ///   * It only groups a cross-block definition that is a `nil` literal — the
-    ///     shape of a `local x`/`local x = nil` declaration. A non-`nil`
-    ///     reaching definition is a distinct value (or a parameter), so the walk
-    ///     stops without grouping it.
-    ///   * It stops at a `Close` of the local (a reused register's previous
-    ///     cell boundary) and never marks live-through blocks, so it only ever
-    ///     adds coverage at the one declaration site.
     fn extend_open_backward<const LAZY_CONSUMED: bool>(&mut self, function: &Function) {
-        // Extension only publishes at a predecessor's reaching declaration.
-        // An edgeless graph cannot enqueue one, regardless of captures/CLOSE
-        // inside its block. Keep the forward intervals and cell labels intact.
         if LAZY_CONSUMED && function.graph().edge_count() == 0 {
             ast::telemetry::count("ssa_upvalues_backward_edgeless_skipped", 1);
             return;
         }
-        // Seed: one entry per (block, captured local) — the lowest open
-        // statement index there and its canonical single open site. Collected
-        // into a Vec and sorted so processing order, and therefore the result,
-        // is independent of `FxHashMap`/`IndexSet` iteration order (determinism).
         let mut starts: Vec<(NodeIndex, usize, ast::RcLocal, (NodeIndex, usize))> = Vec::new();
         for (&node, locals) in &self.open {
             for (local, ranges) in locals {
@@ -642,39 +561,9 @@ impl<'a> UpvaluesOpen<'a> {
             return;
         }
 
-        // SSA versions whose value is consumed by *real* code — read by some
-        // statement other than as a closure's by-reference upvalue, then
-        // propagated backward through block-parameters (phis), since a phi whose
-        // result is consumed also consumes its incoming arguments. (A `Close`
-        // reads nothing, so it never marks anything consumed.) We only pull a
-        // `nil` declaration into a captured cell when that exact `nil` version is
-        // NOT consumed, i.e. it is purely a captured handle whose only readers
-        // are the closures (the connection pattern). When the value is also used
-        // by ordinary code — e.g. `local x; if c then x = ... end; if not x then
-        // ... end` with `x` captured elsewhere — the regular phi/copy coalescing
-        // already unifies the `nil` default with the assigned versions;
-        // force-merging it into the upvalue cell would only make the out-of-SSA
-        // pass materialize the default in every branch (a readability
-        // regression). Working at version (not original-local) granularity also
-        // keeps an unrelated temp that merely reuses the register — e.g. the
-        // `game:GetService(...)` receiver — from being mistaken for a read of
-        // the captured cell.
-        // Most captures never reach a cross-block nil declaration. Build this
-        // whole-function read/phi census only when that decision is needed.
-        // Its inputs (function and old_locals) are immutable here; mark_open
-        // changes only self.open and therefore cannot invalidate the result.
         let consumed = std::cell::OnceCell::new();
         if !LAZY_CONSUMED { consumed.set(self.consumed_versions(function)).unwrap(); }
 
-        // The set of blocks in which each original local is captured by
-        // reference. We only pull a declaration into a cell whose captures are
-        // confined to a *single* block. When a local is captured by closures in
-        // more than one block, its cell spans a control-flow merge (e.g. a task
-        // handle captured by a worker closure in one branch and by a cleanup
-        // closure after the merge): the forward pass groups each capture site
-        // separately, so force-merging the shared `nil` declaration into one of
-        // them would desynchronize the others — an unsound coalescing. Confining
-        // to one capture block keeps the cell free of such merges.
         let mut capture_blocks: FxHashMap<ast::RcLocal, FxHashSet<NodeIndex>> =
             FxHashMap::default();
         for (node, block) in function.blocks() {
@@ -687,11 +576,6 @@ impl<'a> UpvaluesOpen<'a> {
             }
         }
 
-        // Predecessor blocks left to scan, from their end: `(block, start_idx)`
-        // where `starts[start_idx]` holds `(.., local, site)`. `visited` makes
-        // each `(block, local.stable_id())` enqueued and processed at most once,
-        // which bounds the work, avoids cloning sets/locals for already-open
-        // predecessors, and keeps FIFO winner order identical to pop-time checks.
         let mut work: VecDeque<(NodeIndex, usize)> = VecDeque::new();
         let mut visited: FxHashSet<(NodeIndex, u64)> =
             FxHashSet::with_capacity_and_hasher(starts.len(), Default::default());
@@ -699,14 +583,8 @@ impl<'a> UpvaluesOpen<'a> {
             visited.insert((*node, local.stable_id()));
         }
 
-        // Only walk back when the reaching definition is *not* in the capture's
-        // own block (the cross-block case is the bug). A same-block definition
-        // or `Close` means the cell originates here and the forward pass already
-        // covers it.
         let mut preds_buf: Vec<NodeIndex> = Vec::new();
         for (si, (node, sc, local, _)) in starts.iter().enumerate() {
-            // Skip locals captured across more than one block (cell may span a
-            // merge — see `capture_blocks`).
             if capture_blocks.get(local).map_or(0, |b| b.len()) != 1 {
                 continue;
             }
@@ -740,22 +618,17 @@ impl<'a> UpvaluesOpen<'a> {
                 match block.get(i).unwrap() {
                     ast::Statement::Close(close) => {
                         if close.locals.contains(local) {
-                            decided = true; // cell boundary: stop, do not group
+                            decided = true;
                             break;
                         }
                     }
                     statement => match self.def_kind(statement, local) {
-                        // Cross-block `nil` declaration whose value no real code
-                        // consumes: the cell's initializer — group it.
                         DefKind::Nil(ref version) if !consumed
                             .get_or_init(|| self.consumed_versions(function)).contains(version) => {
                             self.mark_open(node, local, i, len, site);
                             decided = true;
                             break;
                         }
-                        // A non-`nil` (re)definition, or a `nil` default whose
-                        // value ordinary code also consumes (already unified by
-                        // phi coalescing): a distinct value — stop, don't group.
                         DefKind::Nil(_) | DefKind::Other => {
                             decided = true;
                             break;
@@ -767,16 +640,9 @@ impl<'a> UpvaluesOpen<'a> {
             if decided {
                 continue;
             }
-            // No statement defines the local here. If a block-parameter (phi)
-            // does, that merge IS the reaching definition — stop, and leave it to
-            // the regular phi coalescing. Recursing past it would reach the
-            // individual phi arms and group only the `nil` one (e.g. the `else`
-            // of `if c then x = v else x = nil end`), splitting the merge and
-            // making the out-of-SSA pass materialize the default.
             if self.block_has_phi_def(function, node, local) {
                 continue;
             }
-            // Truly live-through: keep walking back toward the declaration.
             let lid = local.stable_id();
             preds_buf.clear();
             for pred in function.predecessor_blocks(node) {
@@ -797,26 +663,6 @@ impl<'a> UpvaluesOpen<'a> {
         self.extend_loop_carried_cells(function, &starts);
     }
 
-    /// A cell open around a loop (no CLOSE before the back edge, so every
-    /// iteration's closures share it) holds one variable declared before the
-    /// loop. When the value the register has at the loop entry is dead (the
-    /// body writes the register before any read, so no loop-header phi
-    /// exists), the forward pass sees only the versions written inside the
-    /// loop, and the variable would be declared in the body: one cell per
-    /// iteration. `local label = ""; for ... do label = item.name; t[#t + 1]
-    /// = function() return label end end` printed `local name = item.name`
-    /// inside the loop (fr-core F1).
-    ///
-    /// For each block open at entry, with no phi of the register, on a cycle
-    /// through open blocks (a loop header the cell stays open around), walk
-    /// back from its predecessors where the cell is not open (the loop
-    /// entry) to the definitions reaching it and group them into the cell,
-    /// whatever their kind: an initializer, a merge (phi), an enclosing
-    /// `for` loop's variable, or, at the function entry, the parameter
-    /// (`carried`). This is the VM's own semantics: the register is one
-    /// variable from those definitions through every iteration until the
-    /// CLOSE after the loop. (A source local declared inside the loop is
-    /// closed at the end of each iteration, so it never reaches this rule.)
     fn extend_loop_carried_cells(
         &mut self,
         function: &Function,
@@ -828,9 +674,6 @@ impl<'a> UpvaluesOpen<'a> {
             block_last[node.index()] = block.len().saturating_sub(1);
         }
 
-        // Precompute `(node, local_id)` pairs open at the end of `node` in one
-        // linear pass over `self.open` so predecessor checks avoid nested map
-        // + RangeInclusiveMap lookups.
         let mut open_at_end: FxHashSet<(NodeIndex, u64)> =
             FxHashSet::with_capacity_and_hasher(starts.len(), Default::default());
         for (&node, locals) in &self.open {
@@ -842,14 +685,8 @@ impl<'a> UpvaluesOpen<'a> {
             }
         }
 
-        // Lazily cache which original locals have any incoming phi parameter
-        // at a block, so a block with many open locals scans incoming edges
-        // at most once instead of once per open local.
         let mut node_phi_cache: FxHashMap<NodeIndex, FxHashSet<u64>> = FxHashMap::default();
 
-        // First collect candidate `(start_index, entry_side)` grouped by local,
-        // checking cheap filters (`start == 0`, open-at-end, non-empty
-        // `entry_side`) before scanning incoming phi arguments.
         let mut cands_by_local: FxHashMap<u64, Vec<(usize, Vec<NodeIndex>)>> = FxHashMap::default();
         let mut local_order: Vec<u64> = Vec::new();
         for (si, (node, start, local, _)) in starts.iter().enumerate() {
@@ -898,13 +735,9 @@ impl<'a> UpvaluesOpen<'a> {
             return;
         }
 
-        // For each local with >= 1 candidate, run one linear-time iterative
-        // Tarjan SCC pass over the open-edge subgraph reachable from its
-        // candidates: a node is on an open cycle iff it has a self-loop in the
-        // open subgraph or belongs to an SCC of size >= 2.
         let mut carried_hits: Vec<(usize, Vec<NodeIndex>)> = Vec::new();
         let mut open_stamp = vec![0u32; node_bound];
-        let mut open_flags = vec![0u8; node_bound]; // bit 0: open_at_0, bit 1: open_at_end
+        let mut open_flags = vec![0u8; node_bound];
         let mut disc = vec![0u32; node_bound];
         let mut low = vec![0u32; node_bound];
         let mut on_stack = vec![0u32; node_bound];
@@ -1063,9 +896,6 @@ impl<'a> UpvaluesOpen<'a> {
                         }
                         statement => {
                             if !matches!(self.def_kind(statement, local), DefKind::NotDef) {
-                                // Only the written version: the statement may
-                                // also read the register's earlier value (a
-                                // call's function, `x = x + 1`).
                                 statement.visit_local_writes(&mut |written| {
                                     if self.old_locals.get(written) == Some(local) {
                                         found.push(Some(written.clone()));
@@ -1106,9 +936,6 @@ impl<'a> UpvaluesOpen<'a> {
         }
     }
 
-    /// True if `block` contains a definition or a `Close` of `local` that the
-    /// backward walk must respect: a block-parameter (phi) at the block entry, or
-    /// a statement def / `Close` in `[0, scan_upto)` (scanned back-to-front).
     fn block_defines_or_closes(
         &self,
         function: &Function,
@@ -1137,17 +964,6 @@ impl<'a> UpvaluesOpen<'a> {
         false
     }
 
-    /// True if `node` has a *real-merge* incoming block-parameter (phi) that
-    /// defines `local` — i.e. its incoming arguments are not all the same SSA
-    /// version. The backward walk must stop at such a merge (it is the reaching
-    /// definition, and recursing into the arms would group only the `nil` arm),
-    /// but should pass *through* a phi that is merely a copy of one version:
-    ///   * a single-predecessor block (trivial rename), or
-    ///   * a *degenerate* phi whose argument is the same version on every edge
-    ///     (the local was not actually written on any path through the merge —
-    ///     e.g. an unrelated `if` sits between the declaration and the capture).
-    /// Passing through the degenerate case lets the walk reach the real
-    /// declaration; a degenerate phi is a pure copy, so this stays sound.
     fn block_has_phi_def(
         &self,
         function: &Function,
@@ -1166,8 +982,6 @@ impl<'a> UpvaluesOpen<'a> {
             let arg = arg.as_local();
             match seen {
                 None => seen = Some(arg),
-                // A different incoming version, or a non-local argument we can't
-                // prove identical, means a genuine merge.
                 Some(prev) if prev != arg || arg.is_none() => return true,
                 Some(_) => {}
             }
@@ -1175,12 +989,6 @@ impl<'a> UpvaluesOpen<'a> {
         false
     }
 
-    /// Classify how `statement` defines (the old) `local`:
-    ///   * `Nil(v)` — a `nil`-literal assignment writing SSA version `v` (the
-    ///     shape of a `local x`/`local x = nil` declaration).
-    ///   * `Other` — a definition by any other means (a real value, a for-loop
-    ///     counter, …).
-    ///   * `NotDef` — does not define `local`.
     fn def_kind(&self, statement: &ast::Statement, local: &ast::RcLocal) -> DefKind {
         if let ast::Statement::Assign(assign) = statement {
             for (j, lhs) in assign.left.iter().enumerate() {
@@ -1199,22 +1007,12 @@ impl<'a> UpvaluesOpen<'a> {
                 }
             }
         }
-        // Non-`Assign` writers (e.g. for-loop counters) still count as a def.
         if statement.any_local_write(&mut |written| self.old_locals.get(written) == Some(local)) {
             return DefKind::Other;
         }
         DefKind::NotDef
     }
 
-    /// SSA versions whose value is consumed by *real* code: those read by a
-    /// statement otherwise than as a closure's by-reference upvalue, then closed
-    /// backward through block-parameters (a phi whose result is consumed
-    /// consumes each of its incoming arguments). A `Close` reads nothing, so it
-    /// never marks anything consumed. This distinguishes a purely-captured handle
-    /// (whose `nil` initializer flows only to the closures and the cell's
-    /// `Close`) from a local that ordinary code also uses — at version
-    /// granularity, so an unrelated temp reusing the same register does not
-    /// count.
     fn consumed_versions(&self, function: &Function) -> FxHashSet<ast::RcLocal> {
         ast::telemetry::count("ssa_upvalues_consumed_censuses", 1);
         #[cfg(test)]
@@ -1223,9 +1021,6 @@ impl<'a> UpvaluesOpen<'a> {
         let mut captured_ids: Vec<u64> = Vec::new();
         for (_, block) in function.blocks() {
             for statement in block.iter() {
-                // By-ref upvalues captured directly on this statement (a
-                // `temp = function() ... end` assignment) are captures, not real
-                // reads — exclude them.
                 captured_ids.clear();
                 for upv in ref_upvalues(statement) {
                     captured_ids.push(upv.stable_id());
@@ -1246,8 +1041,6 @@ impl<'a> UpvaluesOpen<'a> {
             }
         }
 
-        // Block-parameter (phi) back-propagation: result consumed ⇒ arguments
-        // consumed.
         let mut param_args: FxHashMap<ast::RcLocal, Vec<ast::RcLocal>> = FxHashMap::default();
         for edge in function.graph().edge_weights() {
             for (param, arg) in &edge.arguments {
@@ -1269,9 +1062,6 @@ impl<'a> UpvaluesOpen<'a> {
         consumed
     }
 
-    /// Mark `local` open over `[from, block_len - 1]` in `node`, carrying `site`
-    /// (the cell's canonical first capture, the grouping key). Any pre-existing
-    /// locations at `from` are appended after, so `site` stays `.first()`.
     fn mark_open(
         &mut self,
         node: NodeIndex,

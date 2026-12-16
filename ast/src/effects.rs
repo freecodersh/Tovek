@@ -1,5 +1,3 @@
-//! Bounded may-effect summaries. These are observations of the current tree,
-//! never proof from a type annotation and never valid across arbitrary mutation.
 use crate::{BinaryOperation, LocalRw, RValue, RcLocal, Traverse, UnaryOperation};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,7 +54,6 @@ pub(crate) fn intrinsic_with_literal_numbers(value: &RValue, is_capture: &impl F
     use crate::{Literal, Select};
     match value {
         RValue::Local(local) if is_capture(local) => Effects::CAPTURE_READ,
-        // Without an emission proof these constants may later use library lookups.
         RValue::Literal(Literal::Number(n))
             if !literal_numbers && (!n.is_finite() || n.abs().to_bits() == std::f64::consts::PI.to_bits()) => Effects::DYNAMIC_CALL,
         RValue::Literal(Literal::Vector(..) | Literal::VectorD(..)) => Effects::DYNAMIC_CALL,
@@ -173,7 +170,6 @@ pub fn may_write_capture(value: &RValue) -> bool {
         *remaining -= 1;
         let children_width = match value {
             RValue::Table(table) => table.0.len().saturating_mul(2),
-            // Capturing a cell/value does not write it or execute the body.
             RValue::Closure(_) => return false,
             _ => 0,
         };

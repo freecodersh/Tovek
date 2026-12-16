@@ -25,7 +25,6 @@ impl<'a> Chunk<'a> {
     /// instruction, 8-byte floating-point number.
     pub fn parse(input: &'a [u8]) -> IResult<&[u8], Self> {
         let (rest, header) = Header::parse(input)?;
-        // TODO: pass header to Function::parse
         let supported = header.version_number == 0x51
             && header.format == Format::Official
             && header.endianness == Endianness::Little
@@ -47,7 +46,6 @@ impl<'a> Chunk<'a> {
 mod tests {
     use super::*;
 
-    /// A Lua 5.1 header with the given `size_t` width, then no function.
     fn header(size_t_width: u8) -> Vec<u8> {
         let mut bytes = b"Lua".to_vec();
         bytes.extend([0x51, 0, 1, 4, size_t_width, 4, 8, 0]);
@@ -62,7 +60,6 @@ mod tests {
         let mut bytes = header(4);
         bytes[4] = 0x52;
         assert!(Chunk::parse(&bytes).is_err());
-        // A supported header goes on to the function, here missing.
         assert!(!matches!(Chunk::parse(&header(4)), Err(Err::Failure(error)) if error.code == ErrorKind::Verify));
     }
 }

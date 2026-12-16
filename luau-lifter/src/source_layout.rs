@@ -1,6 +1,3 @@
-//! Which source lines the arguments of a call, and the items of a list, start
-//! on: every expression Luau compiles sets the line of its instructions.
-
 use rustc_hash::FxHashMap;
 
 use crate::{instruction::Instruction, op_code::OpCode};
@@ -13,9 +10,6 @@ pub(crate) fn operand_lines(instructions: &[Instruction], lines: &[Option<u32>])
     if lines.iter().all(|line| *line == lines[0]) {
         return found;
     }
-    // Where the instruction that last wrote each register ends. An operand
-    // is evaluated once the one in the register before its own is, and
-    // writes no register below its own.
     let mut written = [0; 256];
     let mut receiver = 0;
     let mut chained = None;
@@ -24,7 +18,6 @@ pub(crate) fn operand_lines(instructions: &[Instruction], lines: &[Option<u32>])
         while matches!(instructions.get(pc), Some(Instruction::BC { op_code: LOP_NOP, .. })) { pc += 1; }
         lines.get(pc).copied().flatten()
     };
-    // The operands in `first..end`, evaluated from `begin` on.
     let operands = |written: &[usize; 256], begin: usize, first: usize, end: usize, start: Option<u32>| -> Option<Vec<(u32, u32)>> {
         let start = start?;
         let mut below = false;
@@ -43,7 +36,6 @@ pub(crate) fn operand_lines(instructions: &[Instruction], lines: &[Option<u32>])
                 | LOP_SETTABLEKS | LOP_SETTABLEN | LOP_SETUDATAKS | LOP_NEWCLASSMEMBER | LOP_RETURN => {}
                 LOP_CALL | LOP_CALLFB => {
                     let end = if b == 0 { usize::from(open) + 1 } else { usize::from(a) + usize::from(b) };
-                    // NAMECALL fetches the method once the arguments are evaluated.
                     let method = pc.checked_sub(2).is_some_and(|before| matches!(instructions[before],
                         Instruction::BC { op_code: LOP_NAMECALL | LOP_NAMECALLUDATA, a: base, .. } if base == a));
                     let begin = if method { receiver } else { written[usize::from(a)] };
@@ -57,7 +49,6 @@ pub(crate) fn operand_lines(instructions: &[Instruction], lines: &[Option<u32>])
                     if c == 0 { open = a; }
                 }
                 LOP_NAMECALL | LOP_NAMECALLUDATA => {
-                    // The receiver of a chain is called in its own register.
                     let called = written[usize::from(a)].checked_sub(1).and_then(|pc| lines[pc]);
                     if a == b && called < lines[pc] { chained = lines[pc]; }
                     receiver = written[usize::from(a)];
@@ -66,7 +57,6 @@ pub(crate) fn operand_lines(instructions: &[Instruction], lines: &[Option<u32>])
                 }
                 LOP_SETLIST => {
                     let end = if c == 0 { usize::from(open) + 1 } else { usize::from(b) + usize::from(c) - 1 };
-                    // The constructor, or its SETLIST before this one.
                     let begin = written[usize::from(a)];
                     let start = begin.checked_sub(1).and_then(|pc| lines[pc]);
                     if let Some(operands) = operands(&written, begin, usize::from(b), end, start) { found.insert(pc, operands); }

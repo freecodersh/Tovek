@@ -1,9 +1,3 @@
-//! Turns deeply right-nested `if`s whose minority branch merely bails out
-//! (e.g. `if c then <body> else return nil end`) into guard clauses
-//! (`if not c then return nil end <body>`), matching idiomatic hand-written
-//! Lua and undoing the staircase nesting the control-flow structurer leaves.
-//! Pure restructuring: control flow is preserved exactly.
-
 use std::collections::VecDeque;
 
 use crate::{
@@ -11,10 +5,6 @@ use crate::{
     UnaryOperation,
 };
 
-// Statements that divert control out of the current linear flow. `goto` is
-// deliberately excluded: it would entangle this pass with the label/goto
-// structure produced by `simplify_gotos` (and we additionally skip any `if`
-// whose branches mention a goto/label, see `guard_split`).
 fn is_guard_terminator(statement: &Statement) -> bool {
     matches!(
         statement,
@@ -41,9 +31,6 @@ pub(crate) fn contains_goto_or_label(stmts: &[Statement]) -> bool {
     })
 }
 
-// Statement count, descending into nested control structures. Used here to pick
-// the smaller branch to lift when both terminate, and by `recover_guard_continue`
-// as a body-weight heuristic ("is this body non-trivial / worth de-nesting?").
 pub(crate) fn block_size(stmts: &[Statement]) -> usize {
     stmts
         .iter()
@@ -62,12 +49,6 @@ pub(crate) fn block_size(stmts: &[Statement]) -> usize {
         .sum()
 }
 
-// Logical negation, kept readable:
-//   not (not X)  ->  X
-//   a == b       ->  a ~= b   (and vice-versa; exact in Lua, even for NaN)
-//   otherwise    ->  not (cond)   (the formatter parenthesises by precedence)
-// Relational operators are deliberately NOT flipped: `not (a < b)` differs from
-// `a >= b` when an operand is NaN, so we keep an explicit `not`.
 pub(crate) fn negate(cond: RValue) -> RValue {
     match cond {
         RValue::Unary(u) if u.operation == UnaryOperation::Not => *u.value,
@@ -101,15 +82,9 @@ enum Pull {
     Then,
 }
 
-/// Once the main branch is this large, removing one indentation level is a
-/// larger readability win than the small cost of an explicit `not (...)`.
 const COMPLEX_NEGATION_DENEST_MIN_BODY_SIZE: usize = 4;
 const MAX_LIFTED_GUARD_BODY_SIZE: usize = 2;
 
-/// A lifted else-guard is worthwhile only when its negation is already compact
-/// (`not flag`, `a ~= b`, double-not removal), or a later condition-normalization
-/// step can De-Morgan it into at least one simpler operand. Refuse arithmetic,
-/// relational and plain boolean spines that would merely gain `not (...)`.
 fn negation_is_readable(condition: &RValue) -> bool {
     match condition {
         RValue::Local(_)
@@ -139,12 +114,6 @@ fn negation_is_readable(condition: &RValue) -> bool {
     }
 }
 
-/// What the order of the `return`s both arms of `f` end in says: the arm that
-/// stands first in the source is a guard, but one that only falls off the
-/// function keeps its `else`: Luau makes its jump past the `else` a RETURN,
-/// and ends the function in one more unless the source ends in a `return`.
-/// Two arms that return values read alike either way: long ones (not
-/// `short`) keep their `else`.
 fn pull_by_site(f: &If, short: bool) -> Option<Option<Pull>> {
     fn site(block: &Block) -> Option<(crate::ReturnSite, bool, bool)> {
         match block.0.last() {
@@ -164,8 +133,6 @@ fn pull_by_site(f: &If, short: bool) -> Option<Option<Pull>> {
     Some((first.1 || if first.2 { second.0.last && !second.2 } else { short }).then_some(pull))
 }
 
-/// Whether a block only reaches the end of the function, where nothing is
-/// written.
 fn falls_off(block: &Block) -> bool {
     matches!(block.0.as_slice(), [Statement::Return(r)] if r.values.is_empty() && r.site.last)
 }
@@ -191,16 +158,12 @@ fn negation_has_simplifiable_operand(value: &RValue) -> bool {
     }
 }
 
-// The terminating branch of `f` worth lifting into a guard clause, if any.
-// `has_rest` says whether more statements follow this `if` in its block;
-// `is_elseif` whether it is the sole statement of an `else` (an `elseif`).
 fn guard_pull(f: &If, has_rest: bool, is_elseif: bool) -> Option<Pull> {
     let then_term = ends_in_terminator(&f.then_block.lock().0);
     let else_term = ends_in_terminator(&f.else_block.lock().0);
     if !else_term && (!then_term || f.else_block.lock().0.is_empty()) {
         return None;
     }
-    // Never disturb goto/label structure (see `is_guard_terminator`).
     let then_has_goto = contains_goto_or_label(&f.then_block.lock().0);
     let else_has_goto = contains_goto_or_label(&f.else_block.lock().0);
     if then_has_goto || else_has_goto {
@@ -210,10 +173,6 @@ fn guard_pull(f: &If, has_rest: bool, is_elseif: bool) -> Option<Pull> {
     let then_size = block_size(&f.then_block.lock().0);
     let else_size = block_size(&f.else_block.lock().0);
 
-    // A bare `return`/`break`/`continue` else arm bails out whatever the size
-    // of the main arm: `if not c then return end <main>` is the idiomatic
-    // guard (and the order the compiler laid the code out in). Splitting an
-    // `elseif` that way would break its chain for no nesting gained.
     let else_bails = !is_elseif && {
         let e = f.else_block.lock();
         matches!(e.0.as_slice(), [statement] if is_guard_terminator(statement))
@@ -230,11 +189,6 @@ fn guard_pull(f: &If, has_rest: bool, is_elseif: bool) -> Option<Pull> {
             Pull::Then
         }
         (true, true) => {
-            // When both branches terminate, whichever one we inline ends in a
-            // terminator. Splicing it ahead of trailing statements would leave a
-            // `return`/`break`/`continue` mid-block (invalid Lua), so only
-            // transform when nothing follows this `if`. (Those trailing statements
-            // are dead code, but dropping them is out of scope for this pass.)
             if has_rest {
                 return None;
             }
@@ -247,11 +201,6 @@ fn guard_pull(f: &If, has_rest: bool, is_elseif: bool) -> Option<Pull> {
                 return None;
             }
             if larger == smaller {
-                // Equal arms: the then arm is the guard, in the order the
-                // compiler laid them out (`if c then return a end return b`).
-                // Only value returns: a bare `return` here is still the
-                // function's implicit end, not a source exit. An `elseif`
-                // keeps its chain.
                 let returns_value = |block: &crate::Block| {
                     matches!(block.0.last(), Some(Statement::Return(r)) if !r.values.is_empty())
                 };
@@ -263,8 +212,6 @@ fn guard_pull(f: &If, has_rest: bool, is_elseif: bool) -> Option<Pull> {
                 }
                 Pull::Then
             } else if else_size < then_size {
-                // Lift the smaller branch as the guard; keep the larger as
-                // main flow.
                 Pull::Else
             } else {
                 Pull::Then
@@ -282,19 +229,16 @@ fn guard_pull(f: &If, has_rest: bool, is_elseif: bool) -> Option<Pull> {
     Some(pull)
 }
 
-// The guard `if` of `f`, plus the statements to inline after it.
 fn guard_split(f: If, pull: Pull) -> (Statement, Vec<Statement>) {
     let If { node_origin, condition, then_block, else_block } = f;
     let then_stmts = std::mem::take(&mut then_block.lock().0);
     let else_stmts = std::mem::take(&mut else_block.lock().0);
 
     match pull {
-        // if not C then <else> end ; <then...>
         Pull::Else => (
             If::new(negate(condition), Block(else_stmts), Block::default()).from_branch(node_origin).into(),
             then_stmts,
         ),
-        // if C then <then> end ; <else...>
         Pull::Then => (
             If::new(condition, Block(then_stmts), Block::default()).from_branch(node_origin).into(),
             else_stmts,
@@ -342,8 +286,6 @@ fn flatten_guards_in(block: &mut Block, is_else: bool) {
             (Statement::If(f), Some(pull)) => {
                 let (guard, inline) = guard_split(f, pull);
                 out.push(guard);
-                // Re-process the inlined branch so further `... else return`
-                // levels lift too.
                 for st in inline.into_iter().rev() {
                     work.push_front(st);
                 }
@@ -417,7 +359,6 @@ fn flatten_tail_guards(block: &mut Block) {
         let mut replacement = vec![If::new(negate(condition), Block(vec![tail]), Block::default()).from_branch(node_origin).into()];
         replacement.extend(body);
         if !falls_through {
-            // `<body>` never reaches the shared terminator: drop it.
             block.0.remove(index);
         }
         let count = replacement.len();
@@ -428,9 +369,6 @@ fn flatten_tail_guards(block: &mut Block) {
     join_dispatch_cases(block);
 }
 
-/// Reassemble equality cases left as a list of guards in the final else.
-/// Only a terminating arm can skip every later comparison. Keep the same
-/// local identity and never reorder conditions or pull work out of an arm.
 fn join_dispatch_cases(block: &mut Block) {
     fn selector(test: &RValue) -> Option<&crate::RcLocal> {
         let RValue::Binary(binary) = test else {
@@ -484,10 +422,6 @@ fn join_dispatch_cases(block: &mut Block) {
     }
 }
 
-/// `if c then else B end` becomes `if not c then B end`. Coalescing a common
-/// tail out of both arms can leave the then arm empty; the negation is the
-/// NaN-safe [`negate`] (only `not` and `==`/`~=` are folded). Nested blocks
-/// were already visited by [`flatten_terminal_tail_guards`].
 fn invert_empty_then_arms(block: &mut Block) {
     for statement in &mut block.0 {
         let Statement::If(r#if) = statement else { continue };
@@ -499,8 +433,6 @@ fn invert_empty_then_arms(block: &mut Block) {
     }
 }
 
-/// Whether the source surely nests `then` before the `return` after it: the
-/// compiler emits one RETURN for the two paths, or the nested one first.
 fn nested_by_site(then: &[Statement], tail: &Statement) -> bool {
     let Statement::Return(tail) = tail else { return false };
     match then.last() {
@@ -511,10 +443,6 @@ fn nested_by_site(then: &[Statement], tail: &Statement) -> bool {
 
 fn small_guard_tail(statement: &Statement) -> bool {
     fn value_cost(value: &RValue) -> usize {
-        // A single return statement can contain an entire UI tree or several
-        // closures after late inlining. Never duplicate those as a guard,
-        // nor a call: one written once reads as one (`return
-        // self.Dispatcher:RunHooks("AfterRun", self) or self.Response`).
         if matches!(value, RValue::Table(_) | RValue::Closure(_) | RValue::Call(_) | RValue::MethodCall(_)
             | RValue::Select(crate::Select::Call(_) | crate::Select::MethodCall(_)))
         {
@@ -586,7 +514,6 @@ mod tests {
         }
     }
 
-    /// The compiler lays out an early `return` before what follows it.
     #[test]
     fn return_sites_say_which_arm_is_the_guard() {
         let returns = |address, values: Vec<RValue>, last| -> Statement {
@@ -601,7 +528,6 @@ mod tests {
         let guard = "if c then\n\treturn\nend";
         assert!(flat(vec![returns(1, vec![], false)], vec![call("f"), returns(5, vec![], true)]).starts_with(guard));
         assert!(flat(vec![call("f"), returns(5, vec![], true)], vec![returns(1, vec![], false)]).starts_with("if not c then\n\treturn"));
-        // `if c then f() else return 1 end` ends the function in one RETURN more.
         let falls = |last| flat(vec![call("f"), returns(2, vec![], false)], vec![returns(4, one(), last)]);
         assert!(falls(false).contains("else"), "{}", falls(false));
         assert!(!falls(true).contains("else"), "{}", falls(true));
@@ -674,8 +600,6 @@ mod tests {
 
     #[test]
     fn lifts_bare_return_else_over_an_equal_main_arm() {
-        // `for ... do if ok then n += 1 else return end end` reads as the
-        // guard `if not ok then return end n += 1`.
         let ok = local("ok");
         let mut block = Block(vec![If::new(
             lv(&ok),
@@ -706,8 +630,6 @@ mod tests {
 
     #[test]
     fn equal_arms_ending_the_function_keep_their_else() {
-        // Bare returns here are the implicit end of the function, stripped
-        // later: `if c then a() else b() end` must not become a guard.
         let ok = local("ok");
         let arm = |name| Block(vec![call(name), Return::default().into()]);
         let mut block = Block(vec![If::new(lv(&ok), arm("a"), arm("b")).into()]);
@@ -810,7 +732,6 @@ mod tests {
             If::new(relational.into(), Block::default(), Block(vec![call("b")])).into(),
         ]);
         flatten_terminal_tail_guards(&mut block);
-        // A relational comparison keeps its explicit `not` (NaN-safe).
         assert_eq!(block.to_string(), "if not flag then\n\ta()\nend\n\nif not (flag < 1) then\n\tb()\nend");
     }
 }

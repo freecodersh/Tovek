@@ -1,4 +1,3 @@
-//! Frozen independent naming censuses and usage walk before W7 fusion.
 use super::*;
 #[derive(Default)]
 struct NamingPreparation {
@@ -151,9 +150,6 @@ pub(super) fn gather_usage(
     gather_usage_in(block, in_loop, &mut context, usage);
 }
 
-/// Read-only census context: the React `createElement` aliases, the
-/// `local x = Y.Key` field aliases, and the stack of enclosing numeric-for
-/// counters (for `t[i]` array-shape detection).
 struct UsageContext<'a> {
     aliases: &'a FxHashSet<usize>,
     field_aliases: &'a FxHashMap<usize, String>,
@@ -169,7 +165,6 @@ fn gather_usage_in(
 ) {
     let aliases = context.aliases;
     for statement in &mut block.0 {
-        // Expression-local facts: field reads/writes, callees, callback table fields.
         statement.post_traverse_values(&mut |value| -> Option<()> {
             preparation_tests::REFERENCE_USAGE_VALUES.with(|count| count.set(count.get() + 1));
             match value {
@@ -329,7 +324,6 @@ fn gather_usage_in(
             _ => {}
         }
 
-        // Recurse: closures reset the loop context; loops set it.
         let mut functions = Vec::new();
         statement.post_traverse_values(&mut |value| -> Option<()> {
             preparation_tests::REFERENCE_USAGE_VALUES.with(|count| count.set(count.get() + 1));
@@ -369,9 +363,6 @@ fn gather_usage_in(
     }
 }
 
-/// The local of a `local v` / `local v = nil` empty declaration (the shape a
-/// `conditional_expressions` diamond temp is declared with). Mirrors that pass's
-/// `candidate_decl` (conditional_expressions.rs:141).
 fn collect_local_function_definitions(
     block: &Block,
     definitions: &mut FxHashMap<usize, Vec<RcLocal>>,
@@ -444,7 +435,6 @@ fn collect_definitions_in_rvalue(
     }
 }
 
-
 pub(super) fn prepare(block: &Block, collect_evidence: bool) -> super::NamingPreparation {
     let old = NamingPreparation::collect(block);
     let mut field_aliases = FxHashMap::default();
@@ -495,12 +485,8 @@ pub(super) fn interprocedural_param_hints(namer: &mut Namer, block: &Block) {
                 }
             }
         }
-        // Drop all temporary RcLocal clones before `apply` performs Arc-count-
-        // based unused detection; only pointer-keyed hints remain in `self`.
         drop(definitions);
         for (parameter, hint) in hints {
-            // The old owning parameter remains alive until this iteration ends.
-            // Use the same hint emitter so evidence locations compare exactly.
             namer.apply_callsite_hint(ParameterIdentity::of(&parameter), hint);
         }
     }

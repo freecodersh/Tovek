@@ -1,16 +1,3 @@
-//! The registers Luau's compiler gives a function of the output. Luau has 255
-//! per function and refuses a source that needs more, so a rewrite that adds
-//! registers (a loop around a block, `do` blocks flattened into one scope)
-//! must check, and a finished output that still needs more is not one.
-//!
-//! The count follows the allocator in Luau's `Compiler.cpp` at `-O0`, the
-//! level that takes the most: no constant operands (`x + 1` loads the `1`),
-//! no imports, no folding, no register reuse for `local a = b`. Higher levels
-//! only take fewer (`-O2` inlines only below 128 registers), so the count
-//! bounds every level. Every register local is one register; the cases that
-//! depend on what the compiler proves (numbered register runs in `return`,
-//! assignment conflicts) are counted as if the proof failed.
-
 use rustc_hash::FxHashSet;
 
 use crate::{
@@ -41,7 +28,6 @@ pub fn widest_statement(statements: &[Statement], upvalues: &[RcLocal]) -> usize
     Model::new(upvalue_ids(upvalues.iter()), None).widest(statements, 0)
 }
 
-/// The ids of the locals a closure's function reads as upvalues.
 fn closure_upvalue_ids(closure: &Closure) -> FxHashSet<u64> {
     upvalue_ids(closure.upvalues.iter().map(|upvalue| match upvalue {
         crate::Upvalue::Copy(local) | crate::Upvalue::Ref(local) => local,
@@ -59,11 +45,7 @@ fn function_exceeds_limit(statements: &[Statement], parameters: usize, upvalues:
 }
 
 struct Model<'a> {
-    /// Locals the function reads as upvalues: an operand among them is
-    /// loaded into a register first.
     upvalues: FxHashSet<u64>,
-    /// Set when a closure met on the way needs too many registers; `None`
-    /// leaves closures uncounted.
     nested_exceeded: Option<&'a std::cell::Cell<bool>>,
 }
 
@@ -72,7 +54,6 @@ impl<'a> Model<'a> {
         Self { upvalues, nested_exceeded }
     }
 
-    /// The most registers held while `statements` run, from `active`.
     fn block(&self, statements: &[Statement], mut active: usize) -> usize {
         let mut peak = active;
         for statement in statements {
@@ -83,14 +64,11 @@ impl<'a> Model<'a> {
                 Statement::While(node) => {
                     (active + self.condition(&node.condition)).max(self.block(&node.block.lock().0, active))
                 }
-                // The condition sees the body's locals.
                 Statement::Repeat(node) => {
                     let block = node.block.lock();
                     let declared = declared_in(&block.0);
                     self.block(&block.0, active).max(active + declared + self.condition(&node.condition))
                 }
-                // A counter the body assigns takes a register of its own,
-                // which only counts when it decides the limit.
                 Statement::NumericFor(node) => {
                     let block = node.block.lock();
                     let inner = self.block(&block.0, active + 3);
@@ -117,9 +95,6 @@ impl<'a> Model<'a> {
         peak
     }
 
-    /// The most registers one statement takes above the locals in scope,
-    /// with the hidden registers of enclosing loops (`held`): a numeric
-    /// loop's three, a generic loop's three and room for two variables.
     fn widest(&self, statements: &[Statement], held: usize) -> usize {
         statements
             .iter()
@@ -142,8 +117,6 @@ impl<'a> Model<'a> {
             .unwrap_or(0)
     }
 
-    /// The registers a statement takes above the locals in scope while it
-    /// evaluates; a loop's body is counted by [`Model::block`].
     fn statement(&self, statement: &Statement) -> usize {
         match statement {
             Statement::Assign(assign) if assign.prefix => self.list(&assign.right, assign.left.len()),
@@ -154,15 +127,11 @@ impl<'a> Model<'a> {
             Statement::If(node) => self.condition(&node.condition),
             Statement::While(node) => self.condition(&node.condition),
             Statement::NumericFor(node) => 3 + self.numeric_for_init(node, true),
-            // The generator, state and control, from the list of values.
             Statement::GenericFor(node) => self.list(&node.right, 3),
             _ => 0,
         }
     }
 
-    /// Above a numeric loop's three registers: the start goes into the
-    /// counter (the topmost unless the body assigns it), the limit and step
-    /// below it.
     fn numeric_for_init(&self, node: &crate::NumericFor, counter_written: bool) -> usize {
         usize::from(counter_written)
             + self
@@ -171,9 +140,6 @@ impl<'a> Model<'a> {
                 .max(self.above(&node.step, false))
     }
 
-    /// `count` registers filled from `values` (a declaration's locals, a
-    /// generic loop's three): each value is evaluated into its own register
-    /// with the whole run held, a call last filling the rest itself.
     fn list(&self, values: &[RValue], count: usize) -> usize {
         let Some((last, rest)) = values.split_last() else { return count };
         if values.len() >= count {
@@ -192,9 +158,6 @@ impl<'a> Model<'a> {
         leading.max(last).max(count)
     }
 
-    /// An assignment: targets' tables and keys first, held while the values
-    /// are evaluated; a local takes its value in place (or in a register of
-    /// its own when another target reads it), anything else from a register.
     fn assignment(&self, left: &[LValue], right: &[RValue]) -> usize {
         if let ([target], [value]) = (left, right) {
             return match target {
@@ -241,13 +204,10 @@ impl<'a> Model<'a> {
         peak
     }
 
-    /// The registers an assignment target holds (its table and key) and the
-    /// most it takes while they are evaluated.
     fn target(&self, target: &LValue) -> (usize, usize) {
         match target {
             LValue::Local(_) => (0, 0),
             LValue::Global(global) if spellable(global) => (0, 0),
-            // `getfenv(1)["name"]`: the environment, then the key.
             LValue::Global(_) => (2, 2),
             LValue::Index(index) => {
                 let table = self.operand(&index.left);
@@ -262,8 +222,6 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Values evaluated into consecutive registers held together: returned
-    /// values, from a run as long as the list.
     fn consecutive(&self, values: &[RValue]) -> usize {
         values
             .iter()
@@ -274,9 +232,6 @@ impl<'a> Model<'a> {
             .max(values.len())
     }
 
-    /// The registers a call takes from its first: the callee (`slots` = 1)
-    /// or method and object (`slots` = 2) then the arguments, each evaluated
-    /// on top of the ones before, and at least room for the results.
     fn call(&self, callee: usize, slots: usize, arguments: &[RValue], results: usize) -> usize {
         let arguments_peak = arguments
             .iter()
@@ -287,14 +242,10 @@ impl<'a> Model<'a> {
         (slots + arguments.len()).max(results).max(callee).max(arguments_peak)
     }
 
-    /// The registers `value` takes evaluated into a fresh register on top,
-    /// that one included.
     fn fresh(&self, value: &RValue) -> usize {
         1 + self.above(value, true)
     }
 
-    /// The registers an instruction reading `value` in place takes: none for
-    /// a local in a register, else a fresh one.
     fn operand(&self, value: &RValue) -> usize {
         match value {
             RValue::Local(local) if self.in_register(local) => 0,
@@ -302,9 +253,6 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// The registers above the top `value` takes, evaluated into a register
-    /// already held. `top`: that register is the topmost and free to
-    /// clobber, so a call returns into it and a table is built in it.
     fn above(&self, value: &RValue, top: bool) -> usize {
         match value {
             RValue::Local(_) | RValue::VarArg(_) | RValue::Select(Select::VarArg(_)) => 0,
@@ -320,7 +268,6 @@ impl<'a> Model<'a> {
                 0
             }
             RValue::Global(global) if spellable(global) => 0,
-            // `getfenv(1)["name"]`: the call, then the key.
             RValue::Global(_) => 2,
             RValue::Literal(literal) => literal_registers(literal) - 1,
             RValue::Call(call) | RValue::Select(Select::Call(call)) => {
@@ -381,10 +328,6 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// The registers testing `value` takes (an `if`, a loop, an `and`): a
-    /// comparison reads both operands in place, `and`/`or` test each side.
-    /// It is never more than evaluating the value itself, so `not` counts its
-    /// operand evaluated.
     fn condition(&self, value: &RValue) -> usize {
         match value {
             RValue::Binary(binary) if matches!(binary.operation, BinaryOperation::And | BinaryOperation::Or) => {
@@ -398,9 +341,6 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// A constructor above its register: list items wait in a run of up to
-    /// 16 registers (each evaluated on top of the ones before it), a keyed
-    /// entry's key and value come above the whole run.
     fn table(&self, table: &crate::Table) -> usize {
         let items = table.0.iter().filter(|(key, _)| key.is_none()).count();
         let run = items.min(16);
@@ -426,24 +366,19 @@ impl<'a> Model<'a> {
     }
 }
 
-/// Two operands evaluated in turn: the first one's register stays held.
 fn pair(first: usize, second: usize) -> usize {
     if first == 0 { second } else { first.max(1 + second) }
 }
 
-/// The registers a literal takes as printed: `-1` negates a loaded `1`,
-/// `(0 / 0)` divides, `vector.create(...)` calls.
 fn literal_registers(literal: &Literal) -> usize {
     fn number(value: f64) -> usize {
         if value.is_nan() {
-            // `(0 / 0)`, or `-(0 / 0)` negating it.
             if value.is_sign_negative() { 3 } else { 4 }
         } else {
             1 + usize::from(value.is_sign_negative())
         }
     }
     let components = |x: f64, y: f64, z: f64| {
-        // `vector.create`, then the components on top of one another.
         [x, y, z].iter().enumerate().map(|(index, &component)| 1 + index + number(component)).max().unwrap().max(4)
     };
     match *literal {
@@ -454,7 +389,6 @@ fn literal_registers(literal: &Literal) -> usize {
     }
 }
 
-/// Whether an index prints as `.name`, which takes no key register.
 fn is_field_name(key: &RValue) -> bool {
     matches!(key, RValue::Literal(Literal::String(name)) if Formatter::<std::fmt::Formatter>::is_valid_name(name))
 }
@@ -463,7 +397,6 @@ fn spellable(global: &crate::Global) -> bool {
     Formatter::<std::fmt::Formatter>::is_valid_name(&global.0)
 }
 
-/// The locals a block's own statements declare.
 fn declared_in(statements: &[Statement]) -> usize {
     statements
         .iter()
@@ -474,7 +407,6 @@ fn declared_in(statements: &[Statement]) -> usize {
         .sum()
 }
 
-/// Whether anything in `block`, closures included, assigns `local`.
 fn assigns_local(block: &Block, local: &RcLocal) -> bool {
     block.any_statement_deep(&mut |statement| {
         matches!(statement, Statement::Assign(assign)
@@ -501,17 +433,13 @@ mod tests {
         assign.into()
     }
 
-    /// Each operand Luau does not read in place takes a register of its own,
-    /// the result another: `local a = g.x + g.y` holds three.
     #[test]
     fn operands_take_registers_of_their_own() {
         let sum = Binary::new(field(global("g"), "x"), field(global("g"), "y"), BinaryOperation::Add);
         assert_eq!(block_registers(&[declare(sum.into())], 0, &[]), 3);
-        // `x + 1` loads the `1` at -O0.
         let local = RcLocal::new(Local::default());
         let increment = Binary::new(local.clone().into(), Literal::Number(1.0).into(), BinaryOperation::Add);
         assert_eq!(block_registers(&[declare(increment.into())], 1, &[]), 3);
-        // An upvalue is fetched first.
         let doubled = Binary::new(local.clone().into(), local.clone().into(), BinaryOperation::Add);
         assert_eq!(block_registers(&[declare(doubled.clone().into())], 0, &[]), 1);
         assert_eq!(block_registers(&[declare(doubled.into())], 0, &[local]), 3);
@@ -524,8 +452,6 @@ mod tests {
         assert_eq!(block_registers(&[declare(table.into())], 0, &[]), 4);
     }
 
-    /// A generic loop holds its generator, state and control, and room for
-    /// at least two variables, however few it names.
     #[test]
     fn generic_loops_hold_room_for_two_variables() {
         let mut body = Block::default();
@@ -536,15 +462,12 @@ mod tests {
         assert_eq!(block_registers(&body.0, 0, &[]), 30);
     }
 
-    /// A call takes its callee and arguments in consecutive registers, each
-    /// argument evaluated on top of the ones before.
     #[test]
     fn calls_take_consecutive_registers() {
         let arguments = (0..54).map(|_| RcLocal::new(Local::default()).into()).collect();
         let call: Statement = Call::new(global("f"), arguments).into();
         assert_eq!(block_registers(std::slice::from_ref(&call), 0, &[]), 55);
         let nested = Call::new(global("f"), vec![global("a"), field(global("t"), "x"), Call::new(global("g"), vec![global("b")]).into()]);
-        // `f`, `a`, `t.x`, then `g(b)` from the fourth register: `g`, `b`.
         assert_eq!(block_registers(&[nested.into()], 0, &[]), 5);
     }
 }

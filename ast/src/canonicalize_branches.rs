@@ -1,10 +1,3 @@
-//! Late, semantics-exact branch and loop shape canonicalization.
-//!
-//! This pass only changes nesting: literal-dispatch return arms become `elseif`,
-//! wait-only repeat lowerings flatten, and an infinite `while` whose sole
-//! outer-loop break is its final statement becomes `repeat ... until`. It never
-//! negates or reduces a condition.
-
 use rustc_hash::FxHashSet;
 
 use crate::{
@@ -23,7 +16,6 @@ pub fn canonicalize_branches(block: &mut Block) {
     canonicalize_block(block, &facts, 0, &marked, marked.body().inner);
 }
 
-/// Whether some block has the shape a rewrite of `canonicalize_block` starts with.
 fn holds_candidate(block: &Block) -> bool {
     let equality = |statement: &Statement| matches!(statement, Statement::If(node)
         if matches!(&node.condition, RValue::Binary(condition) if condition.operation == BinaryOperation::Equal));
@@ -42,14 +34,11 @@ fn holds_candidate(block: &Block) -> bool {
 struct FunctionFacts {
     declared: FxHashSet<RcLocal>,
     captured: FxHashSet<RcLocal>,
-    /// The function's upvalues, which take a register to read.
     upvalues: Vec<RcLocal>,
 }
 
 impl FunctionFacts {
     fn collect(block: &Block, parameters: &[RcLocal], upvalues: Vec<RcLocal>) -> Self {
-        // The facts only gate parent-walk recovery, which needs a `while true`
-        // loop of this function. No rewrite in this pass creates one.
         if !block.any_statement(&mut |statement| {
             matches!(statement, Statement::While(node) if is_true(&node.condition))
         }) {
@@ -96,8 +85,6 @@ fn collect_declared_locals(block: &Block, declared: &mut FxHashSet<RcLocal>) {
     }
 }
 
-/// `live`: the registers the function holds around `block` (its parameters,
-/// the locals enclosing blocks declare, enclosing loops' own registers).
 fn canonicalize_block(block: &mut Block, facts: &FunctionFacts, live: usize, marked: &Marked, inner: bool) {
     let mut live = live;
     for statement in &mut block.0 {
@@ -116,9 +103,6 @@ fn canonicalize_block(block: &mut Block, facts: &FunctionFacts, live: usize, mar
             canonicalize_block(&mut function.body, &nested_facts, parameters, marked, mark.inner);
         }
 
-        // A numeric loop holds three hidden registers (and its counter, when
-        // the body assigns it); a generic one three and room for at least
-        // two variables.
         match statement {
             Statement::If(node) => {
                 canonicalize_block(&mut node.then_block.lock(), facts, live, marked, inner);
@@ -144,13 +128,6 @@ fn canonicalize_block(block: &mut Block, facts: &FunctionFacts, live: usize, mar
     merge_nested_conjunct_ifs(&mut block.0);
 }
 
-/// ROADMAP E1: `if a then if b then BODY end end` (both arms else-less, the
-/// outer arm holding nothing but the inner `if`) -> `if a and b then BODY end`.
-/// Exact: `a and b` evaluates `a`, then `b` only when `a` is truthy — the same
-/// order, count and short-circuit as the nested form — and no other statement
-/// depends on the intermediate nesting. Iterates so `if a then if b then if c`
-/// collapses in one pass (the inner pair was already merged bottom-up).
-/// The leftmost operand of an `and` chain (`a` of `a and b and c`).
 fn first_conjunct(value: &RValue) -> &RValue {
     match value {
         RValue::Binary(binary) if binary.operation == BinaryOperation::And => first_conjunct(&binary.left),
@@ -180,8 +157,6 @@ fn merge_nested_conjunct_ifs(statements: &mut [Statement]) {
                 break;
             };
             let outer_condition = std::mem::replace(&mut outer.condition, RValue::Literal(Literal::Nil));
-            // `if v then if v and v.Parent then`: the inner test starts by
-            // repeating the pure outer one, which then decides nothing.
             outer.condition = if crate::is_total_pure(&outer_condition)
                 && *first_conjunct(&inner_condition) == outer_condition
             {
@@ -194,11 +169,6 @@ fn merge_nested_conjunct_ifs(statements: &mut [Statement]) {
     }
 }
 
-/// Recover the characteristic ancestor iterator
-/// `while true; if not cur then FAIL; break; ...; cur = cur.Parent` as
-/// `while cur ... end; if not cur then FAIL end`. Moving FAIL just after the
-/// loop preserves it on normal exhaustion while keeping success-break paths
-/// untouched.
 fn recover_parent_walks(block: &mut Block, facts: &FunctionFacts) {
     let mut index = 0;
     while index < block.0.len() {
@@ -287,12 +257,6 @@ fn is_parent_advance(statement: &Statement, cursor: &RcLocal) -> bool {
         && matches!(&**right, RValue::Literal(Literal::String(name)) if name.as_slice() == b"Parent")
 }
 
-/// Re-roll the exact two-copy lowering `local a = xs[1]; BODY(a); local b =
-/// xs[2]; BODY(b)` into a two-iteration numeric loop. The alpha matcher permits
-/// only the element-local rename; the sole expression hole is therefore the
-/// proven consecutive index literal.
-/// `live`: the registers held around the loop, every local `block` declares
-/// included; `upvalues`: the function's.
 fn reroll_two_index_blocks(block: &mut Block, live: usize, upvalues: &[RcLocal]) {
     reroll_two_index_blocks_impl::<true>(block, live, upvalues);
 }
@@ -301,11 +265,6 @@ fn reroll_two_index_blocks_impl<const PREFILTER: bool>(block: &mut Block, live: 
     if block.0.len() < 4 {
         return;
     }
-    // Before the first accepted pair this loop cannot mutate the block. The
-    // exact candidate matcher requires declarations at offsets 0/2 indexed by
-    // literal 1/2; if no such window exists, neither the full descendant usage
-    // map nor the reserved-name census can affect any rewrite. This precheck
-    // borrows syntax only and retains no local or shared-block owners.
     if PREFILTER {
         let candidate = holds_index_pair(block);
         crate::telemetry::count(if candidate { "canonicalize_reroll_census_required" }
@@ -321,8 +280,6 @@ fn reroll_two_index_blocks_impl<const PREFILTER: bool>(block: &mut Block, live: 
             index += 1;
             continue;
         };
-        // The loop's three registers come on top of what is live, its body
-        // above them. A source that would not compile keeps the two copies.
         if crate::register_pressure::block_registers(&block.0[index..index + 2], live + 3, upvalues)
             > crate::register_pressure::REGISTER_LIMIT
         {
@@ -496,7 +453,6 @@ fn contains_goto_or_label(block: &Block) -> bool {
     })
 }
 
-/// `if c then ... return end` and the `if` the source has as its `elseif`.
 fn is_elseif(first: &Statement, next: &Statement) -> bool {
     let (Statement::If(guard), Statement::If(branch)) = (first, next) else { return false };
     !guard.is_scope() && !branch.is_scope()
@@ -518,10 +474,6 @@ fn chain_elseifs(statements: &mut Vec<Statement>) {
     }
 }
 
-/// Adjacent `if scrutinee == CONST then ... return end` arms become one
-/// `if/elseif` chain. Requiring the same pure scrutinee and distinct literal
-/// constants prevents unrelated early-return guards from being nested merely
-/// because they happen to be adjacent.
 fn chain_adjacent_return_ifs(statements: &mut Vec<Statement>) {
     let mut index = 0;
     while index + 1 < statements.len() {
@@ -603,11 +555,6 @@ fn is_true(value: &RValue) -> bool {
     matches!(value, RValue::Literal(Literal::Boolean(true)))
 }
 
-/// Recover the compiler-specific `repeat task.wait(...) until C` lowering. The
-/// wait-only gate is intentionally narrow: moving arbitrary repeat statements
-/// into the outer while could extend a body-local's lexical scope across REST.
-/// With one call and no declaration, `while true do repeat WAIT until C; REST
-/// end` is exactly `while true do WAIT; if C then REST end end`.
 fn flatten_leading_repeat_in_infinite_while(statement: &mut Statement) {
     let Statement::While(node) = statement else {
         return;
@@ -652,8 +599,6 @@ fn contains_loop_control(block: &Block) -> bool {
 fn contains_loop_control_statements(statements: &[Statement]) -> bool {
     statements.iter().any(|statement| match statement {
         Statement::Break(_) | Statement::Continue(_) => true,
-        // A nested loop owns its own break/continue; moving the outer loop shape
-        // does not retarget those controls.
         Statement::While(_)
         | Statement::Repeat(_)
         | Statement::NumericFor(_)
@@ -677,9 +622,6 @@ fn terminal_break_condition(statement: &Statement) -> Option<RValue> {
     matches!(then_block.0.as_slice(), [Statement::Break(_)]).then(|| node.condition.clone())
 }
 
-/// `while true do BODY; if C then break end end` -> `repeat BODY until C` when
-/// no other control can target the outer loop. Luau repeat conditions can read
-/// locals declared in BODY, preserving the original final-guard scope.
 fn reroll_terminal_while(statement: &mut Statement) {
     let Statement::While(node) = statement else {
         return;
@@ -737,7 +679,6 @@ mod tests {
         };
         assert_eq!(node.condition.to_string(), "a and b");
         assert_eq!(node.then_block.lock().0.len(), 1);
-        // an else arm on either level blocks the merge
         let inner = Statement::If(If::new(
             global("b"),
             Block(vec![call("body")]),

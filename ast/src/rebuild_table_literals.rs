@@ -52,8 +52,6 @@ fn rebuild_body(
     nil_unread_placeholders(block, captured) | folded | sunk_changed | regions_changed | drained_changed | nested_changed
 }
 
-/// A template's loader value need not appear in source when every path fills
-/// the slot before observation, rehash or GC can turn a nil-valued key dead.
 fn nil_unread_placeholders(block: &mut Block, captured: &rustc_hash::FxHashSet<RcLocal>) -> bool {
     let mut changed = false;
     for index in 0..block.0.len() {
@@ -61,14 +59,9 @@ fn nil_unread_placeholders(block: &mut Block, captured: &rustc_hash::FxHashSet<R
         if captured.contains(&object) { continue; }
         let (prefix, rest) = block.0.split_at_mut(index + 1);
         let table = prefix[index].as_assign_mut().unwrap().right[0].as_table_mut().unwrap();
-        // Keep a DUPTABLE on recompilation: NEWTABLE nil nodes can be reused
-        // by the later constructor fields before the proved store is reached.
         if !matches!(table.2, crate::TableShape::Template { .. }) || table.0.len() > 32
             || !table.0.iter().all(|(key, _)| matches!(key,
                 Some(RValue::Literal(crate::Literal::String(name))) if crate::formatter::Formatter::<String>::is_valid_name(name)))
-            // DUPTABLE can preload literal values before earlier effectful
-            // fields run. An earlier collection can kill this nil key, or a
-            // different nil key whose later refill rehashes this slot.
             || !table.0.iter().all(|(_, value)| cannot_collect(value))
         { continue; }
         for field in 0..table.0.len() {
@@ -110,7 +103,6 @@ fn first_private_store(
         {
             if !cannot_collect(value) || value.any_local_read(&mut |read| read == object) { return Err(()); }
             if crate::same_table_key(written_key, key) { return Ok(true); }
-            // Only an existing template key can change without a possible rehash.
             if !table.0.iter().any(|(listed, _)| listed.as_ref().is_some_and(|listed| crate::same_table_key(listed, written_key))) {
                 return Err(());
             }
@@ -169,24 +161,17 @@ fn merge_repeated_keys_in_value(value: &mut RValue) -> bool {
     changed
 }
 
-/// Only string/boolean keys have no aliases among differently spelled literal
-/// or implicit array keys. Numeric/vector keys can alias signed zeros or array
-/// entries; nil/NaN keys can raise before the later value is evaluated. Keep
-/// those entries in place unless a separate runtime-slot proof is available.
 fn mergeable_key(key: &RValue) -> bool {
     matches!(key, RValue::Literal(crate::Literal::String(_) | crate::Literal::Boolean(_)))
 }
 
 fn merge_repeated_keys_in(table: &mut Table) -> bool {
-    // Avoid building an index for the common tiny constructor.
     if table.0.len() < 16 {
         return merge_repeated_keys_scanning(table);
     }
     merge_repeated_keys_indexed(table, literal_fingerprint)
 }
 
-/// The index slot of a [`mergeable_key`] literal; a hit is confirmed against
-/// the key itself.
 fn literal_fingerprint(literal: &crate::Literal) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hash = rustc_hash::FxHasher::default();
@@ -205,9 +190,6 @@ fn merge_repeated_keys_indexed(
     let mut first_by_hash: rustc_hash::FxHashMap<u64, Vec<usize>> = Default::default();
     let mut removed = vec![false; table.0.len()];
     let mut changed = false;
-    // A surviving entry can only change from literal to nonliteral. Thus the
-    // latest barrier of each kind never retreats, even when an earlier value
-    // is replaced; a suffix/range scan is unnecessary.
     let mut last_nonliteral: Option<usize> = None;
     let mut last_nonread: Option<usize> = None;
     for later in 0..table.0.len() {
@@ -265,8 +247,6 @@ fn merge_repeated_keys_scanning(table: &mut Table) -> bool {
             Some(key @ RValue::Literal(_)) if mergeable_key(key) => table.0[..later].iter().position(|(existing, _)| existing.as_ref() == Some(key)),
             _ => None,
         };
-        // Moving the value ahead crosses the entries between: literals, or
-        // local reads when the value is one too (reads do not interfere).
         let moved_reads_only = matches!(table.0[later].1, RValue::Local(_) | RValue::Literal(_));
         let movable = first.is_some_and(|first| {
             matches!(table.0[first].1, RValue::Literal(_))
@@ -318,9 +298,6 @@ fn rebuild_nested_in_statement(
 }
 
 fn rebuild_current_block(block: &mut Block, captured: &rustc_hash::FxHashSet<RcLocal>, single_write: &rustc_hash::FxHashSet<RcLocal>) -> bool {
-    // Keep a compacted prefix and consume the untouched suffix in source order.
-    // Accepted stores become empty slots; each surviving statement moves at
-    // most once, instead of shifting the suffix after every field assignment.
     let mut read = 0;
     let mut write = 0;
     let mut changed = false;
@@ -343,18 +320,12 @@ fn rebuild_current_block(block: &mut Block, captured: &rustc_hash::FxHashSet<RcL
             .and_then(|assign| assign.right[0].as_table())
             .map(|table| table.0.len())
             .unwrap_or(0);
-        // A fresh single-write declaration cannot already be reachable through
-        // a closure. Contiguous stores keep it private until their first escape:
-        // every key/value below is checked for a read or capture of this object.
-        // Later closure captures do not retroactively observe initialization.
         let private = !captured.contains(&object_local)
             || (single_write.contains(&object_local)
                 && !observed_before(&block.0[..index], &object_local, &mut 8192, 0));
         if private && captured.contains(&object_local) && initial_len == 0
             && lone_callback_field(&block.0[read..], &object_local)
         {
-            // A one-field wrapper around a callback adds nesting without
-            // grouping a registry. Retain the readable statement layout.
             continue;
         }
         let (prefix, remaining) = block.0.split_at_mut(read);
@@ -407,9 +378,6 @@ fn rebuild_current_block(block: &mut Block, captured: &rustc_hash::FxHashSet<RcL
             };
             let mut placement = match placement {
                 Some(placement) => placement,
-                // Luau emits SETLIST for a constructor's list items only: a
-                // store before one was an entry of the constructor itself,
-                // listed key included (`{[0] = nil, [-0] = v, item}`).
                 None if set_list_follows(rest, &object_local) => {
                     appended_slot_keys = true;
                     Placement::Append
@@ -417,8 +385,6 @@ fn rebuild_current_block(block: &mut Block, captured: &rustc_hash::FxHashSet<RcL
                 None => break,
             };
             if !keeps_template_layout(table, placement, key, value) {
-                // A constructor may repeat a nil key: retain the later store
-                // when replacing the earlier one would change collision history.
                 if !set_list_follows(rest, &object_local) || !crate::table_takes_another_key(table, key) { break; }
                 appended_slot_keys = true;
                 placement = Placement::Append;
@@ -452,7 +418,6 @@ pub const LIST_INDEX_GAP: &str = "a SETLIST index far past the array its constru
 /// Per-slot source writes cannot reproduce an unknown bulk array resize.
 pub const OPEN_LIST_TAIL: &str = "an open SETLIST without a proved native constructor";
 
-/// The most `nil` items a hand-made list store's gap may print as.
 const MAX_LIST_GAP: usize = 255;
 
 /// The slots a constructor allocates for list items no pass could fold into
@@ -491,14 +456,12 @@ pub(crate) fn table_needs_slots(table: &Table) -> bool {
 type Reserves<'a> = Option<&'a rustc_hash::FxHashSet<Option<usize>>>;
 
 fn reserve_slots(block: &mut Block, functions: Reserves<'_>) -> Result<(), &'static str> {
-    // Leave an unfinished constructor intact for the bounded snapshot recovery.
     if block.0.iter().any(|statement| matches!(statement, Statement::SetList(list) if list.tail.is_some())) {
         return Err(OPEN_LIST_TAIL);
     }
     unfold_store_sized_fields(block);
     for index in 0..block.0.len() {
         let (head, rest) = block.0.split_at_mut(index + 1);
-        // The constructor the compiler sizes from the stores keeps no padding.
         let mut sized = false;
         if let Some(object) = table_constructor_local(&head[index])
             && let Statement::Assign(assign) = &mut head[index]
@@ -520,7 +483,6 @@ fn reserve_slots(block: &mut Block, functions: Reserves<'_>) -> Result<(), &'sta
                         if functions.is_some_and(|functions| !functions.contains(&Some(identity))) { return; }
                         reserve_slots(&mut closure.function.lock().body, functions)
                     }
-                    // The first table is the constructor itself.
                     RValue::Table(_) if std::mem::take(&mut sized) => Ok(()),
                     RValue::Table(table) => reserve_allocation_slots(table),
                     _ => Ok(()),
@@ -543,12 +505,6 @@ fn reserve_slots(block: &mut Block, functions: Reserves<'_>) -> Result<(), &'sta
     Ok(())
 }
 
-/// A constructor holding named fields of a table its later stores also
-/// fill, smaller than the allocation those stores size (`local M = { A =
-/// function() end }; function M.B() end ...`): as stores again, right after
-/// `local M = {}`, the fields let Luau size the table from all of them, as
-/// the source did; kept, the constructor needs `nil` fields to hold the
-/// allocation ([`Table::hash_padding`]).
 fn unfold_store_sized_fields(block: &mut Block) {
     let mut index = 0;
     while index < block.0.len() {
@@ -560,8 +516,6 @@ fn unfold_store_sized_fields(block: &mut Block) {
             && table.0.len().next_power_of_two() != hash as usize
             && let Some(name) = object.0.0.lock().0.clone()
             && let Some(fields) = table.0.iter().map(|(key, value)| match key {
-                // Moved past the declaration, a value would read the new
-                // local where it read another `name`.
                 Some(RValue::Literal(crate::Literal::String(field)))
                     if crate::formatter::Formatter::<String>::is_valid_name(field) && !mentions(value, &name) =>
                 {
@@ -588,7 +542,6 @@ fn unfold_store_sized_fields(block: &mut Block) {
     }
 }
 
-/// Whether `value` prints `name` as a word, outside its string literals.
 fn mentions(value: &RValue, name: &str) -> bool {
     let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
     match value {
@@ -614,7 +567,6 @@ pub const LARGE_ALLOCATION: &str = "a NEWTABLE array allocation without enough r
 /// constructor is not kept elsewhere either ([`Table::hash_padding`]).
 pub fn create_large_allocations(block: &mut Block) {
     for index in 0..block.0.len() {
-        // A constructor its stores size keeps `{}`.
         let (head, rest) = block.0.split_at(index + 1);
         let mut sized = table_constructor_local(&head[index]).is_some_and(|object| {
             matches!(&head[index], Statement::Assign(assign)
@@ -663,8 +615,6 @@ pub fn snapshot_open_list_constructors(block: &mut Block) -> Option<crate::local
         inventory, visited: Default::default(), regions: 0, function_regions: Default::default(),
         pass: crate::local_producers::Pass { pass: "table_open_list_snapshots",
             rewrite_model: "private-prefix-snapshots-v1", introduced_locals: 0, ledger: Default::default() } };
-    // A constructor passed to a call inside another's list keeps the outer one
-    // waiting: its own SETLIST comes first. Repeat until none is left to do.
     loop {
         let regions = state.regions;
         state.visited.clear();
@@ -685,7 +635,6 @@ struct OpenListSnapshots {
 
 impl OpenListSnapshots {
     fn can_snapshot_key(&self, key: &RValue, value: &RValue, function: Option<usize>) -> bool {
-        // shortcut: ambiguous capture contexts stay refused until read timing is proved for every occurrence.
         !matches!(key, RValue::Local(local) if self.inventory.captured.contains(&local.stable_id())
             && !crate::is_total_pure(value) && !self.safety.register_of(local, function)
             && !self.safety.upvalue_of(local, function))
@@ -694,7 +643,6 @@ impl OpenListSnapshots {
     fn snapshots(&mut self, fields: &mut [(Option<RValue>, RValue)], function: Option<usize>) -> Vec<Statement> {
         let mut prefix = Vec::new();
         for (key, value) in fields {
-            // An owning register key is read by SETTABLE after the value callback.
             let key_last = matches!(key, Some(RValue::Local(local))
                 if self.inventory.captured.contains(&local.stable_id())
                     && !crate::is_total_pure(value) && self.safety.register_of(local, function));
@@ -765,7 +713,6 @@ impl OpenListSnapshots {
             let mut can_raise = false;
             let mut interleave_checks = false;
             for (key, value) in &original.0 {
-                // Once a store can fail, no later expression may run early.
                 interleave_checks |= can_raise && (key.as_ref().is_some_and(|key| !crate::is_total_pure(key))
                     || !crate::is_total_pure(value));
                 can_raise |= key.as_ref().is_some_and(|key| !crate::is_total_table_key(key));
@@ -778,13 +725,10 @@ impl OpenListSnapshots {
             let mut proof = ConstructorMotion { object: object.stable_id(), dependencies: Default::default(), remaining: 4096, loops: 0, looped: false };
             for next in index + 1..block.0.len().min(index + 65) {
                 if let Statement::SetList(list) = &block.0[next] {
-                    // Another table's items: nothing moves across its store
-                    // but the stores into this private one.
                     if list.object_local != object
                         && list.values.iter().chain(list.tail.iter()).all(|value| proof.value(value, 0)) { continue; }
                     if !can_append_set_list(&table, list, &object) { break; }
                     if list.tail.is_some() { endpoint = Some(next); break; }
-                    // Items flushed before a later key.
                     if table.0.len() + list.values.len() > 32 || !list.values.iter().all(|value| proof.value(value, 0)) { break; }
                     lists.push((next, table.0.len()..table.0.len() + list.values.len()));
                     positional += list.values.len();
@@ -794,35 +738,29 @@ impl OpenListSnapshots {
                 if let Some((key, value)) = block.0[next].as_assign()
                     .and_then(|assign| field_assignment_parts(assign, &object))
                 {
-                    // These keys remain explicit beside the tail, so each consumes hash syntax.
                     if table.0.len() >= 32 || keyed >= hash as usize
                         || !self.can_snapshot_key(key, value, function)
                         || !crate::table_takes_another_key(&table, key)
                         || !proof.value(key, 0) || !proof.value(value, 0) { break; }
                     can_raise |= !crate::is_total_table_key(key);
                     stores.push((next, table.0.len()));
-                    // Repeat the store, not its final value: nil can change collision history.
                     table.0.push((Some(key.clone()), value.clone()));
                     keyed += 1;
                 } else if !proof.statement(&block.0[next], 0) { break; }
             }
             let Some(end) = endpoint else { index += 1; continue; };
-            // Checking keys in stores of their own would reorder flushed items.
             if can_raise && !lists.is_empty() { index += 1; continue; }
             let list = block.0[end].as_set_list().unwrap();
             let tail = list.tail.as_ref().unwrap();
-            // Retaining positional fields must reproduce the original static array allocation, not an earlier resize.
             if positional > 0 && (!expands(tail) || array as usize != positional + list.values.len()
                 + usize::from(!matches!(tail, RValue::VarArg(_))))
             { index += 1; continue; }
             table.0.extend(list.values.iter().cloned().map(|value| (None, single_value(value))));
             table.0.push((None, list.tail.clone().unwrap()));
             if table.hash_padding().is_err() { index += 1; continue; }
-            // A private key checker needs no array padding that might overwrite a checked numeric key.
             interleave_checks |= positional > 0 && can_raise;
             let mut prefix = if interleave_checks {
                 let mut check = block.0[index].as_assign().unwrap().clone();
-                // This private table only checks keys; the final constructor retains allocation and layout.
                 check.right[0] = Table::default().into();
                 let mut prefix = vec![check.into()];
                 for field in &mut table.0[..initial_fields] {
@@ -874,20 +812,13 @@ impl OpenListSnapshots {
 fn lower_array_keys(table: &mut Table) -> Result<usize, &'static str> {
     let crate::TableShape::NewTable { hash, array } = table.2 else { return Ok(0); };
     let positional = table.0.iter().filter(|(key, _)| key.is_none()).count();
-    // Positional fields have their own numbering: converting `[2]` in
-    // `{1, [2] = nil, 3}` would shift the final store from index 2 to 3.
     if positional > 0 { return Ok(positional); }
     let sequential = table.0.iter().filter_map(|(key, _)| key.as_ref().and_then(|key| table.array_index(key)))
         .enumerate().all(|(slot, index)| index == slot + 1);
     if !sequential {
-        // Pad the array before these stores, retaining their explicit keys and
-        // order. Their keyed syntax must still fit the original hash allocation.
         return if table.0.len() <= hash as usize { Ok(0) }
             else { Err("nonsequential constructor stores into a preallocated array") };
     }
-    // O0 gives explicit numeric fields hash slots, even for a bytecode
-    // array. A contiguous literal prefix can use list syntax at every
-    // level. Keep explicit stores for non-literals whose timing matters.
     let indices = table.0.iter().filter(|(key, _)| key.as_ref().is_some_and(|key| table.array_index(key).is_some())).count();
     let names = table.0.iter().filter(|(key, _)| matches!(key,
         Some(RValue::Literal(crate::Literal::String(key))) if crate::formatter::Formatter::<String>::is_valid_name(key))).count();
@@ -912,15 +843,8 @@ fn lower_array_keys(table: &mut Table) -> Result<usize, &'static str> {
     Ok(slots)
 }
 
-/// Whether the stores after `local object = table` stay stores: they were
-/// in the source ([`crate::stores_record`]), and Luau sizes the printed `{}`
-/// from them as it did then (an unsized one it did not size from stores).
 fn keeps_stores(table: &Table, object: &RcLocal, rest: &[Statement], block: &[Statement], mentions: &mut LastMentions) -> bool {
     let crate::TableShape::NewTable { hash, .. } = table.2 else { return false };
-    // At O0, stores after an empty constructor do not reserve hash nodes.
-    // Fold a private run of plain data fields when it accounts for the
-    // allocation and the table is observed later. The normal constructor
-    // pass still checks escapes, aliases, evaluation order and replacements.
     if hash > 1 {
         let count = rest.iter().take(hash as usize).take_while(|statement| {
             let Some((RValue::Literal(crate::Literal::String(_)), value)) =
@@ -948,14 +872,10 @@ fn keeps_stores(table: &Table, object: &RcLocal, rest: &[Statement], block: &[St
         })
 }
 
-/// How far from the end of a block each local last occurs, found on first use.
-/// A pass asks of what follows the constructor it is at, and moves only what
-/// stands before the next one it comes to.
 #[derive(Default)]
 struct LastMentions(Option<rustc_hash::FxHashMap<RcLocal, usize>>);
 
 impl LastMentions {
-    /// `rest`, the end of `block`, up to the last mention of `object`.
     fn until<'a>(&mut self, object: &RcLocal, rest: &'a [Statement], block: &[Statement]) -> &'a [Statement] {
         fn record(statements: &[Statement], from_end: usize, last: &mut rustc_hash::FxHashMap<RcLocal, usize>) {
             for statement in statements {
@@ -977,9 +897,6 @@ impl LastMentions {
     }
 }
 
-/// Whether Luau gives the printed `local object = {}` the array part the
-/// bytecode allocated without any `nil` items: it sizes an empty constructor
-/// declared alone from the stores to the local that follow (`TableShape.cpp`).
 fn sized_by_stores(table: &Table, rest: &[Statement], object: &RcLocal) -> bool {
     let crate::TableShape::NewTable { array, .. } = table.2 else { return false };
     array > 0
@@ -992,12 +909,6 @@ fn sized_by_stores(table: &Table, rest: &[Statement], object: &RcLocal) -> bool 
         }
 }
 
-/// Luau's `predictTableShapes` for one table, over the printed statements in
-/// source order, nested blocks and closures included: `object[n] = v` grows
-/// the array part when `n` is the next index; `object[i] = v` in a
-/// `for i = 1, k` loop (`k <= 16`, no step) sizes a still-empty one to `k`;
-/// each distinct `object.name = v` adds a hash node (`fields`). Compound
-/// assignments and declarations never count.
 struct ArrayPrediction<'a> {
     object: &'a RcLocal,
     size: u32,
@@ -1081,7 +992,6 @@ impl ArrayPrediction<'_> {
         value.traverse_rvalues_ref(&mut |value| self.closure(value));
     }
 
-    /// Only a closure that captures the table stores into it.
     fn closure(&mut self, value: &RValue) {
         if let RValue::Closure(closure) = value
             && closure.upvalues.iter().any(|(crate::Upvalue::Copy(local) | crate::Upvalue::Ref(local))| local == self.object)
@@ -1106,30 +1016,22 @@ fn reserve_allocation_slots(table: &mut Table) -> Result<(), &'static str> {
 
 fn reserve_list_slots(table: &mut Table, statements: &[Statement], object: &RcLocal) -> Result<bool, &'static str> {
     let mut slots = 0;
-    // The slots the stores write whatever a trailing call returns.
     let mut written = 0;
-    // The slots the stores fill between them: compiler output continues each
-    // batch where the last one (or the folded items) ended.
     let mut stored = 0usize;
     for statement in statements {
         if let Statement::SetList(list) = statement
             && &list.object_local == object
         {
-            // A trailing `...` takes no slot of its own; a call takes one.
             let tail = list.tail.as_ref().is_some_and(|tail| !matches!(tail, RValue::VarArg(_)));
             let end = list.index.saturating_sub(1).saturating_add(list.values.len());
             slots = slots.max(end.saturating_add(usize::from(tail)));
             written = written.max(end);
             stored = stored.saturating_add(list.values.len() + usize::from(tail));
         }
-        // Assigned again, the local names another table.
         if writes_local(statement, object) {
             break;
         }
     }
-    // A `nil` item stores after every keyed entry: it must not clear one the
-    // stores may leave alone (`{[2] = x, f()}` keeps `x` when `f()` returns
-    // nothing).
     for (key, _) in &table.0 {
         match key {
             None => {}
@@ -1146,8 +1048,6 @@ fn reserve_list_slots(table: &mut Table, statements: &[Statement], object: &RcLo
     if slots <= listed || ends_open(table) {
         return Ok(false);
     }
-    // Compiler output fills every slot past the folded items with a store,
-    // so the pad below stays bounded by the stores the output prints anyway.
     if slots - listed > stored.saturating_add(MAX_LIST_GAP) {
         return Err(LIST_INDEX_GAP);
     }
@@ -1156,10 +1056,7 @@ fn reserve_list_slots(table: &mut Table, statements: &[Statement], object: &RcLo
 }
 
 fn pad_array_slots(table: &mut Table, listed: usize, slots: usize) -> Result<(), &'static str> {
-    // With no positional fields, reserve before keyed stores: a computed key
-    // may address the array. Luau flushes these nil items before the first key.
     let position = if listed == 0 { 0 } else { table.0.len() };
-    // An explicit key could already hold a value in a slot that padding clears.
     if table.0[..position].iter().any(|(key, value)| {
         let aliases = match key {
             Some(RValue::Literal(crate::Literal::Number(index))) => {
@@ -1176,7 +1073,6 @@ fn pad_array_slots(table: &mut Table, listed: usize, slots: usize) -> Result<(),
     Ok(())
 }
 
-/// Whether `statement`, its nested blocks included, assigns `local`.
 fn writes_local(statement: &Statement, local: &RcLocal) -> bool {
     statement.values_written().contains(&local)
         || match statement {
@@ -1192,8 +1088,6 @@ fn writes_local(statement: &Statement, local: &RcLocal) -> bool {
         }
 }
 
-/// Whether the run of stores to `object` that `statements` starts with ends
-/// at a SETLIST of it.
 fn set_list_follows(statements: &[Statement], object: &RcLocal) -> bool {
     for statement in statements {
         match statement {
@@ -1248,8 +1142,6 @@ fn expands(value: &RValue) -> bool {
     )
 }
 
-/// Whether `table` ends with a list item that may give several: a call known
-/// to give one result ([`crate::Call::one_result`]) is one.
 fn ends_open(table: &Table) -> bool {
     table.0.last().is_some_and(|(key, value)| {
         key.is_none() && expands(value) && !matches!(value, RValue::Call(call) if call.one_result)
@@ -1273,9 +1165,6 @@ fn can_append_set_list_at(table: &Table, array_len: usize, list: &crate::SetList
     list.object_local == *object
         && list.index == 1 + array_len
         && !ends_open(table)
-        // Luau flushes array entries before every keyed field. Appending at
-        // the exact next list index therefore retains numeric-key overwrites,
-        // nil stores and dynamic-key errors in their original order.
         && !list.values.iter().chain(list.tail.iter())
             .any(|value| value.any_local_read(&mut |read| read == object))
 }
@@ -1285,19 +1174,12 @@ fn append_set_list(table: &mut Table, list: crate::SetList) {
     table.0.extend(list.values.into_iter().map(|value| (None, single_value(value))).chain(list.tail.map(|tail| (None, tail))));
 }
 
-/// Sink an unobservable, total table allocation across intervening local
-/// declarations so its first field writes become contiguous. This recovers
-/// shapes such as PortalAnimator's `Model/Center/Parts` return without moving
-/// the intervening call into the constructor.
 fn sink_total_table_declarations(
     block: &mut Block,
     captured: &rustc_hash::FxHashSet<RcLocal>,
 ) -> bool {
     let mut changed = false;
     let mut index = 0;
-    // A successful move only permutes local declarations within their run, so
-    // its terminating non-declaration stays at the same index. Find each run's
-    // endpoint once before examining expensive dependency/read predicates.
     let mut declarations_end = 0;
     let mut mentions = LastMentions::default();
     while index + 2 < block.0.len() {
@@ -1439,7 +1321,6 @@ fn sink_total_table_declarations_reference(
     changed
 }
 
-
 fn is_intervening_local_declaration(statement: &Statement) -> bool {
     matches!(
         statement,
@@ -1450,10 +1331,6 @@ fn is_intervening_local_declaration(statement: &Statement) -> bool {
     ) || matches!(statement, Statement::Comment(_) | Statement::Empty(_))
 }
 
-/// Delay only an unobserved allocation and stable local/literal reads. Calls,
-/// branch selection and stores to other objects stay at their original sites.
-/// The target's first use must be a field/list write that the existing ordered
-/// constructor builder can consume. This is independent of any UI API name.
 fn sink_private_constructor_regions(
     block: &mut Block,
     captured: &rustc_hash::FxHashSet<RcLocal>,
@@ -1464,7 +1341,6 @@ fn sink_private_constructor_regions(
     while index + 2 < block.0.len() {
         let Some(object) = constructed_local(&block.0[index]) else { index += 1; continue; };
         let declared = block.0[index].as_assign().unwrap().prefix;
-        // What closures created before it capture is not a declaration's own.
         if !declared && captured.contains(&object)
             || matches!(&block.0[index + 1], Statement::Comment(comment) if comment.trailing) {
             index += 1;
@@ -1476,17 +1352,11 @@ fn sink_private_constructor_regions(
         if !proof.initializer(initializer, captured, 0) { index += 1; continue; }
         let table = initializer.as_table().unwrap();
         let mut destination = None;
-        // Bound every proposal independently; failed proof leaves the region
-        // untouched. No wall-clock or worker-dependent acceptance budget.
         for next in index + 1..block.0.len().min(index + 65) {
             let statement = &block.0[next];
             let endpoint = match statement {
                 Statement::Assign(assign) => field_assignment_parts(assign, &object)
-                    // Preserve statement function definitions and callback
-                    // property layout; motion must improve the output tree.
                     .is_some_and(|(key, value)| stored && !matches!(value, RValue::Closure(_))
-                        // Past a loop, a store may be a statement the author
-                        // wrote; a template waits for its values.
                         && (!proof.looped || matches!(table.2, crate::TableShape::Template { .. }))
                         && can_fold_table_field_assignment(key, value, &object)
                         && !keeps_stores(table, &object, &block.0[next..], &block.0, &mut mentions)
@@ -1520,7 +1390,6 @@ struct ConstructorMotion {
     object: u64,
     dependencies: rustc_hash::FxHashSet<u64>,
     remaining: usize,
-    /// The loops around the statement.
     loops: usize,
     looped: bool,
 }
@@ -1545,8 +1414,6 @@ impl ConstructorMotion {
                 && table.0.iter().all(|(key, value)| key.as_ref().is_none_or(|key|
                     self.tick(depth + 1, 0) && crate::is_total_table_key(key))
                     && self.initializer(value, captured, depth + 1)),
-            // Keep callback layout, snapshots, dynamic-key errors and open
-            // result tails. Type/API naming evidence is never a motion proof.
             _ => false,
         }
     }
@@ -1602,10 +1469,8 @@ impl ConstructorMotion {
             Statement::MethodCall(call) => call.arguments.len() < self.remaining
                 && self.value(&call.value, depth + 1)
                 && call.arguments.iter().all(|value| self.value(value, depth + 1)),
-            // Another table's items.
             Statement::SetList(list) => list.object_local.stable_id() != self.object
                 && list.values.iter().chain(&list.tail).all(|value| self.value(value, depth + 1)),
-            // An inlined call's loop.
             Statement::While(node) => self.value(&node.condition, depth + 1) && self.body(&node.block.lock(), &[], depth),
             Statement::Repeat(node) => self.value(&node.condition, depth + 1) && self.body(&node.block.lock(), &[], depth),
             Statement::NumericFor(node) => [&node.initial, &node.limit, &node.step].into_iter().all(|value| self.value(value, depth + 1))
@@ -1614,8 +1479,6 @@ impl ConstructorMotion {
                 && self.body(&node.block.lock(), &node.res_locals, depth),
             Statement::Break(_) | Statement::Continue(_) => self.loops > 0,
             Statement::Empty(_) | Statement::Comment(_) => true,
-            // No other control transfer or close boundary is crossed. Both if
-            // arms must satisfy the same dependency proof.
             _ => false,
         }
     }
@@ -1634,16 +1497,6 @@ impl ConstructorMotion {
     }
 }
 
-/// Recover a constructor field that an inlined helper immediately drains:
-///
-/// `local p = { ..., children = C }; local c = p.children; p.children = nil`
-/// becomes `local p = { ... }; local c = C`.
-///
-/// The field must be the last constructor entry and no earlier entry may name
-/// the same slot (`{99, [1] = 42}` keeps `99` in slot 1 once `[1] = 42` goes),
-/// so evaluation order and the final raw-table contents are identical. The
-/// regular table/tree inliner can then consume `p` and `c` from the leaves
-/// upward.
 fn extract_drained_constructor_fields(block: &mut Block) -> bool {
     let mut changed = false;
     let mut index = 0;
@@ -1744,10 +1597,6 @@ fn stable_drained_key(key: &RValue) -> bool {
     crate::side_effects::is_total_table_key(key)
 }
 
-/// Whether a constructor entry keyed `existing` (`None`: positional) may
-/// store into the slot of the literal `key`. Positional entries fill 1, 2, ...
-/// (a call or `...` last, any number of them), a computed key any slot;
-/// numbers name slots by value (`[0]` and `[-0]` are one slot).
 fn may_name_slot(existing: Option<&RValue>, key: &RValue) -> bool {
     use crate::Literal;
     let RValue::Literal(literal) = key else { return true };
@@ -1762,7 +1611,6 @@ fn table_constructor_local(statement: &Statement) -> Option<RcLocal> {
     constructed_local(statement).filter(|_| statement.as_assign().is_some_and(|assign| assign.prefix))
 }
 
-/// As [`table_constructor_local`], or a local the table is assigned to.
 fn constructed_local(statement: &Statement) -> Option<RcLocal> {
     let Statement::Assign(assign) = statement else {
         return None;
@@ -1806,10 +1654,6 @@ fn can_fold_table_field_assignment(key: &RValue, value: &RValue, object_local: &
         && !value.any_local_read(&mut |read| read == object_local)
 }
 
-// A contiguous field keeps key evaluation, then value evaluation, then the
-// store at the same position. Keys may call or raise; no other evaluation is
-// crossed and the fresh table cannot be observed by a captured reference.
-
 fn field_assignment_key_value(assign: Assign) -> (RValue, RValue) {
     let key = *assign
         .left
@@ -1823,25 +1667,13 @@ fn field_assignment_key_value(assign: Assign) -> (RValue, RValue) {
     (key, value)
 }
 
-/// Where a contiguous field store lands in the constructor being rebuilt.
 #[derive(Clone, Copy)]
 enum Placement {
-    /// Take the key's slot. Replacing an entry in place moves the new value
-    /// ahead of every entry after it, so this requires the slot and every
-    /// crossed entry to evaluate nothing (template placeholders or constants).
     Replace(usize),
-    /// A store after a fresh `nil` slot: drop the slot and append, keeping the
-    /// value after every intervening evaluation.
     MoveToEnd(usize),
     Append,
 }
 
-/// The placement for a store to `key`, or `None` when the constructor already
-/// lists `key` and cannot absorb the store. The store then stays a statement:
-/// `{ value = a, value = b }` is never how a table is written, and the
-/// statement form evaluates in exactly the same order.
-/// `appended_slot_keys`: the run appended a key whose slot the constructor
-/// already lists; a store to such a slot lands after that entry.
 fn placement(
     table: &Table,
     initial_len: usize,
@@ -1853,9 +1685,6 @@ fn placement(
     match last_entry_for(&table.0[..window], key) {
         Some(_) if appended_slot_keys && last_entry_for(&table.0[window..], key).is_some() => None,
         Some(position) if !keeps_listed_key(table, position, key) => None,
-        // The value takes the listed key's place, ahead of every entry after
-        // it, appended stores included (`{a = 1, b = 2}; t.c = g(); t.a = h()`
-        // must not become `{a = h(), b = 2, c = g()}`).
         Some(position) if inert_suffix(table, position, table.0.len()) => {
             Some(Placement::Replace(position))
         }
@@ -1870,14 +1699,6 @@ fn placement(
     }
 }
 
-/// Whether folding a store into a DUPTABLE constructor keeps the order
-/// `pairs` visits its keys in. The template's hash part has nodes for its
-/// keys rounded up to a power of two; a store adding a key past that
-/// rehashes the table, and a constructor printing the key would be a larger
-/// template, laid out otherwise: `{a = 1, b = 2}; t.c = 3` is not `{a = 1,
-/// b = 2, c = 3}` under `pairs` (fr-t1110 F2). A template's keys all exist
-/// before its stores, so moving one to the end (a `nil` slot) changes the
-/// order of insertion too.
 fn keeps_template_layout(table: &Table, placement: Placement, key: &RValue, value: &RValue) -> bool {
     match placement {
         Placement::Replace(position) => crate::table_replaces_entry(table, position, value),
@@ -1886,8 +1707,6 @@ fn keeps_template_layout(table: &Table, placement: Placement, key: &RValue, valu
     }
 }
 
-/// Whether the constructor could take a store to `key` right now. Sinking a
-/// declaration toward a store it cannot absorb only moves the table.
 fn absorbs_store(table: &Table, key: &RValue, value: &RValue) -> bool {
     match last_entry_for(&table.0, key) {
         None => crate::table_takes_another_key(table, key),
@@ -1900,9 +1719,6 @@ fn absorbs_store(table: &Table, key: &RValue, value: &RValue) -> bool {
     }
 }
 
-/// Whether the entry at `position` keeps its key under a store to `key`
-/// ([`crate::keeps_listed_key`]: a `nil` slot does not keep `[0]` under
-/// `[-0]`).
 fn keeps_listed_key(table: &Table, position: usize, key: &RValue) -> bool {
     let (listed, value) = &table.0[position];
     crate::keeps_listed_key(listed.as_ref(), value, key)
@@ -1917,7 +1733,6 @@ fn insert_table_entry(
 ) {
     match placement {
         Placement::Replace(position) => table.0[position].1 = value,
-        // The slot keeps its key ([`keeps_listed_key`]).
         Placement::MoveToEnd(position) => {
             let (listed_key, _) = table.0.remove(position);
             table.0.push((listed_key, value));
@@ -1929,15 +1744,8 @@ fn insert_table_entry(
     }
 }
 
-/// DUPTABLE templates are keyed placeholders. Keep their logical order
-/// while replacing/removing entries, without repeatedly scanning or shifting
-/// the prefix. [`placement`] searches exactly the first `initial_len` *live*
-/// entries, including appended entries that enter that window after a
-/// removal; `boundary` tracks that same moving window in stable slot indices.
-/// Uncommon dynamic keys and SETLIST flush back to the general implementation.
 #[cfg_attr(test, derive(Clone))]
 struct PlaceholderEntries {
-    /// Every live slot of each key, in slot order.
     positions: rustc_hash::FxHashMap<Vec<u8>, Vec<usize>>,
     non_inert: std::collections::BTreeSet<usize>,
     removed: Vec<bool>,
@@ -1959,18 +1767,15 @@ impl PlaceholderEntries {
             removed: vec![false; table.0.len()], boundary: table.0.len() - 1 })
     }
 
-    /// [`placement`] over stable slot indices.
     fn placement(&self, table: &Table, key: &RValue) -> Option<Placement> {
         let RValue::Literal(crate::Literal::String(bytes)) = key else { unreachable!() };
         let Some(positions) = self.positions.get(bytes).filter(|positions| !positions.is_empty()) else {
             return Some(Placement::Append);
         };
         let Some(position) = positions.iter().rev().copied().find(|position| *position <= self.boundary) else {
-            // Only an appended copy lists the key.
             return None;
         };
         if self.non_inert.range(position..).next().is_none() {
-            // Ahead of every later entry, appended stores included.
             Some(Placement::Replace(position))
         } else if matches!(&table.0[position].1, RValue::Literal(crate::Literal::Nil)) {
             Some(Placement::MoveToEnd(position))
@@ -1993,8 +1798,6 @@ impl PlaceholderEntries {
                 let positions = self.positions.get_mut(bytes).unwrap();
                 let slot = positions.iter().rposition(|slot| *slot == position).unwrap();
                 positions.remove(slot);
-                // Removed slots are always inside the window. The immediately
-                // following slot therefore remains live, or is appended below.
                 self.boundary += 1;
             }
             Placement::Append => {}
@@ -2012,8 +1815,6 @@ impl PlaceholderEntries {
     }
 }
 
-/// The last of `entries` storing into `key`'s slot: the one a store to it
-/// overwrites (`{[0] = 0, [-0] = 10}` keeps 10 in slot 0).
 fn last_entry_for(entries: &[(Option<RValue>, RValue)], key: &RValue) -> Option<usize> {
     entries.iter().rposition(|(existing, _)| existing.as_ref().is_some_and(|existing| crate::same_table_key(existing, key)))
 }
@@ -2127,8 +1928,6 @@ mod tests {
         assert!(table.to_string().contains("[\"first\"]"));
     }
 
-    /// `local t = {}; t.a = 1` keeps its store where the store alone sizes
-    /// the table as the bytecode did; a later one would size it larger.
     #[test]
     fn stores_luau_would_size_otherwise_fold() {
         for (hash, stores, kept) in [(1, 1, true), (4, 3, true), (4, 5, false), (0, 3, true)] {
@@ -2271,7 +2070,6 @@ mod tests {
         let padded = table.clone();
         super::reserve_allocation_slots(&mut table).unwrap();
         assert_eq!(table, padded);
-        // No field can carry the padding: the legacy constructor prints unchanged.
         for fields in [vec![(None, number(1.0))], vec![(Some(global("key")), number(1.0))]] {
             let mut table = Table(fields, Default::default(), crate::TableShape::NewTable { hash: 8, array: 0 });
             let before = table.0.clone();
@@ -2290,7 +2088,6 @@ mod tests {
             (Some(number(2.0)), Call::new(global("many"), vec![]).into())],
             Default::default(), crate::TableShape::NewTable { hash: 0, array: 2 });
         super::reserve_allocation_slots(&mut table).unwrap();
-        // SETTABLEN, as the SETLIST of a list item is not.
         assert_eq!(table.to_string(), "{ [1] = nil, [2] = many() }");
         table.2 = crate::TableShape::NewTable { hash: 0, array: 3 };
         super::reserve_allocation_slots(&mut table).unwrap();
@@ -2349,8 +2146,6 @@ mod tests {
         let reserved = table.clone();
         super::reserve_allocation_slots(&mut table).unwrap();
         assert_eq!(table, reserved);
-        // An open tail is refused before mutating the constructor, so the late
-        // snapshot recovery can still see the original fields.
         assert_eq!(reserve(&mut block), Err(super::OPEN_LIST_TAIL));
         assert_eq!(block.0[0].as_assign().unwrap().right[0].as_table().unwrap().0, original);
     }
@@ -2577,7 +2372,6 @@ mod tests {
                     let function = ByAddress(Arc::new(Mutex::new(Function { body, ..Default::default() })));
                     let closure = Closure { node_origin: Default::default(), function,
                         upvalues: vec![Upvalue::Ref(key)] };
-                    // One occurrence supplies captures absent from the other shared body.
                     let mut first = closure.clone();
                     first.upvalues.clear();
                     let mut block = Block(vec![declare(&local("first"), first.into()),
@@ -2771,7 +2565,6 @@ mod tests {
             let mut actual = original.clone();
             let mut expected = original.clone();
             let changed = super::merge_repeated_keys_indexed(&mut actual, |literal| {
-                // Force all kinds into one bucket to exercise equality checks.
                 if seed % 4 == 0 { 0 } else { super::literal_fingerprint(literal) }
             });
             let reference_changed = super::merge_repeated_keys_scanning(&mut expected);
@@ -2792,8 +2585,6 @@ mod tests {
             (Some(number(0.0)), number(3.0)),
             (Some(string("effect")), nil()),
             (Some(string("effect")), effect.into()),
-            // The first occurrence now holds an effect, so the later literal
-            // remains even though a newer duplicate could absorb it.
             (Some(string("effect")), number(4.0)),
             (Some(string("effect")), number(5.0)),
         ]);
@@ -2917,7 +2708,6 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    /// The general (scanning) placement, applied when it accepts the store.
     fn general_insert(table: &mut Table, initial_len: usize, key: RValue, value: RValue) -> bool {
         let mut listed = crate::ListedKeys::new(table);
         match super::placement(table, initial_len, &key, &listed, false) {
@@ -2934,9 +2724,6 @@ mod tests {
         for seed in 0..256usize {
             let initial_len = 16 + seed % 33;
             let initial = Table((0..initial_len).map(|index| {
-                // Include duplicate template keys: the last matching live
-                // entry in the window must stay the selected one (it is the
-                // one a later store overwrites) even after removals.
                 (Some(string(&format!("field{}", index % (initial_len - seed % 7)))), nil())
             }).collect(), Default::default(), Default::default());
             let mut expected = initial.clone();
@@ -3124,7 +2911,6 @@ mod tests {
             let before = block.to_string();
             rebuild_table_literals(&mut block);
             if kind == 5 {
-                // This closure is only created after the complete constructor.
                 assert_eq!(block.0.len(), 2);
                 let table = block.0[0].as_assign().unwrap().right[0].as_table().unwrap();
                 assert_eq!(table.0.len(), 2);
@@ -3415,7 +3201,6 @@ mod tests {
         for kind in 0..8 {
             let object = local("children");
             let dependency = local("dependency");
-            // A store into a named table may be a statement of its own.
             let store = |index| if kind == 0 {
                 assign_field(&object, string("Value"), number(index))
             } else {
@@ -3684,8 +3469,6 @@ mod tests {
 
     #[test]
     fn stores_take_zero_template_slots_across_constants() {
-        // DUPTABLE creates template keys with the value 0; a constant the
-        // template carries evaluates nothing, so later stores take their slots.
         let part = local("part");
         let mut block = Block(vec![
             declare(&part, RValue::Table(Table::new(vec![

@@ -1,6 +1,3 @@
-//! Allocation-event attribution, never allocation ownership or retained heap.
-//! Hooks use constant-initialized, destructor-free TLS only: no environment,
-//! RefCell, locks, heap allocation, formatting or normal telemetry calls.
 use serde::Serialize;
 use std::{
     alloc::{GlobalAlloc, Layout},
@@ -107,8 +104,6 @@ fn record(update: impl FnOnce(&Counters)) {
             counters.incomplete.set(true);
             return;
         }
-        // Every update below is bounded integer/Cell work and cannot allocate
-        // or unwind. A defensive reentry reports incomplete, never recurses.
         update(counters);
         counters.recording.set(false);
     });
@@ -145,7 +140,6 @@ pub fn failed() {
 /// library never installs a production global allocator.
 pub struct Tracing<A>(pub A);
 // Safety: delegate every layout, alignment, pointer and ownership unchanged.
-// The post-call hooks cannot allocate, take a lock, panic or call user code.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for Tracing<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { self.0.alloc(layout) };
@@ -303,8 +297,6 @@ mod tests {
             allocated(3);
         });
         assert_eq!(snapshot().difference(before).allocation_calls, 1);
-        // Exercise the defensive recursion boundary without making an actual
-        // global allocator call while its hook is already active.
         COUNTERS.with(|c| {
             c.recording.set(true);
             allocated(99);

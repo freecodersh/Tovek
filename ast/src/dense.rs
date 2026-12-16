@@ -1,22 +1,11 @@
-//! Dense per-function indices for locals, computed from their ids.
-//!
-//! A function's register locals are minted while it is lifted, so their ids
-//! form one contiguous range; every version minted while decompiling it comes
-//! from its own id segment (see [`crate::set_local_id_base`]). Facts about
-//! those locals can therefore live in plain vectors instead of hash maps keyed
-//! by [`RcLocal`]. Anything else (a captured parent local) gets the next index
-//! of a small side table on first sight.
-
 use std::ops::Range;
 
 use rustc_hash::FxHashMap;
 
 use crate::RcLocal;
 
-/// Ids reserved for one function's minted locals (`base + func_idx * 2^40`).
 const SEGMENT: u64 = 1 << 40;
 
-/// Where a local's facts live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot {
     Lifted(u32),
@@ -48,7 +37,6 @@ impl LocalIndex {
         }
     }
 
-    /// The slot of `local`, registering an outside local on first sight.
     #[inline]
     pub fn slot(&mut self, local: &RcLocal) -> Slot {
         let id = local.stable_id();
@@ -60,15 +48,12 @@ impl LocalIndex {
         Slot::Other(next)
     }
 
-    /// The slot of `local` if it is a register, a minted version or an
-    /// already registered outside local.
     #[inline]
     pub fn find(&self, local: &RcLocal) -> Option<Slot> {
         self.classify(local.stable_id())
     }
 }
 
-/// A value per local slot; unset slots read as `fill`.
 #[derive(Clone, Debug, Default)]
 pub struct LocalVec<T> {
     lifted: Vec<T>,

@@ -1,15 +1,3 @@
-//! A SETLIST whose start index skips past the array its constructor fills.
-//!
-//! The accompanying source was compiled with
-//! `luau-compile --binary -O2 -g1 --fflags=false setlist_index_gap.luau`.
-//! Its SETLIST (byte offset 42) stores the two list items at index 1; the
-//! AUX word at byte 46 holds that index. Luau's compiler writes a
-//! constructor's list batches from index 1 on, each continuing the last, so
-//! only a hand-made chunk moves it. The `nil` items that hold a constructor's
-//! slots must stay bounded by the stores themselves: an index of 2^29 + 1
-//! once made the decompiler pad 2^29 items (a 72 GiB allocation that aborts
-//! the process, past any `catch_unwind`).
-
 use luau_lifter::{DecompileOptions, try_decompile_bytecode_artifact_with_diagnostics};
 
 const BYTECODE: &[u8] = include_bytes!("fixtures/setlist_index_gap.luaubc");
@@ -33,7 +21,6 @@ fn compiler_index_keeps_the_constructor() {
 
 #[test]
 fn short_gap_pads_the_array_part() {
-    // The VM sizes the array part to the store's last index (`#t == 4`).
     let artifact =
         try_decompile_bytecode_artifact_with_diagnostics(&with_index(3), 1, None, DecompileOptions::default())
             .expect("a short hand-made gap still decompiles");
@@ -59,6 +46,5 @@ fn index_far_past_the_stored_slots_is_refused_not_padded() {
 
 #[test]
 fn index_zero_does_not_underflow() {
-    // Index 0 stores below the array: whatever the output, no panic.
     let _ = try_decompile_bytecode_artifact_with_diagnostics(&with_index(0), 1, None, DecompileOptions::default());
 }

@@ -11,8 +11,6 @@ type OriginView = Option<(Vec<ast::node_origins::Input>, bool, bool, Option<&'st
 
 fn semantic_debug(function: &Function, fresh_ids: std::ops::Range<u64>) -> String {
     let mut value = format!("{function:?}");
-    // Normalize only replayed fresh-local allocations, keyed by their exact
-    // stable ID. Existing local and closure addresses remain part of the oracle.
     let mut cursor = 0;
     while let Some(offset) = value[cursor..].find(" @ 0x") {
         let start = cursor + offset;
@@ -136,8 +134,6 @@ fn terminal_destructor_matches_legacy_for_copies_captures_parallel_spills_and_or
             if matches!(mode, 3 | 4) {
                 block.push(assign(&locals[7], Literal::Number(1.0).into()));
                 block.push(assign(&locals[8], Literal::Number(2.0).into()));
-                // Keep these cells distinct through mandatory coalescing so
-                // sequentialization exercises its real swap/coupled-RHS path.
                 groups.extend([(locals[7].clone(), locals[7].clone()), (locals[8].clone(), locals[8].clone())]);
                 let mut parallel = Assign::new(vec![locals[7].clone().into(), locals[8].clone().into()],
                     vec![locals[8].clone().into(), if mode == 3 { locals[7].clone().into() }
@@ -172,9 +168,6 @@ fn terminal_destructor_matches_legacy_for_copies_captures_parallel_spills_and_or
     }
 }
 
-/// Random calls and assignments over locals of few registers, some of them
-/// versions of cells, in one block or a diamond: what `may_coalesce` refuses
-/// changes as the full analysis changes it.
 #[test]
 fn functions_with_nothing_to_coalesce_match_their_full_analysis() {
     let mut refused = 0;
@@ -280,8 +273,6 @@ fn terminal_destructor_preserves_missing_defs_and_refuses_nonterminal_or_edged_c
     let locals = (0..4).map(|_| RcLocal::default()).collect::<Vec<_>>();
     let groups = IndexMap::default();
     let incoming = FxHashSet::default();
-    // Undefined reads alone historically survive; a missing definition needed
-    // by copy coalescing historically panics. Preserve both behaviors.
     compare(&terminal(Block(vec![Return::new(vec![locals[0].clone().into()]).into()]), 0), &locals, &groups, &incoming, true);
     compare(&terminal(Block(vec![assign(&locals[1], locals[0].clone().into())]), 0), &locals, &groups, &incoming, true);
     for block in [

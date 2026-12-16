@@ -30,7 +30,6 @@ pub struct Unary {
 
 impl SideEffects for Unary {
     fn has_side_effects(&self) -> bool {
-        // TODO: do this properly
         matches!(
             self.operation,
             UnaryOperation::Negate | UnaryOperation::Length
@@ -56,13 +55,10 @@ impl Traverse for Unary {
     }
 }
 
-/// `not a or not b` for `a and b`, and the other way around, where the `not`
-/// reduces with an operand.
 fn negated_operands(value: RValue) -> Result<Binary, RValue> {
     let RValue::Binary(Binary { node_origin, left, right, operation: operation @ (BinaryOperation::And | BinaryOperation::Or) }) = value else {
         return Err(value);
     };
-    // Each operand is reduced once: the nesting would double the work per level.
     let negated = |operand: Box<RValue>| {
         let before = operand.clone();
         match (Unary { node_origin: Default::default(), value: operand, operation: UnaryOperation::Not }).reduce_condition() {
@@ -125,16 +121,8 @@ impl Reduce for Unary {
                 RValue::Literal(Literal::Number(-value))
             }
             (RValue::Literal(Literal::String(value)), UnaryOperation::Length) => {
-                // TODO: is this accurate w/ unicode in Luau?
                 RValue::Literal(Literal::Number(value.len() as f64))
             }
-            // NOTE (C1): `not (a < b)` is intentionally NOT rewritten to `a >= b`
-            // (and the `<=`/`>`/`>=` variants likewise). Those flips are unsound for
-            // NaN: `not (nan < 1)` is `true`, but `nan >= 1` is `false`. Ordering
-            // comparisons in normal branch conditions already arrive operand-swapped
-            // (`a >= b` ⇒ `b <= a`), which is NaN-correct, so dropping these flips only
-            // affects an explicit `not (a <rel> b)` expression — kept verbatim here.
-            // The equality flips below stay: `not (a == b)` ≡ `a ~= b` even for NaN.
             (
                 RValue::Binary(Binary {
                     left,
@@ -173,18 +161,9 @@ impl Reduce for Unary {
     }
 
     fn reduce_condition(self) -> RValue {
-        // Only `not` consumes a condition. __unm consumes the original value
-        // and may return any type or raise; retain value-context reduction.
         if self.operation == UnaryOperation::Negate {
             return self.reduce();
         }
-        // `#X` evaluates X as a VALUE (not a condition) and, when it succeeds,
-        // yields a number — always truthy. But it can run a `__len` metamethod,
-        // raise on a non-lengthable X (`#5`, `#nil`), and X itself may have side
-        // effects. Reduce X in value context (so a string/table stays itself) and
-        // only fold to `true` for a string or total table literal, where none of
-        // that applies; otherwise keep `#X` as the condition. A computed nil/NaN
-        // table key can raise even though `has_side_effects()` is false.
         if self.operation == UnaryOperation::Length {
             let mut value_box = self.value;
             let value = std::mem::replace(value_box.as_mut(), Literal::Nil.into()).reduce();
@@ -227,10 +206,6 @@ impl Reduce for Unary {
             (RValue::Literal(Literal::Number(value)), UnaryOperation::Negate) => {
                 RValue::Literal(Literal::Number(-value))
             }
-            // NOTE (C1): see `reduce` above — the `not (a <rel> b)` → flipped-relation
-            // rewrites are omitted here too because they are NaN-unsound, and as a
-            // branch condition this is exactly the case that would silently change
-            // control flow. The equality flip below is NaN-safe and kept.
             (
                 RValue::Binary(Binary {
                     left,
@@ -339,9 +314,6 @@ mod tests {
         matches!(r, RValue::Unary(u) if u.operation == UnaryOperation::Length)
     }
 
-    // P4: `#X` as a condition only folds to `true` for a string/table literal (where
-    // `#` cannot error and X has no side effects). For a local/global/call it stays
-    // `#X` so X still runs and any error is preserved — never an invalid `#true`.
     #[test]
     fn length_of_local_or_side_effect_stays_a_length() {
         assert!(is_length(&len_condition(RValue::Local(RcLocal::default()))));

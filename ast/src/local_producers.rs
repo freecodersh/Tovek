@@ -1,6 +1,3 @@
-//! Explicit local introductions by emitter passes, separate from input ancestry.
-//! Numeric identity is serialized as the same bN key used by the emission map.
-//! Records contain no RcLocal owners and confer no source/effect/lifetime proof.
 use serde::Serialize;
 
 use crate::RcLocal;

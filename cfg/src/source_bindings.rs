@@ -1,16 +1,9 @@
-//! Presentation constraints chosen while values are still SSA definitions.
-//! No graph, evaluation order, capture group or close proof is changed here.
 use ast::{LocalRw, RcLocal, Statement, Traverse};
 use petgraph::visit::{EdgeRef, IntoEdgeReferences};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{function::Function, ssa::construct::RegisterGroups};
 
-/// Mark the joins of a variable's value with the one an arm without an `else`
-/// stores into its register: `if x == nil then x = y end`. `a and b` and `a or
-/// b` test the value they keep, or hold a boolean first, and the arms of an
-/// `if` expression each load the result. A closure captures a variable
-/// assigned again by reference: one captured by value holds the result.
 fn mark_conditional_stores(function: &Function, registers: &RegisterGroups) {
     let mut held = FxHashSet::default();
     if function.may_hold_closures {
@@ -52,9 +45,6 @@ fn mark_conditional_stores(function: &Function, registers: &RegisterGroups) {
     }
 }
 
-/// Mark the values a comparison loads a boolean for: `a == b and c` loads
-/// `false` on the line of the comparison, `a == b or c` loads `true`. A variable
-/// is declared above.
 fn mark_boolean_operands(function: &Function, registers: &RegisterGroups) {
     let mut operands = FxHashSet::default();
     let mut variables = Vec::new();
@@ -100,7 +90,6 @@ pub fn mark_declared_nils(function: &Function, registers: &RegisterGroups) {
                 {
                     match value {
                         ast::RValue::Literal(ast::Literal::Nil) => { unread.insert(local.clone(), node); }
-                        // `a == b and c` loads a boolean first, `a or b` tests it.
                         ast::RValue::Literal(ast::Literal::Boolean(_)) => {}
                         _ if branch.condition.any_local_read(&mut |read| read == local) => {}
                         _ if function.globals.is_copied(assign.node_origin.1) => {}
@@ -111,19 +100,14 @@ pub fn mark_declared_nils(function: &Function, registers: &RegisterGroups) {
         }
     }
     if unread.is_empty() && initial.is_empty() { return; }
-    // Joins of a value of the same register.
     let joins = || function.graph().edge_weights().flat_map(|edge| &edge.arguments).filter_map(|(parameter, value)| {
         let value = value.as_local()?;
         (registers.get(parameter)? == registers.get(value)?).then_some((parameter, value))
     });
-    // A nil loaded before the branches that keep it declares the result too:
-    // `if c then f() else nil` loads it in the arm.
     let mut declared = joins().filter(|(_, value)| unread.contains_key(*value)).map(|(parameter, _)| parameter.clone())
         .collect::<FxHashSet<_>>();
-    // So is a value evaluated before the branches that keep it.
     if !function.inlined_elsewhere && joins().any(|(_, value)| initial.contains(value)) {
         let alike = same_value_parameters(function);
-        // `a and b or c` tests a value it may give.
         let chains = function.graph().edge_references().filter_map(|edge| {
             let Some(Statement::If(branch)) = function.block(edge.source())?.last() else { return None };
             edge.weight().arguments.iter().find(|(_, value)| *value == branch.condition).map(|(parameter, _)| parameter.clone())
@@ -148,7 +132,6 @@ pub fn mark_declared_nils(function: &Function, registers: &RegisterGroups) {
         let mut pending = vec![node];
         while let Some(node) = pending.pop() {
             for successor in function.successor_blocks(node) {
-                // shortcut: 64 blocks of branches, follow more if a longer chain matters.
                 if seen.len() == 64 || !seen.insert(successor) { continue; }
                 let joined = function.edges_to_block(successor).flat_map(|(_, edge)| &edge.arguments)
                     .find(|(parameter, _)| registers.get(parameter) == Some(register));
@@ -170,7 +153,6 @@ pub fn mark_declared_nils(function: &Function, registers: &RegisterGroups) {
     }
 }
 
-/// The block parameters every edge fills with one value or themselves.
 fn same_value_parameters(function: &Function) -> FxHashMap<RcLocal, RcLocal> {
     let mut alike: FxHashMap<RcLocal, RcLocal> = FxHashMap::default();
     loop {
@@ -193,15 +175,12 @@ fn same_value_parameters(function: &Function) -> FxHashMap<RcLocal, RcLocal> {
 pub fn preserve_conditional_results(function: &Function, captured: &FxHashSet<RcLocal>) {
     let _phase = ast::telemetry::Span::new("F_PRESERVE_BINDINGS");
     if function.graph().node_count() > 512 { return; }
-    // Every select result requires a terminal If with exactly two tagged
-    // outgoing edges. Refuse this common no-op before scanning local operands.
     if !function.blocks().any(|(node, block)| matches!(block.last(), Some(Statement::If(_)))
         && function.conditional_edges(node).is_some())
     {
         ast::telemetry::count("binding_preservation_no_branch", 1);
         return;
     }
-    // So is a result no return hands on.
     let returned = function.blocks().flat_map(|(_, block)| block.iter()).filter_map(Statement::as_return)
         .flat_map(|ret| ret.values.iter().filter_map(|value| value.as_local())).map(RcLocal::stable_id)
         .collect::<FxHashSet<_>>();
@@ -222,7 +201,6 @@ pub fn preserve_conditional_results(function: &Function, captured: &FxHashSet<Rc
             }
         }
     }
-    // Splitting can increase register pressure; retain headroom for the emitter.
     if locals.len() + moved > 160 { return; }
     let mut reads = results.iter().map(|result| (result.binding, 0usize)).collect::<FxHashMap<_, _>>();
     for (_, block) in function.blocks() {
@@ -240,14 +218,9 @@ pub fn preserve_conditional_results(function: &Function, captured: &FxHashSet<Rc
             .find(|p| p.stable_id() == result.binding) else { continue; };
         if captured.contains(parameter) || parameter.has_source_binding()
             || parameter.0.lock().4.parameter { continue; }
-        // SSA identity makes observations in later dominated blocks refer to
-        // this definition. A lone return or plain reassignment is insufficient.
         if reads[&result.binding] >= 2 {
             let mut local = parameter.0.lock();
             local.4.conditional_result = true;
-            // Normalizing one optional argument (e.g. index = #items) keeps
-            // that argument's role. A new selected role is justified when
-            // choosing between two distinct incoming parameter identities.
             local.4.separate_from_parameter = [result.then_value, result.else_value].iter()
                 .all(|id| function.parameters.iter().any(|p| p.stable_id() == *id));
         }
@@ -261,7 +234,6 @@ mod reference;
 mod tests {
     use super::*;
 
-    /// `x = nil; if c then x = 1 else x = 2 end`, the nil read or not.
     #[test]
     fn a_dead_nil_before_the_branches_declares_their_result() {
         for (nil, read) in [(true, false), (true, true), (false, false)] {

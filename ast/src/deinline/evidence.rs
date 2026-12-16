@@ -1,20 +1,7 @@
-//! Line evidence of inlined copies (plan E1).
-//!
-//! Luau `-O2` keeps a callee's own source lines on the code it inlines, so
-//! a chunk's per-PC lines tell, for each function, how many copies of each
-//! local helper its code holds. The lifter reads that census off the
-//! bytecode ([`Copies`]); the de-inliners use it to *admit* a helper below
-//! their readability floors in a function, all or nothing: every one of its
-//! copies there must match, and nothing else may (the count oracle). It
-//! never *authorizes* a rewrite: each rebuilt call is still proven by exact
-//! unification, so forged or missing line info can only cost recall.
-//! Without line info (`-g0`) nothing here applies.
-
 use std::{cell::{Cell, RefCell}, marker::PhantomData, rc::Rc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// The inlined copies a chunk's line info shows, by prototype index.
 #[derive(Default, Clone, Debug)]
 pub struct Copies {
     /// The chunk's main prototype, which the chunk body is.
@@ -51,22 +38,13 @@ pub struct Copies {
     /// copy holds one of it): constants its copies' folding may have made
     /// ([`Copies::constant_in_copies`]).
     pub copy_refs: FxHashMap<(u32, u32, u64), u32>,
-    /// The helpers with a copy somewhere, read off `copies` by [`enter`].
     inlined: FxHashSet<u32>,
-    /// `(caller, helper)` whose copies refer to a number constant, read
-    /// off `copy_refs` by [`enter`].
     folded: FxHashSet<(u32, u32)>,
-    /// The helpers of `folded`.
     folded_helpers: FxHashSet<u32>,
-    /// Per helper, the number constants its copies refer to anywhere, read
-    /// off `copy_refs` by [`enter`].
     copy_numbers: FxHashMap<u32, FxHashSet<u64>>,
-    /// Some function of the tree was made since, of no prototype.
     made_functions: Cell<bool>,
 }
 
-/// The fully folded copies of one helper producing one constant in one
-/// function ([`Copies::constant_copies`]).
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConstantCopies {
     /// Copies outside any other copy.
@@ -223,8 +201,6 @@ pub(crate) fn admitted(copies: &Copies, probed: &[Probed]) -> Vec<bool> {
 
 thread_local! {
     static STATE: RefCell<Option<Rc<Copies>>> = const { RefCell::new(None) };
-    /// The fully folded copies the constant ledger rebuilt as calls, by
-    /// `(caller, helper, value bits)`.
     static LEDGER: RefCell<FxHashSet<(u32, u32, u64)>> = RefCell::new(FxHashSet::default());
 }
 
@@ -334,21 +310,16 @@ mod tests {
         copies.nested.insert((1, 10, 11));
         let probe = |caller, helper, hits, rebuilt| Probed { caller: Some(caller), helper: Some(helper), hits, rebuilt, folded_left: 0, by_lines: false };
         let admitted = admitted(&copies, &[
-            probe(1, 10, 1, 1),  // one match, one call rebuilt before: two copies
-            probe(1, 11, 1, 0),  // inside copies of 10, admitted in this round: waits
-            probe(2, 10, 2, 0),  // two matches, one copy: refused
+            probe(1, 10, 1, 1),
+            probe(1, 11, 1, 0),
+            probe(2, 10, 2, 0),
             Probed { caller: None, helper: Some(10), hits: 1, rebuilt: 0, folded_left: 0, by_lines: false },
-            Probed { by_lines: true, ..probe(1, 10, 1, 0) }, // one of two copies, on the helper's lines
-            Probed { by_lines: true, ..probe(2, 10, 2, 0) }, // more matches than copies
+            Probed { by_lines: true, ..probe(1, 10, 1, 0) },
+            Probed { by_lines: true, ..probe(2, 10, 2, 0) },
         ]);
         assert_eq!(admitted, vec![true, false, false, false, true, false]);
     }
 
-    /// `local a = addOne(5)` folded to `6`, `local b = y + 1` written by
-    /// hand: the census counts one copy (the load of 6). With the ledger
-    /// refusing 6 (another reference to it), the hand-written look-alike
-    /// is the one match, and counted in the copy's place it would be
-    /// admitted.
     #[test]
     fn a_folded_copy_left_a_literal_refuses_the_helper() {
         let mut copies = Copies::new(0);
@@ -359,7 +330,6 @@ mod tests {
         assert_eq!(folded_left(&copies, Some(1), 7), 1);
         let probe = Probed { caller: Some(1), helper: Some(7), hits: 1, rebuilt: 0, folded_left: folded_left(&copies, Some(1), 7), by_lines: false };
         assert_eq!(admitted(&copies, &[probe]), vec![false]);
-        // Rebuilt by the ledger, the copy is a call: none is left.
         record_ledger_rebuild(1, 7, six);
         assert_eq!(folded_left(&copies, Some(1), 7), 0);
     }

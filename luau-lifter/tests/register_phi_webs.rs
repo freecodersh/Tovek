@@ -1,11 +1,3 @@
-//! Out-of-SSA coalescing keeps each bytecode register's phi web together.
-//!
-//! The accompanying source was compiled with Luau c2ec0d4:
-//! `luau-compile --binary -O1 -g0 --fflags=false register_phi_webs.luau`.
-//! Merging a copy between two registers first (`lastRescan = now`) used to pull
-//! the whole `lastRescan` web into `now`, leaving compensating copies in the
-//! `else` arm and inside the `for` body; `clamp` reassigned the wrong parameter.
-
 const BYTECODE: &[u8] = include_bytes!("fixtures/register_phi_webs.luaubc");
 
 fn source() -> String {
@@ -13,7 +5,6 @@ fn source() -> String {
         .expect("fixture decompiles")
 }
 
-/// Plain `a = b` copies between locals, ignoring declarations.
 fn local_copies(body: &str) -> Vec<String> {
     body.lines()
         .map(str::trim)

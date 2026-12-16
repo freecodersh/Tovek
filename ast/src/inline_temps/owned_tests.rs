@@ -189,7 +189,7 @@ fn refused_candidates_leave_source_origins_bits_captures_and_owners_untouched() 
                     block.push(finish(temporary.clone().into()));
                 }
                 7 => block.push(Assign::new(vec![Index::new(call("lhs"), Literal::String(b"key".to_vec()).into()).into()], vec![temporary.clone().into()]).into()),
-                8 => block.push(finish(source.clone().into())), // No destination.
+                8 => block.push(finish(source.clone().into())),
                 _ => block.push(finish(temporary.clone().into())),
             }
             block

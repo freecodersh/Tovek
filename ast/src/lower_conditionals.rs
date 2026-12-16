@@ -1,9 +1,3 @@
-//! Lower existing scalar IfExpression nodes at their evaluation point.
-//!
-//! This is independent of disabling conditional reconstruction. It runs after
-//! expression cleanup, so fresh snapshots cannot be inlined again. The v9 Luau
-//! compiler's register-reuse positions (binary/index operands and NAMECALL
-//! receiver) are distinct from ordinary call/tuple positions.
 use std::collections::BTreeMap;
 
 use rustc_hash::FxHashSet;
@@ -62,8 +56,6 @@ impl Inventory {
     }
 
     fn reserve(&mut self, name: &str) {
-        // Generated names are much shorter. Long input names cannot collide and
-        // need not be copied into a second unbounded string store.
         if self.collect_names && name.len() <= 64 {
             self.names.insert(name.into());
         }
@@ -105,7 +97,6 @@ impl Inventory {
             }
             _ => {}
         }
-        // Check width before Traverse allocates a child-reference vector.
         let width = match value {
             RValue::Table(table) => table.0.len().saturating_mul(2),
             RValue::Call(call) | RValue::Select(Select::Call(call)) => call.arguments.len() + 1,
@@ -221,8 +212,6 @@ pub fn lower_existing_conditionals(block: &mut Block) -> Report {
     if inventory.selects == 0 {
         return report;
     }
-    // The production pipeline normally has no remaining selects. Reserve
-    // identifiers only when this immutable tree actually needs lowering.
     inventory.nodes = 0;
     inventory.selects = 0;
     inventory.functions.clear();
@@ -352,10 +341,6 @@ fn frame_locals(
     value_bound: fn(&RValue) -> usize,
 ) {
     for statement in &block.0 {
-        // Sum expression nodes rather than assume that local headroom implies
-        // register headroom. Open packs/callee/arguments and closure capture
-        // operands consume registers too. Reserve additional protocol/scratch
-        // space and count disjoint scopes conservatively together.
         let destination_scratch = match statement {
             Statement::Assign(assign) => {
                 assign.left.len()
@@ -371,8 +356,6 @@ fn frame_locals(
                         })
                         .sum::<usize>()
             }
-            // Internal/opaque lowering has its own register contract. Do not
-            // add locals elsewhere in such a function without that contract.
             Statement::SetList(_)
             | Statement::NumForInit(_)
             | Statement::NumForNext(_)
@@ -568,9 +551,6 @@ mod tests {
         assert_eq!(block.to_string(), before);
     }
 
-    /// Lowering a select out of a call's argument rewrites the call, which
-    /// stays the call a de-inliner rebuilt: its site comment, its helper's
-    /// count and `--stats-json` all read `rebuilt`.
     #[test]
     fn a_lowered_call_keeps_its_rebuilt_attribute() {
         let helper = RcLocal::new(Local::new(Some("helper".into())));
@@ -619,7 +599,7 @@ fn has_continue(block: &Block) -> bool {
         Statement::If(node) => {
             has_continue(&node.then_block.lock()) || has_continue(&node.else_block.lock())
         }
-        _ => false, // A nested loop's continue targets that loop.
+        _ => false,
     })
 }
 
@@ -684,11 +664,6 @@ impl Attempt<'_> {
         reuse_first_frame: bool,
     ) -> Result<(Vec<Statement>, Vec<RValue>), &'static str> {
         let last = values.iter().rposition(contains);
-        // O2 inlining can upgrade an upvalue to a frame register. In these
-        // positions the pinned compiler then defers its read; introducing an
-        // early snapshot would freeze the O0/O1 behavior instead. Refuse unless
-        // the expressions crossed cannot write captured state. No type/name
-        // hint or current closure shape is a no-inlining certificate.
         if reuse_first_frame
             && last.is_some_and(|last| last > 0)
             && matches!(values.first(), Some(RValue::Local(local)) if !self.frame.locals.contains(&local.stable_id()))
@@ -721,8 +696,6 @@ impl Attempt<'_> {
                 let local = self.fresh(Role::ScalarSelectResult)?;
                 let (mut yes, yes_value) = self.value(&node.then_value)?;
                 let (mut no, no_value) = self.value(&node.else_value)?;
-                // One destination adjusts each branch to one result, including
-                // call/vararg tails and nil. No unselected branch is evaluated.
                 yes.push(assign(&local, yes_value, false));
                 no.push(assign(&local, no_value, false));
                 prefix.push(
@@ -761,8 +734,6 @@ impl Attempt<'_> {
                 Ok((prefix, local.into()))
             }
             RValue::Binary(node) => {
-                // CONCAT prepares all operands in consecutive temporary
-                // registers; arithmetic/comparison may reuse a frame local.
                 let (prefix, mut values) = self.sequence(
                     &[*node.left.clone(), *node.right.clone()],
                     node.operation != BinaryOperation::Concat,
@@ -787,10 +758,6 @@ impl Attempt<'_> {
                 Ok((prefix, node.into()))
             }
             RValue::Call(call) | RValue::Select(Select::Call(call)) => {
-                // A rebuilt call names a helper binding no one reassigns (the
-                // de-inliners refuse one that is), so no argument can change
-                // what its callee reads: it needs no snapshot, and the call
-                // keeps naming the helper its definition line counts.
                 let (prefix, call) = if call.rebuilt.is_some() && matches!(*call.value, RValue::Local(_)) {
                     let (prefix, arguments) = self.sequence(&call.arguments, false)?;
                     (prefix, call.with_parts(*call.value.clone(), arguments))
@@ -830,8 +797,6 @@ impl Attempt<'_> {
         }
     }
 
-    // Construct all replacement values first. A refusal cannot partly rewrite
-    // an expression, alter stores, or leave references to unpublished locals.
     fn statement(&mut self, statement: &mut Statement) -> Result<Vec<Statement>, &'static str> {
         match statement {
             Statement::Assign(node)

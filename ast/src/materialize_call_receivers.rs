@@ -1,13 +1,3 @@
-//! Restore a named local when a property-assignment receiver is a call.
-//!
-//! `factory(...).Parent = target` is legal Luau, but it hides the object whose
-//! property is being mutated and is rarely how Roblox source is written. More
-//! importantly, this shape can already exist before the late UI inliner runs,
-//! so merely refusing to create new instances is insufficient.
-//!
-//! `getmetatable(x).__index = ...` is the exception: it configures the
-//! metatable of the already-named `x`, and that is how Lua source writes it.
-
 use rustc_hash::FxHashSet;
 
 use crate::{Assign, Block, LValue, Literal, RValue, RcLocal, Select, Statement};
@@ -29,9 +19,6 @@ struct FunctionContext {
 }
 
 impl FunctionContext {
-    /// Only a receiver rewrite mints a local, and rewriting never creates a
-    /// receiver call in the same function. The name snapshot precedes the
-    /// rewrites of the functions below.
     fn new(block: &mut Block, parameter_count: usize) -> Self {
         let mut reserved = FxHashSet::default();
         crate::rehoist_constants::collect_reserved_identifiers(block, &mut reserved);
@@ -167,9 +154,6 @@ fn take_receiver_call(statement: &mut Statement, local: &RcLocal) -> Option<RVal
     }
 }
 
-/// The name `name_locals` would give the call's result
-/// (`script:WaitForChild("PlayEmote")` -> `playEmote`), else the callee's name
-/// without its verb (`createLabel(...)` -> `label`), else the callee's name.
 fn call_result_hint(value: &RValue) -> Option<String> {
     if let Some(hint) = crate::name_locals::rvalue_hint(value) {
         return sanitize_hint(&hint);

@@ -1,41 +1,3 @@
-//! Keep a closure the bytecode makes anew on every run of its literal
-//! (NEWCLOSURE) from becoming one shared object once the output compiles again.
-//!
-//! Luau shares one closure object per literal (DUPCLOSURE) when every local
-//! the literal captures is never written and is declared in the chunk's
-//! top-level code outside loops, or is bound to a literal it shares in turn;
-//! a local holding a constant folds into the literal's body and is not
-//! captured at all (`shouldShareClosure`, `compileExprFunction`). Where the
-//! bytecode made a new object, the printed literal can still meet that rule.
-//! An `-O2` copy of a helper returning `function() ... tag ... end`, called
-//! with a constant, captures the constant through a temporary register and
-//! prints as
-//!
-//! ```lua
-//! local tag = "y"
-//! return function() return tag end
-//! ```
-//!
-//! Compiled again, `tag` folds away, the literal captures nothing, and every
-//! run returns one object where the bytecode returned a new one (`==` and
-//! table keys tell them apart). One local such a literal captures is then
-//! declared first and assigned after (`local tag` / `tag = "y"`): written, it
-//! is captured by reference, and Luau never shares a literal capturing a
-//! written local. Its value and every read stay as they were.
-//!
-//! Every other literal capturing that local is captured by reference too: one
-//! the bytecode shares (DUPCLOSURE) would become new on every run, also one
-//! in a function that reaches the local through its own upvalue. Such a
-//! local is never split. Where the fresh literal captures nothing else, it
-//! captures a private copy instead, declared and assigned right before the
-//! statement making it (`local p` / `p = tag`), its reads renamed: the copy
-//! holds the value the literal captured, as the local is never written.
-//!
-//! Only a literal that can run more than once matters (in a function, or in a
-//! loop or a loop condition of the chunk). The caller runs this only for a chunk whose bytecode
-//! shares some closure: at `-O0` every literal is new, and a recompiled one
-//! capturing nothing is shared whatever the spelling.
-
 use itertools::Either;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -45,22 +7,15 @@ use crate::{Assign, Block, Function, LValue, Local, LocalRw, RValue, RcLocal, St
 
 type FnPtr = *const Mutex<Function>;
 
-/// What a `local` declaration binds, as Luau's constant folding and closure
-/// sharing read it.
 #[derive(Clone)]
 enum Init {
-    /// A value Luau folds when the local is never written: a literal, `nil`
-    /// for a declaration without one, an operator over such values.
     Constant,
-    /// Another local: a constant when that one is.
     Alias(RcLocal),
-    /// A function literal: shared when that literal is.
     Closure(FnPtr),
     Other,
 }
 
 struct Declaration {
-    /// In the chunk's own code, outside any loop.
     top_level: bool,
     init: Init,
 }
@@ -68,17 +23,10 @@ struct Declaration {
 #[derive(Default)]
 struct Facts {
     declarations: FxHashMap<RcLocal, Declaration>,
-    /// Locals written after their declaration: what makes Luau capture a
-    /// local by reference once the output compiles again.
     written: FxHashSet<RcLocal>,
-    /// The captures of each function literal bound by a declaration.
     bound_captures: FxHashMap<FnPtr, Vec<Upvalue>>,
-    /// Literals of NEWCLOSURE prototypes that can run more than once.
     fresh: Vec<(Arc<Mutex<Function>>, Vec<Upvalue>)>,
-    /// The locals literals the bytecode shares (DUPCLOSURE) capture, by
-    /// value or passed on through an upvalue of the enclosing function.
     shared_captures: FxHashSet<RcLocal>,
-    /// How many literals make each function.
     literals: FxHashMap<FnPtr, usize>,
     visited: FxHashSet<FnPtr>,
 }
@@ -92,7 +40,6 @@ pub fn keep_fresh_closures(block: &mut Block) {
     if facts.fresh.is_empty() {
         return;
     }
-    // Rare: only now are the writes of the recorded locals worth a walk.
     facts.visited.clear();
     writes(block, &mut facts);
     let copies = |upvalues: &[Upvalue]| -> Vec<RcLocal> {
@@ -104,24 +51,16 @@ pub fn keep_fresh_closures(block: &mut Block) {
             })
             .collect()
     };
-    // A local the literal's body reads first: capturing it is what keeps the
-    // literal new. Then a constant (folded away, it hides the capture), else
-    // a top-level local.
     let preference = |body: &Block, local: &RcLocal| {
         (!crate::folded_captures::body_reads(body, local), !facts.is_constant(local, 0))
     };
     let mut split = FxHashSet::default();
     let mut unsplit = Vec::new();
-    // Literals relying on a capture their body never reads (Luau folded
-    // every read of the constant, `crate::folded_captures`): each gets a
-    // read of it.
     let mut unread = Vec::new();
     for (function, upvalues) in &facts.fresh {
         if !facts.shares(upvalues, Arc::as_ptr(function), &mut FxHashSet::default()) {
             continue;
         }
-        // A local bound to a literal keeps its `local function`; a local a
-        // shared literal captures keeps that literal shared.
         let captured = copies(upvalues);
         let body = &function.lock().body;
         let splittable = captured
@@ -145,7 +84,6 @@ pub fn keep_fresh_closures(block: &mut Block) {
     let mut aliased = Vec::new();
     for (function, captured) in unsplit {
         let body = &function.lock().body;
-        // Another literal's split made this one capture a written local.
         if let Some(local) = captured.iter().filter(|local| split.contains(*local)).min_by_key(|local| preference(body, local)) {
             crate::telemetry::count("fresh_closure_kept", 1);
             if !crate::folded_captures::body_reads(body, local) {
@@ -154,8 +92,6 @@ pub fn keep_fresh_closures(block: &mut Block) {
             continue;
         }
         let pointer = Arc::as_ptr(function);
-        // Never the literal's own binder (`local function f` capturing `f`),
-        // not yet declared before the statement making it.
         let own_binder = |local: &&RcLocal| {
             matches!(facts.declarations.get(*local), Some(Declaration { init: Init::Closure(bound), .. }) if *bound == pointer)
         };
@@ -179,16 +115,11 @@ pub fn keep_fresh_closures(block: &mut Block) {
     }
 }
 
-/// Gives each literal of `aliased` a private copy of the local it captures
-/// ([`alias_captures`]); a literal whose body never read that local is added
-/// to `unread` with its copy.
 fn alias(
     block: &mut Block,
     aliased: Vec<(Arc<Mutex<Function>>, RcLocal, bool)>,
     unread: &mut Vec<(Arc<Mutex<Function>>, RcLocal)>,
 ) {
-    // Each copy is named after its local, counted on past every name the
-    // chunk spells (`tag2`): it shadows nothing a later read means.
     let Ok(Some(inventory)) = crate::lower_conditionals::prepare_local_rewrite(block, |_| true) else {
         crate::telemetry::count("fresh_closure_unkept", aliased.len() as u64);
         return;
@@ -213,11 +144,6 @@ fn alias(
     alias_captures(block, &aliased, &mut FxHashSet::default());
 }
 
-/// `local _ = local` first in a literal's body: Luau captures only a local
-/// the literal names, and the literal stays new only through that capture.
-/// Named `_`, or `_2` and on past every name the body spells, locals and
-/// globals alike, so it hides nothing the body reads or writes (`_ = v`
-/// discards into a global `_`).
 fn read_capture(body: &mut Block, local: RcLocal) {
     let mut spelled = FxHashSet::default();
     spelled_names(body, &mut spelled);
@@ -231,14 +157,11 @@ fn read_capture(body: &mut Block, local: RcLocal) {
     body.0.insert(0, read.into());
 }
 
-/// Every name `block` spells, locals and globals, nested blocks and function
-/// literals included.
 fn spelled_names(block: &Block, names: &mut FxHashSet<String>) {
     fn global_names(value: &RValue, names: &mut FxHashSet<String>) {
         if let RValue::Global(global) = value {
             names.insert(String::from_utf8_lossy(&global.0).into_owned());
         }
-        // A literal's body is walked on its own below.
         if !matches!(value, RValue::Closure(_)) {
             value.visit_rvalues(&mut |child| {
                 global_names(child, names);
@@ -291,11 +214,6 @@ fn spelled_names(block: &Block, names: &mut FxHashSet<String>) {
     }
 }
 
-/// One walk of the tree. Only locals that can keep a literal shared are
-/// recorded (declared at the top level, or with a constant, another local or
-/// a literal that may be shared as value); a literal capturing anything else
-/// is never shared, so most literals are dismissed on the spot. Writes are
-/// read afterwards, and only when some literal remains.
 fn census(block: &Block, function_depth: usize, loop_depth: usize, facts: &mut Facts) {
     let top_level = function_depth == 0 && loop_depth == 0;
     for statement in &block.0 {
@@ -315,12 +233,10 @@ fn census(block: &Block, function_depth: usize, loop_depth: usize, facts: &mut F
                 child += 1;
             }
         };
-        // `until` reads the locals of the body before it.
         let condition_last = matches!(statement, Statement::Repeat(_));
         if condition_last {
             blocks(facts);
         }
-        // A loop's condition runs on every trip, a `for` loop's values once.
         let repeats = !top_level || matches!(statement, Statement::While(_) | Statement::Repeat(_));
         let mut nested = Vec::new();
         crate::inline_temps::collect_closures_in_statement(statement, &mut |closure| {
@@ -328,10 +244,6 @@ fn census(block: &Block, function_depth: usize, loop_depth: usize, facts: &mut F
             if !closure.upvalues.is_empty() {
                 let function = closure.function.lock();
                 if function.closure_constant.is_some() {
-                    // A capture marked by reference is the local passed on
-                    // through the enclosing function's upvalue (`CAPTURE
-                    // UPVAL`): Luau shares the literal only while that local
-                    // stays unwritten too.
                     facts.shared_captures.extend(closure.upvalues.iter().map(|upvalue| {
                         let (Upvalue::Copy(local) | Upvalue::Ref(local)) = upvalue;
                         local.clone()
@@ -353,15 +265,8 @@ fn census(block: &Block, function_depth: usize, loop_depth: usize, facts: &mut F
     }
 }
 
-/// The recorded locals written after their declaration anywhere in the
-/// tree, function bodies included. A capture the tree marks by reference
-/// is no write: a literal passing on an upvalue of its function
-/// (`CAPTURE UPVAL`) is marked so, however that function captured it; the
-/// output's writes alone decide how Luau captures a local.
 fn writes(block: &Block, facts: &mut Facts) {
     for statement in &block.0 {
-        // A `local` statement writes only the locals it declares; a loop's
-        // variables are recorded nowhere.
         if !matches!(statement, Statement::Assign(assign) if assign.prefix) {
             statement.visit_local_writes(&mut |local| {
                 if facts.declarations.contains_key(local) {
@@ -385,10 +290,7 @@ fn writes(block: &Block, facts: &mut Facts) {
     }
 }
 
-/// Records the locals of `local ... = ...` that may keep a literal shared.
 fn declare(assign: &Assign, top_level: bool, facts: &mut Facts) {
-    // A call or `...` last fills the remaining locals (a `Select` is a call
-    // whose results the statement adjusts).
     let multiple_tail =
         matches!(assign.right.last(), Some(RValue::Call(_) | RValue::MethodCall(_) | RValue::VarArg(_) | RValue::Select(_)));
     for (index, left) in assign.left.iter().enumerate() {
@@ -411,9 +313,6 @@ fn declare(assign: &Assign, top_level: bool, facts: &mut Facts) {
     }
 }
 
-/// A literal, or an operator over literals: what Luau's constant folding may
-/// fold. Reading more as constant than Luau does only splits a declaration
-/// that needed none.
 fn folds(value: &RValue) -> bool {
     match value {
         RValue::Literal(_) => true,
@@ -424,12 +323,6 @@ fn folds(value: &RValue) -> bool {
 }
 
 impl Facts {
-    /// Whether every local `upvalues` captures is recorded (or is `itself`, a
-    /// literal bound to the local it captures): only then may the literal be
-    /// shared, the writes after it aside. A capture marked by reference is a
-    /// written local, which the writes rule out, or a local passed on through
-    /// the enclosing function's upvalue (`CAPTURE UPVAL`), which Luau shares
-    /// a literal over like any other.
     fn may_share(&self, upvalues: &[Upvalue], itself: Option<&RcLocal>) -> bool {
         upvalues.iter().all(|upvalue| {
             let (Upvalue::Copy(local) | Upvalue::Ref(local)) = upvalue;
@@ -437,8 +330,6 @@ impl Facts {
         })
     }
 
-    /// Whether Luau folds `local` into a constant: declared with one and
-    /// never written.
     fn is_constant(&self, local: &RcLocal, depth: usize) -> bool {
         if depth > 32 || self.written.contains(local) {
             return false;
@@ -450,8 +341,6 @@ impl Facts {
         }
     }
 
-    /// Luau's `shouldShareClosure` for a literal of `function` capturing
-    /// `upvalues`, as the output declares and writes them.
     fn shares(&self, upvalues: &[Upvalue], function: FnPtr, visiting: &mut FxHashSet<FnPtr>) -> bool {
         upvalues.iter().all(|upvalue| {
             let (Upvalue::Copy(local) | Upvalue::Ref(local)) = upvalue;
@@ -486,8 +375,6 @@ fn child_block(statement: &Statement, child: u8) -> Option<&Arc<Mutex<Block>>> {
     }
 }
 
-/// `local a, b = values` declaring a local of `split` becomes `local a, b`
-/// then `a, b = values` (`a, b = nil` without values).
 fn split_declarations(block: &mut Block, split: &FxHashSet<RcLocal>, visited: &mut FxHashSet<FnPtr>) {
     let mut index = 0;
     while index < block.0.len() {
@@ -520,9 +407,6 @@ fn split_declarations(block: &mut Block, split: &FxHashSet<RcLocal>, visited: &m
     }
 }
 
-/// Whether every function literal in `body`, at any depth, is the only
-/// literal of its function: renaming a capture there renames it nowhere
-/// else.
 fn only_literals_of_their_functions(body: &Block, literals: &FxHashMap<FnPtr, usize>) -> bool {
     body.0.iter().all(|statement| {
         let mut nested = Vec::new();
@@ -539,10 +423,6 @@ fn only_literals_of_their_functions(body: &Block, literals: &FxHashMap<FnPtr, us
     })
 }
 
-/// Gives each literal of `aliased` (its function, mapped to the local it
-/// captures by value and the copy) the copy of that local: `local copy` and
-/// `copy = local` right before the statement making it, the literal
-/// capturing `copy` and its body reading `copy`.
 fn alias_captures(block: &mut Block, aliased: &FxHashMap<FnPtr, (RcLocal, RcLocal)>, visited: &mut FxHashSet<FnPtr>) {
     let mut index = 0;
     while index < block.0.len() {
@@ -584,9 +464,6 @@ fn alias_captures(block: &mut Block, aliased: &FxHashMap<FnPtr, (RcLocal, RcLoca
             let mut declaration = Assign::new(vec![copy.clone().into()], Vec::new());
             declaration.prefix = true;
             let assignment = Assign::new(vec![copy.into()], vec![RValue::Local(local.clone())]);
-            // A literal in `until` sees the locals of the loop body, which
-            // the copy of one must follow: right after its declaration (a
-            // `continue` skips only the rest of the body).
             if let Statement::Repeat(repeat) = &block.0[index] {
                 let mut body = repeat.block.lock();
                 let declared_at = body.0.iter().position(|statement| {
@@ -605,8 +482,6 @@ fn alias_captures(block: &mut Block, aliased: &FxHashMap<FnPtr, (RcLocal, RcLoca
     }
 }
 
-/// Every read of `from` in `block`, nested blocks and function literals
-/// included (a literal's capture is a read), reads `to` instead.
 fn rename_reads(block: &mut Block, from: &RcLocal, to: &RcLocal) {
     for statement in &mut block.0 {
         statement.visit_local_reads_mut(&mut |local| {
@@ -649,7 +524,6 @@ mod tests {
         assign.into()
     }
 
-    /// `function() local tag = "y"; return function() return tag end end`.
     fn factory(constant: Option<usize>) -> (Block, RcLocal) {
         let tag = RcLocal::default();
         let inner = closure(1, constant, vec![Upvalue::Copy(tag.clone())]);
@@ -669,8 +543,6 @@ mod tests {
 
     #[test]
     fn the_capture_read_hides_no_global() {
-        // `return _` reads a global `_`; `_ = 1` in a nested literal writes
-        // one. The read the literal gets must take neither name.
         let flag = RcLocal::default();
         let underscore = || crate::Global(b"_".to_vec());
         let underscore2 = Assign::new(vec![LValue::Global(crate::Global(b"_2".to_vec()))], vec![Literal::Number(1.0).into()]);
@@ -709,7 +581,6 @@ mod tests {
         keep_fresh_closures(&mut block);
         assert_eq!(inner_body(&block).0.len(), 2);
 
-        // Captured by reference: Luau never shares it.
         let tag = RcLocal::default();
         let inner = closure(1, None, vec![Upvalue::Ref(tag.clone())]);
         let outer = closure(0, Some(0), vec![]);
@@ -733,8 +604,6 @@ mod tests {
         assert_eq!(block.0.len(), 2);
     }
 
-    /// `local tag = "y"; local f = function() return function() return tag
-    /// end, <DUPCLOSURE>function() return tag end end`.
     #[test]
     fn a_local_a_shared_literal_captures_is_copied_not_split() {
         let tag = RcLocal::new(Local::new(Some("tag".into())));
@@ -751,7 +620,6 @@ mod tests {
         }
         let mut block = Block(vec![declare(&tag, Literal::String(b"y".to_vec()).into()), declare(&RcLocal::default(), outer)]);
         keep_fresh_closures(&mut block);
-        // The declaration stays: `shared` keeps capturing an unwritten local.
         let Statement::Assign(declaration) = &block.0[0] else { panic!() };
         assert!(declaration.prefix && declaration.right.len() == 1);
         let Statement::Assign(assign) = &block.0[1] else { panic!() };
@@ -770,12 +638,6 @@ mod tests {
         assert_eq!(inner.values, vec![RValue::Local(copy_local.clone())]);
     }
 
-    /// `local tag = "y"; local f = function() return function() return tag
-    /// end end; local g = function() return <DUPCLOSURE>function() return
-    /// tag end end`: `g` is made anew, and its shared literal reaches `tag`
-    /// through `g`'s upvalue (`CAPTURE UPVAL`, marked by reference).
-    /// Splitting `tag` would make that literal new on every call of `g`: the
-    /// fresh literal gets a private copy instead.
     #[test]
     fn a_local_a_shared_literal_reaches_through_an_upvalue_is_not_split() {
         let tag = RcLocal::new(Local::new(Some("tag".into())));
@@ -807,11 +669,6 @@ mod tests {
         assert_eq!(outer.function.lock().body.0.len(), 3, "`local tag2`, `tag2 = tag`, the return");
     }
 
-    /// `local tag = "y"; local f = function() return function() return
-    /// function() return tag end end end`: the innermost literal passes `tag`
-    /// on as an upvalue of the middle one, which the tree marks as a capture by
-    /// reference. That is no write: the middle literal, fresh, would print
-    /// shared, so `tag` is split.
     #[test]
     fn passing_an_upvalue_on_is_no_write() {
         let tag = RcLocal::new(Local::new(Some("tag".into())));
@@ -832,9 +689,6 @@ mod tests {
         assert_eq!(block.0.len(), 3, "`local tag`, `tag = \"y\"`, `local f = ...`");
     }
 
-    /// `function() local DEBUG = false; return function() return 1 end end`,
-    /// the literal capturing `DEBUG` whose every read Luau folded: split, the
-    /// literal still captures nothing once printed, so it reads `DEBUG` first.
     #[test]
     fn a_literal_relying_on_an_unread_capture_reads_it() {
         let flag = RcLocal::new(Local::new(Some("DEBUG".into())));
@@ -859,11 +713,6 @@ mod tests {
         assert_eq!(read.left[0].as_local().unwrap().to_string(), "_");
     }
 
-    /// `local top = {}; local f = function() local tag = "y"; return
-    /// function() return tag, top end end`: the literal passes `top` on
-    /// through `f`'s upvalue (marked by reference). Luau shares a literal
-    /// over a top-level local as over any other, so the literal would print
-    /// shared and `tag` is split.
     #[test]
     fn a_passed_on_top_level_capture_may_share() {
         let top = RcLocal::new(Local::new(Some("top".into())));
@@ -886,10 +735,6 @@ mod tests {
         assert_eq!(assignment.left, vec![LValue::Local(tag)]);
     }
 
-    /// `repeat local function h() end until f(function() return h end)`: the
-    /// literal in `until` runs on every trip and reads the body's `h`, a
-    /// local function, which keeps it shareable; its private copy follows
-    /// `h` inside the body.
     #[test]
     fn a_fresh_literal_in_until_copies_a_body_local_inside_the_body() {
         let h = RcLocal::new(Local::new(Some("h".into())));
@@ -913,9 +758,6 @@ mod tests {
         assert_eq!(literal.upvalues, vec![Upvalue::Copy(copy_local.clone())]);
     }
 
-    /// `function() local function f() return f end; return f end`: the
-    /// literal captures only its own binder, declared by the statement making
-    /// it, which no copy before that statement can read.
     #[test]
     fn a_literal_capturing_only_its_own_binder_gets_no_copy() {
         let f = RcLocal::new(Local::new(Some("f".into())));

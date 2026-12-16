@@ -60,8 +60,6 @@ pub fn is_boolean(r: &RValue) -> bool {
         }) => is_boolean(left) && is_boolean(right),
         RValue::Unary(unary) if unary.operation == crate::UnaryOperation::Not => true,
         RValue::Literal(Literal::Boolean(_)) => true,
-        // strings, numbers and tables are intentionally not matched: callers run
-        // after reduce_condition, so a constant would already be folded.
         _ => false,
     }
 }
@@ -121,26 +119,16 @@ impl Traverse for Binary {
 
 impl SideEffects for Binary {
     fn has_side_effects(&self) -> bool {
-        // An operator on operands that are themselves effect-free is treated as
-        // effect-free. Arithmetic/concat/comparison can in principle invoke a
-        // metamethod, but real (non-adversarial) code operates on numbers and
-        // strings, so propagating effects from the operands matches the And/Or
-        // arm's existing behavior and lets single-use temporaries inline back
-        // into their use site instead of exploding into `local vN = ...` chains.
         self.left.has_side_effects() || self.right.has_side_effects()
     }
 }
 
-/// `(p and x) and x` is `p and x` for a pure `x`, and likewise for `or`: once
-/// the first `x` runs, the second repeats its value.
 fn repeats_last_operand(left: &RValue, right: &RValue, operation: BinaryOperation) -> bool {
     matches!(operation, BinaryOperation::And | BinaryOperation::Or)
         && matches!(left, RValue::Binary(inner) if inner.operation == operation && *inner.right == *right)
         && crate::is_total_pure(right)
 }
 
-/// `a and (a and b)` / `a or (a or b)` with a pure `a`: the inner test of
-/// `a` repeats the outer one and decides nothing.
 fn repeats_first_operand(left: &RValue, right: &RValue, operation: BinaryOperation) -> bool {
     matches!(operation, BinaryOperation::And | BinaryOperation::Or)
         && matches!(right, RValue::Binary(inner) if inner.operation == operation && *inner.left == *left)
@@ -149,17 +137,11 @@ fn repeats_first_operand(left: &RValue, right: &RValue, operation: BinaryOperati
 
 impl<'a: 'b, 'b> Reduce for Binary {
     fn reduce(self) -> RValue {
-        // TODO: true == true, true == false, etc.
-        // really anything without side effects should be true if l == r
-        // Retain storage while reducing the owned children. The unchanged
-        // fallback reinstalls them instead of allocating two replacement boxes.
         let mut left_box = self.left;
         let mut right_box = self.right;
         let left = std::mem::replace(left_box.as_mut(), Literal::Nil.into()).reduce();
         let right = std::mem::replace(right_box.as_mut(), Literal::Nil.into()).reduce();
         match (left, right, self.operation) {
-            // `not a.x and not b.y` the code computes (NOT instructions, on
-            // their lines) stays so: Luau compiles `not (a.x or b.y)` otherwise.
             (
                 RValue::Unary(Unary {
                     operation: UnaryOperation::Not,
@@ -211,8 +193,6 @@ impl<'a: 'b, 'b> Reduce for Binary {
                 BinaryOperation::Or => right.reduce(),
                 _ => unreachable!(),
             },
-            // A logical expression snapshots a local before later operands run;
-            // a bare local can instead be read after a callback changes its cell.
             (left, right, BinaryOperation::And | BinaryOperation::Or)
                 if !matches!(&left, RValue::Local(_))
                     && crate::is_total_pure(&left) && crate::is_total_pure(&right) && left == right =>
@@ -308,16 +288,8 @@ impl<'a: 'b, 'b> Reduce for Binary {
                 RValue::Literal(Literal::Boolean(right)),
                 BinaryOperation::And | BinaryOperation::Or,
             ) => match self.operation {
-                // `X and true` -> X, `X or false` -> X: the literal is the
-                // identity here, so X is preserved.
                 BinaryOperation::And if right => left.reduce(),
                 BinaryOperation::Or if !right => left.reduce(),
-                // `X and false` -> false, `X or true` -> true: the literal decides
-                // the result, but X (the LEFT operand) is ALWAYS evaluated in Lua,
-                // so it may only be dropped when it is both side-effect-free and
-                // unable to raise; otherwise keep `X <op> <literal>` so X still
-                // runs. `has_side_effects()` alone misses indexing, arithmetic,
-                // and dynamic table-key errors.
                 _ if crate::is_total_pure(&left) => RValue::Literal(Literal::Boolean(right)),
                 operation => {
                     *left_box = left;
@@ -453,7 +425,6 @@ mod tests {
         assert_eq!(RValue::from(condition).to_string(), "(not active) == false");
     }
 
-    // Pure non-local expressions keep their evaluation point when folded.
     #[test]
     fn idempotence_folds_only_pure_nonlocal_operands() {
         let value: RValue = crate::Unary::new(local(), crate::UnaryOperation::Not).into();
@@ -463,7 +434,6 @@ mod tests {
             let kept = Binary::new(global("foo"), global("foo"), operation).reduce();
             assert!(is_binary(&kept, operation));
         }
-        // De Morgan reduction still evaluates the local before later operands.
         assert!(matches!(Binary::new(value.clone(), value, BinaryOperation::Or).reduce(), RValue::Unary(_)));
     }
 
@@ -485,7 +455,6 @@ mod tests {
 
     #[test]
     fn signed_zero_operands_are_not_the_same_value() {
-        // `-0 and 0` is `0`, which `1 / x` tells from `-0`.
         let number = |value: f64| RValue::Literal(Literal::Number(value));
         for operation in [BinaryOperation::And, BinaryOperation::Or] {
             let reduced = Binary::new(number(-0.0), number(0.0), operation).reduce();
@@ -506,8 +475,6 @@ mod tests {
         assert!(matches!(&read, RValue::Binary(outer) if is_binary(&outer.left, BinaryOperation::And)));
     }
 
-    // P2 (reduce_condition): `X and false` -> false and `X or true` -> true drop the
-    // ALWAYS-evaluated left operand, so they may only fold when X is side-effect-free.
     #[test]
     fn and_false_or_true_fold_only_pure_left() {
         assert_eq!(
@@ -535,7 +502,6 @@ mod tests {
         assert!(is_binary(&raising_kept, BinaryOperation::And));
     }
 
-    // The identity sub-cases are unchanged: `X and true` -> X, `X or false` -> X.
     #[test]
     fn and_true_or_false_keep_left() {
         let x = RcLocal::default();
@@ -548,7 +514,6 @@ mod tests {
             .reduce_condition(),
             RValue::Local(x.clone())
         );
-        // A side-effecting left is preserved here too (it is the result).
         let kept =
             Binary::new(global("foo"), boolean(false), BinaryOperation::Or).reduce_condition();
         assert_eq!(kept, global("foo"));

@@ -1,9 +1,3 @@
-//! A closure reads its by-value captures after its statement wrote its
-//! targets (invariant I1 of [`Destructor::assert_captures_keep_their_values`]).
-//! Each test runs the whole destructor, then evaluates the function before
-//! and after: a returned closure resolves its captures when the function
-//! returns, which is what the printed closure (capturing by reference) sees.
-
 use super::*;
 use ast::{Assign, Binary, BinaryOperation, Closure, If, Literal, RValue, Return, Upvalue};
 
@@ -11,12 +5,9 @@ use ast::{Assign, Binary, BinaryOperation, Closure, If, Literal, RValue, Return,
 enum Value {
     Number(f64),
     Boolean(bool),
-    /// A closure by creation order, with the locals it captures.
     Closure(usize, Vec<RcLocal>),
 }
 
-/// What a returned value is once the function has returned: a closure's
-/// captures read their locals then, one level deep.
 #[derive(Debug, PartialEq)]
 enum Resolved {
     Number(f64),
@@ -75,7 +66,6 @@ fn evaluate(function: &Function, input: &[Value]) -> Vec<Resolved> {
         for statement in function.block(node).unwrap().iter() {
             match statement {
                 ast::Statement::Assign(assign) => {
-                    // A closure statement writes before its captures are read.
                     let values = assign.right.iter().map(|rvalue| value(rvalue, &env)).collect::<Vec<_>>();
                     for (left, value) in assign.left.iter().zip(values) {
                         env.insert(left.as_local().unwrap().clone(), value);
@@ -105,8 +95,6 @@ fn evaluate(function: &Function, input: &[Value]) -> Vec<Resolved> {
     panic!("too many steps")
 }
 
-/// `entry: if flag` with one block per arm, both jumping to `join`, which
-/// returns `returned`. The arms carry their statements and edge arguments.
 fn diamond(
     parameters: Vec<RcLocal>,
     flag: &RcLocal,
@@ -134,7 +122,6 @@ fn diamond(
     function
 }
 
-/// Destructs `function`, asserting it computes what it did for every input.
 fn destruct_preserving(mut function: Function, inputs: &[Vec<Value>]) -> Function {
     let before = inputs.iter().map(|input| evaluate(&function, input)).collect::<Vec<_>>();
     Destructor::new(&mut function, IndexMap::default(), FxHashSet::default()).destruct();
@@ -143,7 +130,6 @@ fn destruct_preserving(mut function: Function, inputs: &[Vec<Value>]) -> Functio
     function
 }
 
-/// Every closure statement: its targets and its by-value captures.
 fn closure_statements(function: &Function) -> Vec<(Vec<RcLocal>, Vec<RcLocal>)> {
     let mut found = Vec::new();
     for (_, block) in function.blocks() {
@@ -172,8 +158,6 @@ fn inputs() -> Vec<Vec<Value>> {
     ]
 }
 
-/// `local failure = reject; if tag then failure = function() reject() end`:
-/// the phi's closure argument captures the value the other edge passes.
 #[test]
 fn closure_on_an_edge_keeps_its_capture_apart_from_the_phi() {
     let (p, flag, other, phi) = (RcLocal::default(), RcLocal::default(), RcLocal::default(), RcLocal::default());
@@ -190,8 +174,6 @@ fn closure_on_an_edge_keeps_its_capture_apart_from_the_phi() {
     }
 }
 
-/// `d = function() p() end` keeps its own statement and a transport copies
-/// `d` into the phi.
 #[test]
 fn closure_statement_keeps_its_capture_apart_from_its_target() {
     let (p, flag, other, d, phi) =
@@ -212,8 +194,6 @@ fn closure_statement_keeps_its_capture_apart_from_its_target() {
     }
 }
 
-/// `x, y <- function() b() end, 5` on one edge and `x, y <- a, b` on the
-/// other: `b` must not become `y`, which the same parallel copy writes.
 #[test]
 fn parallel_transport_keeps_a_capture_apart_from_the_other_target() {
     let (a, b, flag, x, y) =
@@ -231,8 +211,6 @@ fn parallel_transport_keeps_a_capture_apart_from_the_other_target() {
     }
 }
 
-/// The self capture `d = function() d() end` is the closure's own value: it
-/// still joins the phi with the parameter, with no copy of `d`.
 #[test]
 fn self_capture_still_coalesces_with_the_phi() {
     let (p, flag, other, d, phi) =
@@ -252,14 +230,11 @@ fn self_capture_still_coalesces_with_the_phi() {
     assert_eq!(statements.len(), 1);
     let (targets, captures) = &statements[0];
     assert_eq!(targets, captures, "the closure still captures its own variable");
-    // One variable for `p`, `d` and the phi: no statement besides the closure.
     let copies = function.blocks().map(|(_, block)| block.iter()
         .filter(|statement| statement.as_assign().is_some()).count()).sum::<usize>();
     assert_eq!(copies, 1, "{function:?}");
 }
 
-/// An ordinary read at the defining statement (`x2 = x1 + 1`) still lets
-/// `x1` and `x2` share one variable.
 #[test]
 fn ordinary_read_at_the_definition_still_coalesces() {
     let (x1, flag, other, x2, phi) =
@@ -283,8 +258,6 @@ fn ordinary_read_at_the_definition_still_coalesces() {
     assert_eq!(update.left[0].as_local(), Some(reads[0]), "`x = x + 1` in one variable");
 }
 
-/// `v', x <- v, function() v() end`: the target holding `v`'s own value may
-/// share `v`'s variable, as the closure sees the same value either way.
 #[test]
 fn value_equal_target_may_share_the_captured_variable() {
     let (v, flag, other, copy, x) =
@@ -304,8 +277,6 @@ fn value_equal_target_may_share_the_captured_variable() {
     assert_eq!(join[0], RValue::Local(v), "the copy of `v` is `v` itself");
 }
 
-/// Only by-value captures are recorded; a cell (`Ref`) is one variable by
-/// construction and keeps the cell rules.
 #[test]
 fn reference_captures_are_not_value_captures() {
     for by_value in [false, true] {
@@ -326,10 +297,6 @@ fn reference_captures_are_not_value_captures() {
     }
 }
 
-/// `f = function() p end; local x = p + 1` then `last = phi(x, p)`: the
-/// copied `p` stays apart from `last`, which takes a later value on the way
-/// out of the copy. Printed as one variable, `p = p + 1` would be a write the
-/// closure sees.
 #[test]
 fn copy_keeps_its_variable_apart_from_a_later_value() {
     let (p, flag, other, f, x, last) = (RcLocal::default(), RcLocal::default(), RcLocal::default(),

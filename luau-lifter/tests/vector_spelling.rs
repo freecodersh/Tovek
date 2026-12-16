@@ -1,30 +1,3 @@
-//! How vector constants print. Sources, compiled with Luau c2ec0d4e5ca5 at
-//! `--binary -O2 -g1`:
-//!
-//! vector_spelling_proof (`--vector-lib=Vector3 --vector-ctor=new`): the
-//! FASTCALL of the vector builtin in `offset` falls back to `Vector3.new`,
-//! which proves the compiler configuration, not an immutable runtime member.
-//!     local function offset(x) return Vector3.new(x, 1, 2) end
-//!     local base = Vector3.new(4, 1, 2)
-//!     local down = -Vector3.new(0, 10, 0)
-//!     local vector = offset(3)
-//!     print(base, down, vector)
-//!
-//! vector_spelling_roblox (same options, opcodes then encoded as a Roblox
-//! client encodes them, op * 227): no call proves the constructor, the
-//! encoding does.
-//!     local base = Vector3.new(4, 1, 2)
-//!     local down = -Vector3.new(0, 10, 0)
-//!     print(base, down)
-//!
-//! vector_spelling_inline (no vector options; keeps the snapshot):
-//!     local base = vector.create(4, 1, 2)
-//!     local function lift(v) return v + vector.create(0, 0.5, 0) end
-//!     print(lift(base))
-//!
-//! vector_single_constant (`--fflags=false --vector-lib=vector --vector-ctor=create`):
-//!     return vector.create(1, 2, 3)
-
 const PROOF: &[u8] = include_bytes!("fixtures/vector_spelling_proof.luaubc");
 const ROBLOX: &[u8] = include_bytes!("fixtures/vector_spelling_roblox.luaubc");
 const INLINE: &[u8] = include_bytes!("fixtures/vector_spelling_inline.luaubc");
@@ -52,8 +25,6 @@ fn roblox_client_bytecode_spells_constants_as_vector3_new() {
 
 #[test]
 fn other_chunks_keep_the_constructor_snapshot() {
-    // Code outside the chunk may replace a function's environment after it
-    // loaded; a constant must not look the constructor up when it runs.
     let source = decompile(INLINE, 1);
     assert!(source.starts_with("local createVector = vector.create"), "{source}");
     assert!(source.contains("createVector(0, 0.5, 0)") && !source.contains("Vector3"), "{source}");

@@ -1,15 +1,3 @@
-//! Synthesize small local helpers for large, exactly duplicated terminal regions.
-//!
-//! Structured early-return lowering can clone a caller's terminal continuation
-//! into many unrelated branches.  Local cross-jumping cannot always hoist those
-//! copies back through every enclosing loop/conditional.  This pass performs the
-//! safe source-level equivalent: a repeated terminal region becomes one captured
-//! local function and every copy becomes `return helper()`.
-//!
-//! The admission policy is intentionally strict: at least four copies, a large
-//! structured body, no closures/varargs/loop-control transfer, exact free-local
-//! identity, and alpha-renaming only for locals declared inside the region.
-
 use by_address::ByAddress;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -45,14 +33,9 @@ struct Group {
 /// closure body. Returns the number of synthesized helpers.
 pub fn synthesize_terminal_helpers(body: &mut Block) -> usize {
     crate::factor_common_tails::unshare_blocks(body);
-    // Most chunks have no scope with two candidate sites; then nothing below
-    // can change, and the whole-chunk census is not worth building.
     if !crate::functions::any(body, |body| count_potential_sites(&body.0, 2) >= 2 && repeats_region(&body.0)) {
         return 0;
     }
-    // A helper is a new closure with the globals its creating function has
-    // then: after a `setfenv`, its copy of the code reads other globals; and
-    // a new call frame, which `debug.info` under another name may read.
     let safety = CaptureSafety::new(body);
     if safety.dynamic_environment() || safety.call_frames_untracked() {
         return 0;
@@ -60,7 +43,6 @@ pub fn synthesize_terminal_helpers(body: &mut Block) -> usize {
     synthesize_in_existing_closures(&mut body.0, &safety) + synthesize_scope(&mut body.0, &safety)
 }
 
-/// Whether [`choose_candidate`] has a group to choose in this scope.
 fn repeats_region(stmts: &[Statement]) -> bool {
     let mut scope_declared = FxHashSet::default();
     collect_declared_locals(stmts, &mut scope_declared);
@@ -135,23 +117,15 @@ fn synthesize_scope(stmts: &mut Vec<Statement>, safety: &CaptureSafety) -> usize
             &captured,
             &helper,
         );
-        // `choose_candidate` counted this exact, owner-local replacement domain.
-        // Still keep declaration insertion transactional with any future matcher
-        // change: once a call was emitted, its helper must always be declared.
         if replaced == 0 {
             break;
         }
 
         let function_name = helper.0.0.lock().0.clone();
-        // Candidate statements contain Arc-backed blocks. A deep copy prevents
-        // later helper rewrites from mutating any surviving source owner.
         let mut helper_body = crate::simplify_gotos::dc_block(&Block(template)).0;
         if !localizable.is_empty() {
             let mut originals: Vec<RcLocal> = localizable.into_iter().collect();
             originals.sort();
-            // These writes become lexical locals of a new function, not the
-            // outer dead result cells they replace. Give them fresh identities
-            // so usage/name/capture analysis cannot merge the two binders.
             let mut remap = FxHashMap::default();
             let mut locals = Vec::with_capacity(originals.len());
             for original in originals {
@@ -196,8 +170,6 @@ fn synthesize_scope(stmts: &mut Vec<Statement>, safety: &CaptureSafety) -> usize
                 is_variadic: false,
                 body: Block(helper_body),
             }))),
-            // Ref is the conservative capture mode: reads observe the value at
-            // call time and any local writes retain their original cell identity.
             upvalues: upvalues.into_iter().map(Upvalue::Ref).collect(),
         };
         let declaration = Statement::Assign(Assign {
@@ -217,9 +189,6 @@ fn synthesize_scope(stmts: &mut Vec<Statement>, safety: &CaptureSafety) -> usize
     synthesized
 }
 
-/// Allocation-free census used by the overwhelmingly common no-op scope. A
-/// candidate group needs at least two physical terminal regions regardless of
-/// its size, so stop as soon as two possible sites are found.
 fn count_potential_sites(stmts: &[Statement], limit: usize) -> usize {
     let mut count = usize::from(
         matches!(stmts.last(), Some(Statement::Return(_)))
@@ -369,7 +338,6 @@ fn choose_candidate(
     collect_declared_locals(scope, &mut declared_anywhere);
     let root_declarations = root_declaration_positions(scope);
 
-    // Moved into a helper, a region reading call frames runs a frame deeper.
     let mut ranked: Vec<Group> = groups
         .into_iter()
         .filter(|group| group.occurrences >= minimum_occurrences(group.nodes) && !safety.reads_frames(&group.template))
@@ -397,8 +365,6 @@ fn choose_candidate(
             if let Some(&position) = root_declarations.get(local) {
                 insertion = insertion.max(position + 1);
             } else if declared_anywhere.contains(local) {
-                // Declared only in a nested sibling/branch: no common lexical
-                // placement can capture it safely from this scope.
                 scope_safe = false;
                 break;
             }
@@ -406,9 +372,6 @@ fn choose_candidate(
         if !scope_safe || insertion >= scope.len() {
             continue;
         }
-        // A free local becomes the helper's upvalue, fetched where it stands;
-        // a copy holding it in a register reads it when an operation runs,
-        // maybe after a call changed it (`current:report(change())`).
         if free.iter().any(|local| {
             safety.closure_written(local)
                 && crate::evaluation_order::region_late_read_conflict(&group.template, local, &safety.may_change(local))
@@ -683,10 +646,6 @@ fn candidate_matches(
     }
     let candidate_localizable = localizable_destinations(candidate, scope_declared, captured);
     template_localizable.iter().all(|pattern| {
-        // A shallow template copy may share an Arc-backed child with its own
-        // source occurrence. `alpha_arc_eq` deliberately avoids recursively
-        // locking that same Arc, so an otherwise identity mapping can remain
-        // implicit; in that case validate the pattern cell itself.
         candidate_localizable.contains(bindings.local_binding(pattern).unwrap_or(pattern))
     })
 }
@@ -729,10 +688,6 @@ fn collect_captured_rvalue(value: &RValue, captured: &mut FxHashSet<RcLocal>) {
     });
 }
 
-/// External locals whose incoming value is never observed before the region
-/// overwrites them.  They can be declared inside the synthesized helper rather
-/// than captured, allowing SSA-renamed copies of the same dead result lane to
-/// share one helper.
 fn localizable_destinations(
     stmts: &[Statement],
     scope_declared: &FxHashSet<RcLocal>,
@@ -800,8 +755,6 @@ fn analyze_kills(
                 then_written.retain(|local| else_written.contains(local));
                 *definitely_written = then_written;
             }
-            // These loops may execute zero times. Analyze their bodies for
-            // unsafe reads, but do not propagate a body write to the exit.
             Statement::While(node) => {
                 let mut body_written = definitely_written.clone();
                 analyze_kills(
@@ -831,8 +784,6 @@ fn analyze_kills(
                     read_before_write,
                 );
             }
-            // Conservatively treat Repeat's condition as an entry read (recorded
-            // above); body writes therefore never justify localization across it.
             Statement::Repeat(node) => {
                 let mut body_written = definitely_written.clone();
                 analyze_kills(
@@ -1176,8 +1127,6 @@ mod tests {
         RValue::Global(crate::Global::from(name))
     }
 
-    /// `local frames = {}; local result` and four copies of `if c then
-    /// <terminal search> end`, with `extra` before them.
     fn duplicated_search_scope(frames: &RcLocal, extra: Vec<Statement>, tail: impl Fn() -> Vec<Statement>) -> Block {
         let result = local("result");
         let mut body = Block(vec![
@@ -1211,8 +1160,6 @@ mod tests {
         body
     }
 
-    /// After `setfenv` (or `_G.setfenv`), a helper created earlier keeps the
-    /// old globals.
     #[test]
     fn a_dynamic_environment_disables_synthesis() {
         let frames = local("frames");
@@ -1229,8 +1176,6 @@ mod tests {
         assert_eq!(synthesize_terminal_helpers(&mut plain), 1);
     }
 
-    /// `frames:Report(change())` reads the register `frames` after `change`
-    /// reassigned it; a helper would fetch the upvalue before the call.
     #[test]
     fn refuses_a_late_register_read_of_a_closure_written_free_local() {
         let frames = local("frames");
@@ -1258,7 +1203,6 @@ mod tests {
         ))];
         let mut body = duplicated_search_scope(&frames, vec![declare_change.into()], report);
         assert_eq!(synthesize_terminal_helpers(&mut body), 0);
-        // Reading it as an argument, before the call, is fine.
         let argument = || vec![Statement::Call(Call::new(
             RValue::Local(change.clone()),
             vec![RValue::Local(frames.clone())],

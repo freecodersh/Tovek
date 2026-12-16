@@ -11,12 +11,6 @@ pub use fallback::{
     CertifiedFallback, SyntheticLocal, SyntheticRole,
     lift_certified_with_ignored_locals as lift_certified_fallback_with_ignored_locals,
 };
-/// Attempt a conservative, source-shaped structuring pass.
-///
-/// This compatibility wrapper discards the distinction between `Unsupported`
-/// and `Unsafe`; callers must not use its `None` result to select a weaker
-/// matcher.  Prefer [`lift_source_like_attempt_with_ignored_locals`] for all
-/// routing decisions.
 #[deprecated(note = "use lift_source_like_attempt_with_ignored_locals; this API erases unsafe rejection reasons")]
 pub use region::lift as lift_source_like;
 /// Compatibility name for callers that explicitly accept the loss of a typed

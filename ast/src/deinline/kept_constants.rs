@@ -1,26 +1,10 @@
-//! Constant arguments a copied helper's closure captures.
-//!
-//! Luau folds a constant argument where the helper's body reads it, and
-//! loads it into a register of its own for a closure capturing it:
-//!
-//! ```lua
-//! local name = "Level"
-//! fetch(player, "Level"):andThen(function(value) show(name, value) end)
-//! ```
-//!
-//! for `initStat(player, "Level")`. The declaration stands for no statement
-//! of the helper, so it is out of the tree while copies are matched, and a
-//! closure capturing it matches as one capturing the constant
-//! (`unify_closure`). The declarations closures still need go back after.
-
 use rustc_hash::FxHashMap;
 
-use super::{count_local_reads, declared_by_source, nested_blocks};
+use super::{declared_by_source, nested_blocks};
 use crate::{functions, Assign, Block, LValue, Literal, RValue, RcLocal, Statement, Upvalue};
 
 pub(crate) type Kept = FxHashMap<RcLocal, Literal>;
 
-/// `local v = <constant>`, as the source did not declare it.
 fn constant(statement: &Statement) -> Option<(&RcLocal, &Literal)> {
     let Statement::Assign(assign) = statement else { return None };
     match (assign.left.as_slice(), assign.right.as_slice()) {
@@ -30,8 +14,6 @@ fn constant(statement: &Statement) -> Option<(&RcLocal, &Literal)> {
     }
 }
 
-/// Whether the statements after `local`'s declaration use it only as a copy
-/// the closures in the first of them capture.
 fn captured_only(after: &[Statement], local: &RcLocal) -> bool {
     let Some(at) = after.iter().position(|statement| constant(statement).is_none()) else { return false };
     let holder = &after[at];

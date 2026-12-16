@@ -2,7 +2,6 @@ use anyhow::Result;
 
 use by_address::ByAddress;
 
-use itertools::Itertools;
 use petgraph::visit::EdgeRef;
 use parking_lot::Mutex;
 use petgraph::stable_graph::NodeIndex;
@@ -25,9 +24,6 @@ use cfg::{
     ssa::construct::straight::{function_binding, Straight},
 };
 
-/// A naming hint for the source local the compiler kept in `register` over
-/// the half-open PC range `start_pc..end_pc`, derived from its bytecode type
-/// tag (`vector`, `buffer`, `cframe`, ...).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedLocalHint {
     pub register: u8,
@@ -44,23 +40,12 @@ pub struct Lifter<'a> {
     typed_ranges: crate::metadata_index::RegisterRanges,
     debug_bindings: Vec<Option<ast::SourceBinding>>,
     bytecode_version: u8,
-    /// By the instruction they start with.
     blocks: Vec<Option<NodeIndex>>,
     function: Function,
-    // Insertion-ordered (bytecode/PC order, deterministic) rather than a hash map:
-    // the consumer sorts by `func_index` (a bytecode-proto index that is NOT unique
-    // — one proto can be instantiated by several closure sites), and a stable sort
-    // over PC order then breaks ties deterministically. A hash map keyed by the
-    // ASLR-randomized `ByAddress` would leave tied entries in a run-dependent order.
     child_functions: Vec<(ByAddress<Arc<Mutex<ast::Function>>>, usize, Option<String>)>,
     static_function_id: Option<String>,
-    // Bytecode registers form a small dense range. Keep unmaterialized slots
-    // empty so local IDs still follow first use, including reverse block order.
     register_map: Vec<Option<ast::RcLocal>>,
     register_of: FxHashMap<u64, u8>,
-    // Provenance indexed by FORGLOOP PC.  Prep discovery already resolves the
-    // target step PC, so keeping the pair here avoids rescanning the complete
-    // instruction vector for every FORGLOOP marker.
     for_origins_by_step: FxHashMap<usize, ast::ForOrigin>,
     current_node: Option<NodeIndex>,
     upvalues: Vec<ast::RcLocal>,
@@ -69,42 +54,27 @@ pub struct Lifter<'a> {
     moves: Option<Box<Moves>>,
 }
 
-/// Values on their way to the one statement that reads them (see
-/// [`crate::temporaries`]).
 struct Moves {
     plan: Plan,
     origins: Option<Box<MovedPcs>>,
-    /// Evaluated in this order, with no statement since the first of them.
     pending: Vec<Pending>,
     literals: Vec<(u8, ast::Literal)>,
-    /// A MOVE's register and the one it copies.
     copies: Vec<(u8, u8)>,
-    /// Registers, then upvalues from 256 on, the block is known to have read.
     named: [u64; 8],
-    /// See [`Function::moved_versions`].
     versions: Vec<(usize, Option<ast::RcLocal>)>,
-    /// How many of `versions` have their statement index.
     placed: usize,
     moved: usize,
-    // Of the statement being lifted.
     takes_pending: bool,
     taken: usize,
     closed: bool,
     depth: usize,
-    /// Operands not in `named`, last first.
     unnamed: Vec<u16>,
     deferred: bool,
-    /// `closed` and `depth` of the open values.
     open: (bool, usize),
-    /// Writes a single block in versions, and how many of its statements and
-    /// `versions` it has.
     straight: Option<Straight>,
     written: (usize, usize),
 }
 
-/// A deferred register either becomes an operand of its one reader or
-/// gets its own statement before that reader. Keep the instruction history
-/// with the value until that decision is final.
 #[derive(Default)]
 struct MovedPcs {
     values: FxHashMap<u8, Vec<usize>>,
@@ -131,11 +101,9 @@ struct Pending {
     value: ast::RValue,
     depth: usize,
     lines: ast::source_lines::SourceLines,
-    /// Length of `Moves::versions` once it was lifted: its own is the last.
     versions: usize,
 }
 
-/// Well below [`ast::MAX_INLINED_DEPTH`]: deeper values are left to the inliner.
 const MAX_MOVED_DEPTH: usize = 64;
 
 impl Moves {
@@ -157,7 +125,6 @@ impl Moves {
         self.named[usize::from(local >> 6)] |= 1 << (local & 63);
     }
 
-    /// What the one reader of `register` reads instead, if it is a copy.
     fn copied(&mut self, register: u8) -> u8 {
         match self.copies.iter().position(|copy| copy.0 == register) {
             Some(copy) => {
@@ -192,7 +159,6 @@ impl<'a> Lifter<'a> {
         static_function_id: Option<String>,
         typed_locals: &'a [TypedLocalHint],
         trace_provenance: bool,
-        // The first id of the function's versions, if it may be lifted in them.
         versions: Option<u64>,
     ) -> (
         Function,
@@ -279,8 +245,6 @@ impl<'a> Lifter<'a> {
 
         self.function.is_variadic = self.function_list[self.function.id].is_vararg;
 
-        // A source binding or type hint still needs its own definition. A
-        // diagnostic follows the operand, including each consumed instruction.
         if self.typed_locals.is_empty() && self.debug_bindings.is_empty()
             && self.source_lines.iter().all(|line| line.is_some_and(|line| line != 0))
         {
@@ -292,10 +256,6 @@ impl<'a> Lifter<'a> {
                 .map(|plan| Box::new(Moves::new(plan, self.function.provenance.is_some())));
         }
 
-        // A function creating a closure publishes its binding IDs in the
-        // capture chain. Number them with the general SSA builder in all modes.
-        // Without a jump there is one block, which leads nowhere. Construction
-        // keeps some values of a declared nil and of a parameter apart.
         let keeps_apart = |instruction: &Instruction| match *instruction {
             Instruction::BC { op_code: OpCode::LOP_LOADNIL, .. } => true,
             Instruction::BC { op_code: OpCode::LOP_MOVE, a, .. } => a < self.function_list[self.function.id].num_parameters,
@@ -356,14 +316,6 @@ impl<'a> Lifter<'a> {
         }
     }
 
-    /// Attach the compiler's typed-local naming hints to the statements just
-    /// lifted for the current block.  A statement writing register `r` at PC
-    /// `pc` defines the source local the compiler kept in `r` when some typed
-    /// range covers `(r, pc)`; the hint is keyed by the statement's position so
-    /// `ssa::construct` can move it onto the fresh SSA version it mints for that
-    /// definition.  Only plain register writes qualify: the lifter's register
-    /// locals are looked up by identity, so upvalue cells and parameters (never
-    /// typed-local targets) fall through.
     fn debug_name(&self, index: usize) -> Option<String> {
         let raw = self.string_table.get(index.checked_sub(1)?)?;
         let name = std::str::from_utf8(raw).ok()?;
@@ -399,10 +351,7 @@ impl<'a> Lifter<'a> {
 
     fn record_typed_local_hints(&mut self, statements: &[ast::Statement], pcs: &[usize], closures: bool) {
         let node = self.current_node.unwrap();
-        // The block's statements are appended to whatever the block already
-        // holds (always empty for lifted blocks, but stay exact).
         let base = self.function.block(node).map_or(0, |block| block.len());
-        // Function names remain direct evidence when local debug info is stripped.
         for (index, statement) in statements.iter().enumerate().filter(|_| closures) {
             if let ast::Statement::Assign(assign) = statement {
                 if assign.left.len() != 1 || assign.right.len() != 1 || assign.left[0].as_local().is_none() { continue; }
@@ -426,7 +375,6 @@ impl<'a> Lifter<'a> {
                 }
             }
         }
-        // Enumerate local writes once, preserving PC/statement/write order.
         let mut writes = Vec::new();
         let mut definitions: FxHashMap<u8, Vec<(usize, usize, usize)>> = FxHashMap::default();
         for (index, (statement, &pc)) in statements.iter().zip(pcs).enumerate() {
@@ -440,20 +388,15 @@ impl<'a> Lifter<'a> {
             }
         }
         let last = self.function.block_pc_range(node).unwrap().end;
-        // Behind a loop's preparation only its own variables start.
         let block_end = last + usize::from(!matches!(self.function_list[self.function.id].instructions.get(last),
             Some(Instruction::AD { op_code: OpCode::LOP_FORNPREP | OpCode::LOP_FORGPREP | OpCode::LOP_FORGPREP_INEXT
                 | OpCode::LOP_FORGPREP_NEXT, .. })));
         for (pc, index, written_index, register) in writes {
-                // A debug interval starts AFTER initialization. Use the last
-                // reaching write within this block; never guess across CFG edges.
                 ranges.clear();
                 self.debug_ranges.covering(register, pc, &mut ranges);
                 if !debug_locals.is_empty() {
                     let defs = &definitions[&register];
                     let after = defs.partition_point(|(def_pc, _, _)| *def_pc <= pc);
-                    // Only the last write at this PC reaches a later start;
-                    // starts at the next write's PC still refer to this write.
                     if after > 0 && defs[after - 1] == (pc, index, written_index) {
                         let through = defs.get(after).map_or(block_end, |&(next_pc, _, _)| next_pc.min(block_end));
                         self.debug_ranges.starting_after_through(register, pc, through, &mut ranges);
@@ -474,9 +417,6 @@ impl<'a> Lifter<'a> {
         }
     }
 
-    /// Pair every generic prep with its FORGLOOP once, before marker lifting.
-    /// The previous FORGLOOP path searched all instructions for each loop,
-    /// making a function with many loops quadratic in instruction count.
     fn build_for_origin_map(&mut self) {
         let instructions = &self.function_list[self.function.id].instructions;
         for (prep_pc, instruction) in instructions.iter().enumerate() {
@@ -525,27 +465,14 @@ impl<'a> Lifter<'a> {
                 vm_profile: ast::VmProfileId::Luau,
                 explicit_nil_args,
             };
-            // Duplicate step targets are malformed bytecode.  Keep the
-            // failure explicit instead of allowing one marker to inherit the
-            // provenance of an unrelated prep.
             assert!(
                 self.for_origins_by_step.insert(step_pc, origin).is_none(),
                 "duplicate FORGPREP target at FORGLOOP PC {step_pc}"
             );
-            // `step_a` is checked when constructing the paired Next marker;
-            // retain the read here to make the malformed-base case explicit
-            // without normalizing it into a seemingly valid origin.
             let _ = step_a;
         }
     }
 
-    /// Detect the bytecode shape produced by an explicit single-result call
-    /// followed by `, nil, nil` in a generic-for expression.  An implicit
-    /// multi-result call is written directly into the protocol base register
-    /// with `C=3`; explicit padding uses `C=1` and either writes the base
-    /// directly or moves the temporary result into it before the two nil loads.
-    /// That temporary is allocated above the loop base; a MOVE from below the
-    /// base copies a local (`local t = f(); for k, v in t do`) instead.
     fn has_explicit_nil_args(instructions: &[Instruction], prep_pc: usize, base: u8) -> bool {
         let load_nil = |pc: usize, register: u8| {
             matches!(
@@ -574,18 +501,11 @@ impl<'a> Lifter<'a> {
                 Instruction::BC {
                     op_code: OpCode::LOP_CALL | OpCode::LOP_CALLFB,
                     a,
-                    // C stores result count + 1; textual `C=1` (one result)
-                    // is represented internally as c == 2.
                     c: 2,
                     ..
                 } if *a == register
             )
         };
-        // CALLFB is followed by an injected NOP carrying its feedback AUX;
-        // that NOP appears between the call and the MOVE/LOADNIL sequence.
-        // Walk backwards over only those no-ops, then require the exact
-        // single-result call (or a MOVE from its result) to avoid matching an
-        // unrelated call in the setup block.
         let is_nop = |pc: usize| {
             matches!(
                 instructions.get(pc),
@@ -722,15 +642,11 @@ impl<'a> Lifter<'a> {
     ) -> (Vec<ast::Statement>, Vec<(NodeIndex, BlockEdge)>, Vec<usize>, Vec<Vec<usize>>) {
         let mut statements = Vec::new();
         let mut edges = Vec::new();
-        // Bytecode PC of the instruction each statement was lifted from
-        // (parallel to `statements`; a multi-instruction lift is attributed to
-        // its first instruction).
         let track_statement_pcs = !self.typed_locals.is_empty()
             || !self.function_list[self.function.id].debug_locals.is_empty();
         let mut statement_pcs = Vec::new();
 
         let mut top: Option<(ast::RValue, u8)> = None;
-        // CALL target and builtin ID; FASTPCALL's A is a register, not a builtin.
         let mut fastcall_target: Option<(usize, Option<u8>)> = None;
         let trace_origins = self.function.provenance.is_some();
         let mut pending_pcs = Vec::new();
@@ -755,12 +671,10 @@ impl<'a> Lifter<'a> {
                     c,
                     aux,
                 } => match op_code {
-                    // TODO: do we want to nil initialize all registers here?
                     OpCode::LOP_PREPVARARGS => {}
                     OpCode::LOP_MOVE => {
                         self.need(a);
                         self.need(b);
-                        // Copy propagation reads the register, so its value cannot be on its way.
                         if self.moves.as_ref().is_some_and(|moves| moves.pending.iter().any(|pending| pending.register == b)) {
                             lifted_before = self.settle(&mut statements, lifted_before);
                         }
@@ -798,13 +712,6 @@ impl<'a> Lifter<'a> {
                             .into(),
                         );
                         if c != 0 {
-                            // LOADB with C != 0 is an UNCONDITIONAL skip-jump of C
-                            // (C is an unsigned 8-bit skip count in Luau), so the
-                            // successor is I+1+C, exactly as `discover_blocks`
-                            // computes it. The old hard-coded I+2 only matched the
-                            // stock C==1 pair and panicked (or wired the wrong block)
-                            // for C>1 obfuscated bytecode (L1). Mirror discover_blocks
-                            // with the same unsigned widening.
                             let dest = (block_start + index + 1)
                                 .checked_add_signed((c).into())
                                 .unwrap();
@@ -816,9 +723,6 @@ impl<'a> Lifter<'a> {
                         }
                     }
                     OpCode::LOP_NEWTABLE => {
-                        // B is the hash part's size as a power of two plus one
-                        // (0: none), which decides the order `pairs` visits
-                        // keys in (`ast::TableShape`).
                         let mut table = ast::Table::default();
                         table.2 = ast::TableShape::NewTable { hash: if b == 0 { 0 } else { 1u32 << (u32::from(b) - 1).min(30) }, array: aux };
                         statements.push(
@@ -973,15 +877,7 @@ impl<'a> Lifter<'a> {
                         statements.push(ast::Return { site, values, ..Default::default() }.into());
                         stop = true;
                     }
-                    // NATIVECALL is a JIT dispatch hint; the actual call is the
-                    // following CALL, so (like FASTCALL) it lifts to nothing (L5).
                     OpCode::LOP_NATIVECALL => {}
-                    // FASTCALL (builtins) and FASTPCALL (v14 `pcall`/`xpcall`)
-                    // only accelerate the CALL at `pc + 1 + C`; the fallback
-                    // path loads the callee and calls it, which is exactly the
-                    // source form, so they lift to nothing. Remember the CALL so
-                    // its callee can be marked as fetched after the arguments
-                    // (see `Call::callee_after_arguments`).
                     OpCode::LOP_FASTCALL
                     | OpCode::LOP_FASTCALL1
                     | OpCode::LOP_FASTCALL2
@@ -995,9 +891,6 @@ impl<'a> Lifter<'a> {
                         let namecall_base = a;
                         let namecall_object = b;
                         self.need(b);
-                        // NAMECALL uses the full aux as the method-name constant index;
-                        // NAMECALLUDATA stashes a userdata atom in the high 16 bits, so the
-                        // index is only the low 16 bits (LUAU_INSN_AUX_KV16).
                         let method_key = if op_code == OpCode::LOP_NAMECALLUDATA {
                             (aux & 0xFFFF) as usize
                         } else {
@@ -1016,9 +909,6 @@ impl<'a> Lifter<'a> {
                         ));
                         match iter.next().unwrap().1 {
                             &Instruction::BC {
-                                // The followup is CALL, or CALLFB on v11 (same A/B/C call
-                                // shape). CALLFB's injected aux NOP is consumed by the outer
-                                // loop's LOP_NOP arm on the next iteration.
                                 op_code: OpCode::LOP_CALL | OpCode::LOP_CALLFB,
                                 a,
                                 b,
@@ -1026,7 +916,6 @@ impl<'a> Lifter<'a> {
                                 ..
                             } => {
                                 assert!(a == namecall_base);
-                                // TODO: repeated code :(
                                 let arguments = if b != 0 {
                                     self.values((a + 2).into()..(a + b).into(), None)
                                 } else {
@@ -1035,7 +924,6 @@ impl<'a> Lifter<'a> {
                                 };
                                 let namecall_object = self.value(namecall_object);
 
-                                // A method no identifier names is refused before lifting.
                                 let method = String::from_utf8(namecall_method)
                                     .expect("NAMECALL methods are identifiers");
                                 let mut call = ast::MethodCall::new(namecall_object, method, arguments);
@@ -1064,7 +952,6 @@ impl<'a> Lifter<'a> {
                                         );
                                     }
                                 } else {
-                                    // An open result list keeps every value: the plain call.
                                     let call = match call {
                                         ast::Select::Call(call) => ast::RValue::Call(call),
                                         ast::Select::MethodCall(call) => ast::RValue::MethodCall(call),
@@ -1078,9 +965,6 @@ impl<'a> Lifter<'a> {
                             instruction => unreachable!("{:?}", instruction),
                         }
                     }
-                    // CALLFB (v11) is CALL with a runtime feedback slot in aux; identical
-                    // source-level call. The aux slot id carries no meaning and its injected
-                    // NOP is consumed by the LOP_NOP arm on the next iteration.
                     OpCode::LOP_CALL | OpCode::LOP_CALLFB => {
                         let fastcall = fastcall_target.take_if(|(target, _)| *target == pc);
                         let (range, tail) = if b != 0 {
@@ -1239,8 +1123,6 @@ impl<'a> Lifter<'a> {
                         self.define(&mut statements, a, value, top.is_some());
                     }
                     OpCode::LOP_GETUDATAKS => {
-                        // Userdata field read by constant string key; same shape as
-                        // GETTABLEKS. The key index is the low 16 bits of aux.
                         self.need(a);
                         self.need(b);
                         let table = self.value(b);
@@ -1248,8 +1130,6 @@ impl<'a> Lifter<'a> {
                         self.define(&mut statements, a, ast::Index::new(table, key.into()).into(), top.is_some());
                     }
                     OpCode::LOP_SETUDATAKS => {
-                        // Userdata field write by constant string key; same shape as
-                        // SETTABLEKS. The key index is the low 16 bits of aux.
                         self.need(a);
                         self.need(b);
                         let value = self.value(a);
@@ -1260,9 +1140,6 @@ impl<'a> Lifter<'a> {
                         );
                     }
                     OpCode::LOP_NEWCLASSMEMBER => {
-                        // Experimental Luau Classes member registration, rendered as a field
-                        // assignment `class[name] = value`. B is reserved; the member name is
-                        // the full-aux constant string and the value is register C.
                         let table = self.variable(a as _);
                         let key = self.constant(aux as _);
                         let value = self.variable(c as _);
@@ -1275,13 +1152,6 @@ impl<'a> Lifter<'a> {
                         );
                     }
                     OpCode::LOP_LOADKX => {
-                        // LOADK whose constant index exceeds the LOADK D field, so
-                        // the full index is carried in `aux` (the deserializer lists
-                        // LOADKX among the aux-bearing ops, decoded BC-form). Stock
-                        // Luau emits it for a proto with > 32768 constants. Without an
-                        // arm it fell to the catch-all `unreachable!` and aborted the
-                        // whole proto (L2). Otherwise identical to LOADK. The injected
-                        // aux NOP is consumed by the `LOP_NOP` arm next iteration.
                         let constant = self.constant(aux as _);
                         self.load(&mut statements, a, constant, top.is_some());
                     }
@@ -1645,24 +1515,11 @@ impl<'a> Lifter<'a> {
                         }
                     }
                     OpCode::LOP_FORNPREP => {
-                        // TODO: do this properly
                         let limit = self.register(a as _);
                         let step = self.register((a + 1) as _);
                         let counter = self.register((a + 2) as _);
                         statements.push(ast::NumForInit::new(counter, limit, step).into());
 
-                        // The loop header is the block of the matching FORNLOOP,
-                        // which tests the counter (a FORNLOOP starts its own
-                        // block). Luau lays a loop out as `FORNPREP exit; body;
-                        // FORNLOOP body; exit:` and keeps the loop's registers
-                        // live through the body, so no loop inside reuses them:
-                        // it is the first FORNLOOP on the same registers after
-                        // FORNPREP, whatever the body does (`for ... do break end`
-                        // threads the back jump to the exit) and wherever a later
-                        // loop reuses the registers. Jump folding retargets
-                        // FORNPREP through the forward JUMPs after the loop (and
-                        // copies a RETURN such a JUMP reaches), so the exit is
-                        // only known to follow the FORNLOOP.
                         let body_node = self.block_to_node(pc + 1);
                         let instructions = &self.function_list[self.function.id].instructions;
                         let exit = loop_jump_target(instructions, pc, d);
@@ -1671,11 +1528,6 @@ impl<'a> Lifter<'a> {
                                 Instruction::AD { op_code: OpCode::LOP_FORNLOOP, a: loop_a, .. } if loop_a == a))
                             .and_then(|loop_pc| self.blocks[loop_pc])
                             .expect("FORNPREP: no FORNLOOP on its registers before its exit");
-                        // The compiler can thread FORNLOOP's backedge through
-                        // an empty `break` body, even when the step is dead.
-                        // FORNPREP still enters that body on its first trip.
-                        // Preserve this otherwise-erased body port so the
-                        // structurer can distinguish break from exhaustion.
                         if body_node != loop_node
                             && self.function.block(body_node).is_some_and(|block| block.is_empty())
                             && self.function.unconditional_edge(body_node)
@@ -1727,10 +1579,6 @@ impl<'a> Lifter<'a> {
                             BlockEdge::new(BranchType::Unconditional),
                         ));
                     }
-                    // TODO: i think vm can assume generator is next/inext based on aux,
-                    // so what happens if the generator passed isnt next and the env isnt tainted?
-                    // this could be done with some custom bytecode
-                    // same applies to fastcall
                     OpCode::LOP_FORGLOOP => {
                         let step_pc = block_start + index;
                         let generator = self.register(a as _);
@@ -1758,17 +1606,6 @@ impl<'a> Lifter<'a> {
                         let instructions = &self.function_list[self.function.id].instructions;
                         let body_pc = loop_jump_target(instructions, block_start + index, d);
                         let mut body = self.block_to_node(body_pc);
-                        // The compiler threads the backedge of a loop whose body
-                        // only breaks through that `break` to the instruction
-                        // after FORGLOOP and its AUX: the next value leaves the
-                        // loop as exhaustion does. Give the body its own block
-                        // back, so the loop keeps its first trip, and let it
-                        // leave through the block exhaustion leaves through
-                        // (the AUX word's): one edge then reaches the code
-                        // after the loop, and whatever SSA moves onto that
-                        // edge (the values a swap before the loop left for the
-                        // next outer trip) is written once, after the loop,
-                        // not once per arm with the body arm no longer empty.
                         if body_pc == block_start + index + 2 {
                             body = self.function.new_block();
                             self.function.set_edges(body, vec![(
@@ -1783,8 +1620,6 @@ impl<'a> Lifter<'a> {
                         ));
                     }
                     OpCode::LOP_DUPTABLE => {
-                        // Loader templates contain actual zero-valued fields,
-                        // observable even if no SETTABLE ever follows DUPTABLE.
                         let template = self.template_to_rvalue(d as usize);
                         statements.push(
                             ast::Assign::new(vec![self.register(a as _).into()], vec![template])
@@ -1828,11 +1663,8 @@ impl<'a> Lifter<'a> {
                                     b: source,
                                     ..
                                 } => match capture_type {
-                                    // capture value
                                     0 => ast::Upvalue::Copy(self.register(source as _)),
-                                    // capture ref
                                     1 => ast::Upvalue::Ref(self.register(source as _)),
-                                    // capture upval
                                     2 => ast::Upvalue::Ref(self.upvalues[source as usize].clone()),
                                     _ => unreachable!(),
                                 },
@@ -1888,10 +1720,6 @@ impl<'a> Lifter<'a> {
                             BlockEdge::new(BranchType::Unconditional),
                         ));
                     }
-                    // A non-JUMPX E-form op (e.g. LOP_COVERAGE in instrumented
-                    // builds) has no source-level effect. Emit a marker and fall
-                    // through instead of aborting the whole function (L4); the
-                    // `edges.is_empty()` block below wires the natural successor.
                     _ => {
                         statements.push(
                             ast::Comment::new(format!("unhandled E-form op {:?}", op_code)).into(),
@@ -1990,14 +1818,11 @@ impl<'a> Lifter<'a> {
             }
         }
 
-        // The trailing "block does not return" marker writes no local.
         if track_statement_pcs { statement_pcs.resize(statements.len(), block_end); }
-        // A generated warning has no source instruction; preserve that unknown.
         if trace_origins { statement_origins.resize(statements.len(), Vec::new()); }
         (statements, edges, statement_pcs, statement_origins)
     }
 
-    /// Write what stands of a single block in versions.
     fn write_in_versions(&mut self, statements: &mut [ast::Statement]) {
         let Some(moves) = &mut self.moves else { return };
         let Some(straight) = &mut moves.straight else { return };
@@ -2026,8 +1851,6 @@ impl<'a> Lifter<'a> {
         moves.takes_pending = !moves.pending.is_empty() && moves.plan.takes_pending();
     }
 
-    /// Put the values that did not move in front of the statement lifted to
-    /// `at`, if one was. Returns where it is now.
     fn finish_statement(&mut self, statements: &mut Vec<ast::Statement>, at: usize) -> usize {
         if self.moves.is_none() || statements.len() == at { return at; }
         let at = self.settle(statements, at);
@@ -2037,8 +1860,6 @@ impl<'a> Lifter<'a> {
         at
     }
 
-    /// Lift every pending value to a statement, the first to index `at`.
-    /// Returns the index after the last.
     fn settle(&mut self, statements: &mut Vec<ast::Statement>, mut at: usize) -> usize {
         let Some(moves) = &mut self.moves else { return at };
         if moves.pending.is_empty() { return at; }
@@ -2049,7 +1870,6 @@ impl<'a> Lifter<'a> {
             statements.insert(at, statement);
             let Some(moves) = &mut self.moves else { unreachable!() };
             if let Some(trace) = &mut moves.origins { trace.flush(pending.register); }
-            // The statement has its version.
             moves.versions.remove(pending.versions - lifted - 1);
             moves.place(pending.versions - lifted - 1, at);
             at += 1;
@@ -2057,12 +1877,10 @@ impl<'a> Lifter<'a> {
         at
     }
 
-    /// Mint the register's local: the instructions name them in this order.
     fn need(&mut self, register: u8) {
         if self.register_map.get(usize::from(register)).is_none_or(Option::is_none) { self.register(register.into()); }
     }
 
-    /// An operand that stays a local.
     fn variable(&mut self, register: usize) -> ast::RcLocal {
         match &mut self.moves {
             Some(moves) if !moves.copies.is_empty() => {
@@ -2073,8 +1891,6 @@ impl<'a> Lifter<'a> {
         }
     }
 
-    /// An operand of the statement being lifted: the pending value if that is
-    /// the last one. Take the operands in reverse order of evaluation.
     fn value(&mut self, register: u8) -> ast::RValue {
         let Some(moves) = &mut self.moves else { return self.register(register.into()).into() };
         if let Some(literal) = moves.literals.iter().position(|literal| literal.0 == register) {
@@ -2097,7 +1913,6 @@ impl<'a> Lifter<'a> {
         self.register(register.into()).into()
     }
 
-    /// The operands in `range`, and the open values after them.
     fn values(&mut self, range: std::ops::Range<usize>, open: Option<ast::RValue>) -> Vec<ast::RValue> {
         for register in range.clone() { self.need(register as u8); }
         if let (Some(moves), Some(_)) = (&mut self.moves, &open) {
@@ -2111,7 +1926,6 @@ impl<'a> Lifter<'a> {
         values
     }
 
-    /// The function of a call that loads it after its arguments.
     fn late_callee(&mut self, register: u8, arguments: std::ops::Range<usize>) -> Option<ast::RValue> {
         fn is_import(value: &ast::RValue) -> bool {
             match value {
@@ -2126,12 +1940,10 @@ impl<'a> Lifter<'a> {
         let import = is_import(&moves.pending.last().filter(|pending| pending.register == register)?.value);
         for argument in arguments { self.need(argument as u8); }
         let callee = self.value(register);
-        // The inliner only moves the arguments past an import.
         if let Some(moves) = &mut self.moves { moves.takes_pending = import; }
         Some(callee)
     }
 
-    /// Reduced once per value taken, as the inliner does.
     fn reduced(&self, mut value: ast::RValue) -> ast::RValue {
         for _ in 0..self.moves.as_ref().map_or(0, |moves| moves.taken) { value = value.reduce(); }
         value
@@ -2148,7 +1960,6 @@ impl<'a> Lifter<'a> {
         statements.push(ast::Assign::new(vec![target.into()], vec![value]).into());
     }
 
-    /// Assign `value`, or keep it for the one statement that reads `register`.
     fn define(&mut self, statements: &mut Vec<ast::Statement>, register: u8, value: ast::RValue, open: bool) {
         let Some(moves) = self.moves.as_mut().filter(|moves| !open && moves.closed && moves.depth < MAX_MOVED_DEPTH
             && moves.plan.reader(register).is_some() && !matches!(value, ast::RValue::Literal(_))
@@ -2176,7 +1987,6 @@ impl<'a> Lifter<'a> {
         let instructions = &self.function_list[self.function.id].instructions;
         if let Some(moves) = self.moves.as_mut().filter(|_| !open && is_inert(&literal))
             && let Some(reader) = moves.plan.reader(register)
-            // The capture analysis looks for variables declared nil.
             && !(matches!(literal, ast::Literal::Nil)
                 && matches!(instructions[reader], Instruction::BC { op_code: OpCode::LOP_SETUPVAL, .. }))
             && moves.plan.may_wait(instructions, register, reader, None, statements.is_empty())
@@ -2189,7 +1999,6 @@ impl<'a> Lifter<'a> {
         self.assign(statements, register, literal.into());
     }
 
-    /// Whether the one reader of the copy `register` will read `source` instead.
     fn wait_to_copy(&mut self, register: u8, source: u8, first: bool, open: bool) -> bool {
         let Some(moves) = self.moves.as_mut().filter(|_| !open) else { return false };
         let instructions = &self.function_list[self.function.id].instructions;
@@ -2211,8 +2020,6 @@ impl<'a> Lifter<'a> {
 
     fn register(&mut self, index: usize) -> ast::RcLocal {
         if index >= self.register_map.len() {
-            // Keep direct Lifter callers compatible with the old sparse map;
-            // validated bytecode already fits its declared register stack.
             self.register_map.resize_with(index + 1, || None);
         }
         let local = match &mut self.register_map[index] {
@@ -2233,9 +2040,6 @@ impl<'a> Lifter<'a> {
     }
 
     fn constant(&self, index: usize) -> ast::Literal {
-        // Numeric conversions are copies, and each string use must own its
-        // bytes anyway. Caching a Literal adds a hash lookup and duplicates the
-        // first string allocation without sharing any subsequent AST storage.
         match self.function_list[self.function.id]
             .constants
             .get(index)
@@ -2245,15 +2049,8 @@ impl<'a> Lifter<'a> {
             BytecodeConstant::Boolean(v) => ast::Literal::Boolean(*v),
             BytecodeConstant::Number(v) => ast::Literal::Number(*v),
             BytecodeConstant::String(v) => {
-                // A string-constant index of 0 is the "no string" sentinel (the
-                // same `== 0` convention the function-name path uses). `v - 1` would
-                // underflow and `string_table[usize::MAX]` panic the whole proto
-                // (L6); decode it as the empty string instead.
                 #[cfg(feature = "byte-storage-trace")]
                 {
-                    // GETGLOBAL/SETGLOBAL/GETIMPORT and NAMECALL move this
-                    // buffer into their final name type without another copy.
-                    // Count their initial materialization here exactly once.
                     let length = if *v == 0 { 0 } else { self.string_table[*v - 1].len() };
                     ast::telemetry::count("byte_lift_string_copy_calls", 1);
                     ast::telemetry::count("byte_lift_string_copy_bytes", length as u64);
@@ -2272,12 +2069,6 @@ impl<'a> Lifter<'a> {
         }
     }
 
-    /// The table a DUPTABLE copies, as a constructor. The loader builds
-    /// constants in order, so a template entry reads the constants before it:
-    /// one naming a later constant reads nil, as `{field = nil}` spells (the
-    /// field stays out, as in the source). Luau only ever bakes scalar
-    /// constants into a template; a nested table or a closure would be shared
-    /// by every copy, which no constructor spells, so such bytecode is refused.
     fn template_to_rvalue(&self, index: usize) -> ast::RValue {
         let constants = &self.function_list[self.function.id].constants;
         let scalar = |at: usize| matches!(constants.get(at), Some(BytecodeConstant::Boolean(_)
@@ -2372,8 +2163,6 @@ pub(crate) fn loop_jump_target(instructions: &[Instruction], pc: usize, offset: 
     }
 }
 
-/// Whether the inliner moves a call past `literal`: not one that prints as a
-/// library member (`math.pi`).
 fn is_inert(literal: &ast::Literal) -> bool {
     match literal {
         ast::Literal::Number(number) => number.is_finite() && number.abs() != std::f64::consts::PI,
@@ -2382,9 +2171,6 @@ fn is_inert(literal: &ast::Literal) -> bool {
     }
 }
 
-/// The `encoded - 1` registers from `first`, for an operand that counts one
-/// more than its values (Luau's `B` and `C`). Widened first: `R254` alone is
-/// `254 + 2 - 1`, past `u8` before the subtraction.
 fn operand_registers(first: u8, encoded: u8) -> std::ops::Range<usize> {
     usize::from(first)..usize::from(first) + usize::from(encoded) - 1
 }
@@ -2404,7 +2190,6 @@ mod tests {
         Instruction::BC { op_code, a, b, c, aux: 0 }
     }
 
-    /// `R254` alone (`A = 254`, `C = 2`) must not overflow while counting.
     #[test]
     fn operand_registers_reach_the_last_register() {
         assert_eq!(super::operand_registers(254, 2), 254..255);
@@ -2449,8 +2234,6 @@ mod tests {
             ad(OpCode::LOP_LOADN, 4, 3),
             instruction(OpCode::LOP_RETURN, 0, 2, 0),
         ]);
-        // Cover both the full declared range and direct callers with an
-        // undersized stack. Neither may eagerly mint IDs for unused slots.
         for stack_size in [255, 1, 0] {
             proto.max_stack_size = stack_size;
             let base = ast::current_local_id();
@@ -2497,12 +2280,8 @@ mod tests {
             C::Number(f64::NEG_INFINITY), C::Number(-0.0), C::String(0), C::String(1),
             C::Vector(1.0, 2.0, 3.0, 99.0), C::VectorD(1.0000000000001, 2.0, 3.0, 99.0),
             C::Integer(i64::MIN), C::Table(vec![7]),
-            // A value the loader has not built yet (itself, past the pool) or
-            // a nil one reads nil.
             C::TableWithConstants(vec![(7, 2), (6, -1), (1, 99), (8, 0), (5, 12)]),
         ];
-        // Repeated loads exercise both the former cold-cache and warm-cache
-        // behavior, with every non-table literal and both table encodings.
         for _ in 0..2 {
             for index in 0..proto.constants.len() {
                 proto.instructions.push(Instruction::AD {
@@ -2557,9 +2336,6 @@ mod tests {
         assert_eq!(table.2, ast::TableShape::NewTable { hash: 4, array: 7 });
     }
 
-    /// Every copy of a template shares a table or closure baked into it, and
-    /// a template naming itself as a key has no key yet: no constructor
-    /// spells either, so lifting refuses instead of inventing one.
     #[test]
     fn templates_sharing_objects_or_naming_themselves_are_refused() {
         use super::BytecodeConstant as C;
@@ -2589,7 +2365,6 @@ mod tests {
             }).collect::<Vec<_>>();
             instructions.push(instruction(OpCode::LOP_RETURN, 0, 4, 0));
             let mut proto = prototype(2, instructions);
-            // Unsorted, overlapping, out-of-bounds and zero-length metadata.
             proto.debug_locals = (0..20).rev().map(|i| DebugLocal {
                 name_index: 1 + i % 3, register: ((i + seed) % 5) as u8,
                 start_pc: (i * 5 + seed) % 27,
@@ -2733,8 +2508,6 @@ mod tests {
 
     #[test]
     fn detects_explicit_nil_padding_through_callfb_nop() {
-        // CALLFB's textual C=1 (one result) is encoded as c=2 and is followed
-        // by an injected NOP before the MOVE into the FORGPREP base register.
         let instructions = vec![
             Instruction::BC {
                 op_code: OpCode::LOP_CALLFB,
@@ -2780,15 +2553,11 @@ mod tests {
         ];
 
         assert!(Lifter::has_explicit_nil_args(&instructions, 5, 1));
-        // Short prefixes must fail closed without underflowing while looking
-        // behind the prep instruction.
         assert!(!Lifter::has_explicit_nil_args(&instructions, 2, 1));
     }
 
     #[test]
     fn local_iterated_after_its_call_has_no_explicit_nil_args() {
-        // `local t = table.clone(x); for k, v in t do`: the call result lives
-        // in a local below the loop base and is copied into it.
         let bc = |op_code, a, b, c| Instruction::BC {
             op_code,
             a,

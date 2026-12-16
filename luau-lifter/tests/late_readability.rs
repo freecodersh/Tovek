@@ -1,8 +1,3 @@
-//! The matching semantic fixtures run at O0/O1/O2 in semantic_roundtrip.py.
-//! These bytes pin their positive/negative presentation cases at O2; compile
-//! with Luau c2ec0d4e5ca50796ba174a7565298f59aa572268 and
-//! `--binary -O2 -g1 --fflags=false` from docs/failure_fixtures/semantic_roundtrip.
-
 const MERGED: &[u8] = include_bytes!("fixtures/deinline_merged_result_branches.luaubc");
 const CONTROL: &[u8] = include_bytes!("fixtures/late_control_flow_shapes.luaubc");
 const WHILE: &[u8] = include_bytes!("fixtures/while_inlined_condition.luaubc");
@@ -78,7 +73,6 @@ fn decompile(bytecode: &[u8]) -> String {
 #[test]
 fn a_table_its_later_stores_size_prints_empty() {
     let source = decompile(TABLE_SHAPE);
-    // Luau sizes `local t = {}` from the stores after it: no `nil` items.
     assert!(source.contains("local function collect(p, p2, p3) -- 2 equivalent calls inferred from this helper\n\tlocal v = {}\n"), "{source}");
     assert!(source.contains("local function fill(p) -- 1 equivalent call inferred from this helper\n\tlocal v3 = {}\n"), "{source}");
     assert!(source.contains("local function shuffled(p) -- 1 equivalent call inferred from this helper\n\tlocal v4 = {}\n\tv4[2] = p\n"), "{source}");
@@ -87,7 +81,6 @@ fn a_table_its_later_stores_size_prints_empty() {
 #[test]
 fn fields_the_stores_size_stay_stores_without_nil_padding() {
     let source = decompile(FIELDS_SIZED_BY_STORES);
-    // Luau sizes `local v = {}` from all the field stores after it.
     assert!(source.starts_with("local v = {}\nv.DisplayName = \"Premium\"\n"), "{source}");
     assert!(!source.contains("] = nil,"), "{source}");
 }
@@ -95,8 +88,6 @@ fn fields_the_stores_size_stay_stores_without_nil_padding() {
 #[test]
 fn copies_folded_for_constant_arguments_are_calls_again() {
     let source = decompile(FOLDED_ARGUMENTS);
-    // Dropped arms, folded arithmetic and comparisons, stores folded into
-    // the constructor, and spread arms: each copy is its call.
     for call in ["local v = collect(1, nil, 3) -- inferred equivalent call",
         "local v2 = collect(\"x\", \"y\", \"z\") -- inferred equivalent call",
         "local v3 = fill(3) -- inferred equivalent call",
@@ -109,9 +100,6 @@ fn copies_folded_for_constant_arguments_are_calls_again() {
 #[test]
 fn stored_results_reference_captures_and_folded_flags_are_calls_again() {
     let source = decompile(STORED_AND_FOLDED);
-    // The argument's closure writes the caller's local it captures by
-    // reference; `update(false)` folded to `if v then ... end`; results go
-    // into locals the caller has, or into one nothing reads after.
     for call in ["\ttrack({ -- inferred equivalent call\n",
         "\t\t\tupdate(false) -- inferred equivalent call\n",
         "\tv2, v3 = basis(-i, i + 1) -- inferred equivalent call\n",
@@ -124,7 +112,6 @@ fn stored_results_reference_captures_and_folded_flags_are_calls_again() {
 #[test]
 fn only_the_copy_line_info_shows_becomes_a_call() {
     let source = decompile(WRITTEN_OUT_BESIDE_COPY);
-    // The copy keeps `lerp`'s lines; the same arithmetic written out does not.
     assert!(source.contains("\t\twavelength = lerp(wavelength, data.EndWavelength, p) -- inferred equivalent call\n"), "{source}");
     assert!(source.contains("((data.Amplitude or 0) - startAmplitude) * p) * p2\n"), "{source}");
 }
@@ -132,16 +119,12 @@ fn only_the_copy_line_info_shows_becomes_a_call() {
 #[test]
 fn a_select_returning_a_call_is_a_call_where_one_value_is_taken() {
     let source = decompile(SELECT_IN_EXPRESSION);
-    // `not c and 1 or part:GetScale()` is the copy of `if c then return
-    // part:GetScale() end return 1` taking one value.
     assert!(source.contains("\tlocal v2 = speed / getScale() -- inferred equivalent call\n"), "{source}");
 }
 
 #[test]
 fn returned_locals_sharing_the_result_are_a_call() {
     let source = decompile(RETURNED_LOCALS);
-    // `local cached = ...; return cached` / `return found`, each computed in
-    // the result's register by the copy.
     for call in ["function torsoOf(player)
 	local humanoid = findHumanoid(player) -- inferred equivalent call
 ",
@@ -156,8 +139,6 @@ fn returned_locals_sharing_the_result_are_a_call() {
 
 #[test]
 fn line_info_shows_copies_of_one_line_helpers() {
-    // A copy making the helper's inner closure on its one line is the
-    // helper's; a one-line helper copied right below its definition is too.
     let closure = decompile(CLOSURE_ON_ONE_LINE);
     assert!(closure.contains("local function setScale(p, scale) -- 2 equivalent calls inferred from this helper
 "), "{closure}");
@@ -168,7 +149,6 @@ fn line_info_shows_copies_of_one_line_helpers() {
 #[test]
 fn a_call_tail_stays_one_return_after_the_if() {
     let source = decompile(CALL_TAIL);
-    // The shared tail is not duplicated into a guard.
     assert_eq!(source.matches("return self.Hooks:After(self) or self.Response").count(), 1, "{source}");
     assert!(source.contains("	if self.Response == nil then
 "), "{source}");
@@ -179,7 +159,6 @@ fn a_call_tail_stays_one_return_after_the_if() {
 #[test]
 fn a_default_folded_for_a_constant_or_a_left_out_argument_is_a_call() {
     let source = decompile(DEFAULT_ARGUMENT);
-    // `(radius or 8) * 2` folded to `12` and to `16`.
     for call in ["\nnewCorner(frame, 6) -- inferred equivalent call\n", "\nnewCorner(frame) -- inferred equivalent call\n",
         "\nlocal corner = newCorner(frame, 3) -- inferred equivalent call\n"]
     {
@@ -193,15 +172,12 @@ fn a_store_folded_into_the_argument_constructor_is_a_call() {
     for call in ["\npushSet(\"Honey\", { -- inferred equivalent call\n", "\npushSet(\"Quest\", { -- inferred equivalent call\n"] {
         assert!(source.contains(call), "{call}\n{source}");
     }
-    // The constructor no call took keeps its entries; the store after it stays.
     assert!(source.contains("local plain = { moving = false }\nplain.Name = \"plain\"\n"), "{source}");
 }
 
 #[test]
 fn a_select_a_left_out_flag_folded_is_a_call() {
     let source = decompile(SELECT_FOLDED_FOR_TRUTH);
-    // `failed and rgb(...) or rgb(...)` kept as its second arm: a setter's
-    // flag, passed `false` as an inferred one is.
     assert!(source.contains("\t\tsetStatus(\"ok\", false) -- inferred equivalent call\n"), "{source}");
     assert!(source.contains("\t\tsetStatus(\"bad\", true) -- inferred equivalent call\n"), "{source}");
 }
@@ -220,30 +196,23 @@ fn a_helper_returning_a_parameter_it_writes_is_a_call() {
 #[test]
 fn a_select_on_parameters_is_a_call_where_its_arguments_are_truthy() {
     let source = decompile(SELECT_TRUTHY_ARGUMENTS);
-    // `v < 0 and 0 or v > 1 and 1 or v` is `clamp(v, 0, 1)`; after a
-    // prefix the select folds into the store using it.
     for call in ["return clamp(value or 1, 0, 1) * 2 -- inferred equivalent call\n",
         "return 1 - clamp(value or 0, 0, 1) -- inferred equivalent call\n",
         "Spin = clampUnit(p.Spin, 0, 2, 0.5) -- inferred equivalent call\n"]
     {
         assert!(source.contains(call), "{call}\n{source}");
     }
-    // Line info shows no copy of `clamp` in `clampUnit`: its own bounds
-    // checks stay as written.
     assert!(source.contains("local function clamp(value, low, high) -- 2 equivalent calls"), "{source}");
 }
 
 #[test]
 fn a_function_literal_writing_captured_parameters_is_its_factory_call() {
     let source = decompile(CLOSURE_FACTORY);
-    // Each copy declared a local per captured parameter; the calls end in
-    // no `nil`.
     for call in ["Cutscene = makeCutscene(\"House\") }, -- inferred equivalent call\n",
         "Cutscene = makeCutscene(\"Tree\", 2, nil, \"Pos2\"), -- inferred equivalent call\n"]
     {
         assert!(source.contains(call), "{call}\n{source}");
     }
-    // The module table is called through, not inlined: no `({ ... }).Init()`.
     assert!(source.contains("\nlocal v3 = v2.Init()\n"), "{source}");
 }
 
@@ -251,7 +220,6 @@ fn a_function_literal_writing_captured_parameters_is_its_factory_call() {
 fn an_allocation_past_nil_padding_is_spelled_table_create() {
     let source = decompile(OVER_PADDING);
     assert!(source.starts_with("local function build(p)\n\tlocal v = {}\n"), "{source}");
-    // The call Luau inlined with a constant `false` allocates and stores nothing.
     assert!(source.contains("print(#table.create(4100))"), "{source}");
 }
 
@@ -259,8 +227,6 @@ fn an_allocation_past_nil_padding_is_spelled_table_create() {
 fn flattened_do_blocks_come_back_over_the_local_limit() {
     let source = decompile(SCOPED_OVER_LIMIT);
     assert_eq!(source.matches("\ndo\n").count(), 210, "{source}");
-    // Check each declaration, capture and store in its own scope. The
-    // numbering of generated locals can change when slots are reused.
     let first = source.lines().next().unwrap();
     let base = first.strip_prefix("local ").unwrap().strip_suffix(" = tonumber(\"3\")").unwrap();
     for (i, scope) in source.split("\ndo\n").skip(1).enumerate() {
@@ -282,14 +248,12 @@ fn helpers_returning_from_a_loop_after_a_guard_are_rebuilt() {
     let source = luau_lifter::try_decompile_bytecode_with_options(
         LOOP_EXIT_HELPERS, 1, None, Default::default(),
     ).expect("loop-exit helpers decompile");
-    // Each copy stores and breaks (or clears a flag) where the helper returns.
     for line in ["print(repeated(1), repeated(2), repeated(3))", "print(tested(1), tested(2), tested(3))",
         "print(find(v, true), nil, find({}, 1))"]
     {
         assert!(source.contains(line), "{line}
 {source}");
     }
-    // The helper's loop returns where the source does, not `break` and a return after it.
     assert!(!source.contains("break"), "{source}");
 }
 
@@ -298,8 +262,6 @@ fn a_value_capture_written_only_before_any_closure_keeps_its_helper_calls() {
     let source = luau_lifter::try_decompile_bytecode_with_options(
         COPY_BEFORE_CAPTURE, 1, None, Default::default(),
     ).expect("copy written before capture decompiles");
-    // The inlined `ensure` assigns `scale` twice, both before any closure
-    // copies it: every copy holds the value `tweenTo` captured.
     assert_eq!(source.matches("tweenTo(").count(), 5, "{source}");
 }
 
@@ -308,7 +270,6 @@ fn a_site_copying_with_no_write_since_the_helper_rebuilds_its_call() {
     let source = luau_lifter::try_decompile_bytecode_with_options(
         COPY_PER_SITE, 1, None, Default::default(),
     ).expect("per-site copy proof decompiles");
-    // `cframe` is written after both closures copy it, never between them.
     assert!(source.contains("Origin = originFor("), "{source}");
 }
 
@@ -317,9 +278,6 @@ fn a_value_capture_is_not_the_current_value_after_register_reuse() {
     let source = luau_lifter::try_decompile_bytecode_with_options(
         COPY_CAPTURE, 1, None, Default::default(),
     ).expect("copied capture regression decompiles");
-    // The helper returns the creation-time snapshot: its one call is rebuilt
-    // where the source makes it. The later inlined region returns the
-    // phi-selected input and stays a select, not a second `captured()`.
     assert_eq!(source.matches("captured()").count(), 2, "{source}");
     assert!(source.contains("if p2 then v else p"), "{source}");
 }
@@ -362,7 +320,6 @@ fn merged_default_rebuilds_only_when_the_result_cell_is_unobserved() {
     let stamp = source.split("local function stamp(").nth(1).unwrap()
         .split("local function observed(").next().unwrap();
     assert_eq!(stamp.matches("adjusted(").count(), 1, "{source}");
-    // Function bodies are indented; the first unindented end closes observed.
     let observed = source.split("local function observed(").nth(1).unwrap()
         .split("\nend").next().unwrap();
     assert!(!observed.contains("adjusted("), "a captured result must stay inline:\n{source}");
@@ -388,13 +345,10 @@ fn late_loops_recover_repeat_and_keep_continue_sensitive_while() {
 #[test]
 fn nested_and_adjacent_copies_are_all_calls() {
     let source = decompile(NESTED_COPIES);
-    // Copies side by side on the helper's line, their constant arguments
-    // between them, and the last one an argument itself.
     assert!(source.contains("local v2 = vec(nextNumber(-2, 2), nextNumber(-2, 2), nextNumber(-2, 2)) -- inferred equivalent call
 "), "{source}");
     assert!(source.contains("local v3 = vec(nextNumber(-4, 4), nextNumber(-4, 4), nextNumber(-4, 4)) -- inferred equivalent call
 "), "{source}");
-    // A copy opening with copies inside it, its own first line folded away.
     assert!(source.contains("return p + v2.x + v3.z, wobble(p, 3) -- inferred equivalent call
 "), "{source}");
     assert!(source.contains("local function nextNumber(p, p2) -- 7 equivalent calls inferred from this helper
@@ -404,8 +358,6 @@ fn nested_and_adjacent_copies_are_all_calls() {
 #[test]
 fn a_returned_local_stored_at_every_leaf_is_a_value_helper() {
     let source = decompile(RETURNED_LOCAL_LEAVES);
-    // Each copy stores the helper's leaves into its result: declared, then
-    // a local the caller has, down an `and` chain.
     assert!(source.contains("	return IsFinite(data.x) and IsFinite(data.y) and IsFinite(data.z) -- inferred equivalent call
 "), "{source}");
     assert!(source.contains("local function IsFinite(value): boolean -- 3 equivalent calls inferred from this helper
@@ -417,8 +369,6 @@ fn a_returned_local_stored_at_every_leaf_is_a_value_helper() {
 #[test]
 fn copies_folding_a_type_tested_default_are_calls() {
     let source = decompile(TYPEOF_DEFAULT);
-    // The default left out (`typeof(nil)` folded), and one passed, which
-    // the copy shows where the helper returns it.
     assert!(source.contains("	Board = pickAsset(\"login\", \"board\"), -- inferred equivalent call
 "), "{source}");
     assert!(source.contains("	Missing = pickAsset(\"shop\", \"icon\"), -- inferred equivalent call
@@ -501,8 +451,6 @@ fn a_literal_argument_capturing_an_upvalue_is_passed_again() {
 #[test]
 fn twin_literal_arguments_of_copies_inlined_twice_are_calls() {
     let source = decompile(LITERAL_ARGUMENT_TWINS);
-    // Inside the handlers, and in the chunk's copies of them, which are
-    // calls of the handlers again.
     for call in ["\treturn activate(\"Shop\", function() -- inferred equivalent call\n",
         "\treturn activate(\"Pot\", function() -- inferred equivalent call\n",
         "print(onShop(), onPot(), onShop()) -- inferred equivalent call"]
@@ -529,7 +477,6 @@ fn a_tuple_literal_result_declared_further_down_goes_with_its_call() {
 fn joined_guards_and_a_negation_given_as_its_truth_are_a_call() {
     let source = decompile(GUARD_CHAIN_TRUTH_SELECT);
     assert!(source.contains("\t\t\tif not stillCurrent() then -- inferred equivalent call\n\t\t\t\treturn\n"), "{source}");
-    // Inside literals passed to `defer` and kept aside too: scanned once back.
     assert_eq!(source.matches("if not stillCurrent() then -- inferred equivalent call").count(), 4, "{source}");
 }
 
@@ -563,8 +510,6 @@ fn constant_strings_folded_into_an_interpolated_string_are_arguments() {
 #[test]
 fn a_guarded_tail_table_arguments_and_a_kept_result_are_calls() {
     let source = decompile(GUARDED_TAIL_AND_TABLES);
-    // The first argument is a generic API object. No player is implied by
-    // the word Invoke in an ordinary helper name.
     assert!(source.contains("local function invokeAction(p, p2, p3, p4)"), "{source}");
     assert!(source.contains("p.invoke(p2, p3)"), "{source}");
     for call in ["\tsetStatusWithSummary(p, p4, v2) -- inferred equivalent call\n",
@@ -766,11 +711,6 @@ fn a_guarded_argument_keeps_its_local_and_a_function_its_blank_line() {
 local function near(items, x)"), "{source}");
 }
 
-/// Luau keeps the texts of a longer `..` chain apart (`name .. " is a " ..
-/// "long text"` loads both), so they print apart. A copy concatenating the
-/// constant a variable starts with (`out = ""; out ..= m .. "\n\t"`) is still
-/// the call whose helper folds that text, and a table of constants declared
-/// with it stays in its place.
 #[test]
 fn texts_of_a_concatenation_stay_apart() {
     const TEXTS: &[u8] = include_bytes!("fixtures/concat_texts.luaubc");
@@ -782,9 +722,6 @@ fn texts_of_a_concatenation_stay_apart() {
     }
 }
 
-/// `warn("bad"); return default` ending a branch, then `return default`:
-/// two RETURNs on their own lines are two `return`s (one Luau folded from a
-/// jump has the line of the code before it).
 #[test]
 fn a_return_written_in_a_branch_stays() {
     const RETURNS: &[u8] = include_bytes!("fixtures/written_value_return.luaubc");
@@ -792,9 +729,6 @@ fn a_return_written_in_a_branch_stays() {
     assert!(source.contains("\t\twarn(\"bad\")\n\t\treturn p\n\tend\n\treturn p\n"), "{source}");
 }
 
-/// Only an unrolled loop's copies repeat one run of source lines: they roll
-/// back up into the loop, counting where the numbers count. `x(); x()` on
-/// one line repeats too, without the empty `for` and `end` lines around it.
 #[test]
 fn loops_luau_unrolled_roll_back_up() {
     const LOOPS: &[u8] = include_bytes!("fixtures/unrolled_loops.luaubc");
@@ -805,9 +739,6 @@ fn loops_luau_unrolled_roll_back_up() {
     assert_eq!(source.matches(":done()").count(), 2, "{source}");
 }
 
-/// `local v = -3; note(v); h0(x, 1, v)` where a copy of `h2` gave `v`: the
-/// call goes into `note(...)` only where nothing after reads `v` (fuzzing
-/// found `note(h2(-3))` and then a read of a local declared nowhere).
 #[test]
 fn a_result_read_after_its_statement_keeps_its_local() {
     const RESULT: &[u8] = include_bytes!("fixtures/embedded_result_read_after.luaubc");
@@ -816,8 +747,6 @@ fn a_result_read_after_its_statement_keeps_its_local() {
     assert!(source.contains(" = h2(-3) -- inferred equivalent call"), "{source}");
 }
 
-/// `h2("", bump(), nil)`: the `nil` the copy shows for the last parameter
-/// stays, as `bump()` last would give the parameter its second value.
 #[test]
 fn a_nil_after_a_call_argument_stays() {
     const LEFT_OUT: &[u8] = include_bytes!("fixtures/left_out_after_a_call.luaubc");
@@ -825,8 +754,6 @@ fn a_nil_after_a_call_argument_stays() {
     assert!(source.contains("h2(nil, bump(), nil) -- inferred equivalent call"), "{source}");
 }
 
-/// `not a.x and not b.y` computed by NOT instructions stays so: Luau
-/// compiles `not (a.x or b.y)` otherwise.
 #[test]
 fn computed_negations_stay_apart() {
     const NEGATIONS: &[u8] = include_bytes!("fixtures/computed_negations.luaubc");
@@ -834,10 +761,6 @@ fn computed_negations_stay_apart() {
     assert!(source.contains("return not p.x and not p2.y and not p3.z"), "{source}");
 }
 
-/// `local n7 = ...; local f9 = function(x) return x + n7 end; emit(f9(n7))`
-/// with every call of `f9` inlined: the rebuilt `f9(...)` keeps `n7` a
-/// local, which `f9` captures (fuzzing found `f9(1 - obj.a or 2)` and the
-/// closure reading a local declared nowhere).
 #[test]
 fn a_value_the_helper_captures_stays_a_local() {
     const CAPTURED: &[u8] = include_bytes!("fixtures/captured_argument.luaubc");

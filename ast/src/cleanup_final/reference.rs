@@ -1,11 +1,3 @@
-//! Frozen pre-visitor cleanup algorithm; test-only differential oracle.
-//! Late, low-risk cleanup shared by the final decompiler pipeline.
-//!
-//! The individual rewrites are deliberately narrow: straight-line boolean
-//! propagation never crosses captured cells or loop back-edges; dead stores are
-//! removed only when their evaluation is disposable; and module-table recovery
-//! accepts only static fields.
-
 use std::collections::VecDeque;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -24,9 +16,6 @@ pub fn cleanup_final(block: &mut Block, script_name: Option<&str>) {
     remove_dead_discards_in_tree(block, &root_upvalues);
     recover_named_module_return(block, script_name);
 }
-
-// ---------------------------------------------------------------------------
-// 5.2: straight-line boolean propagation and dead branches
 
 type ConstantState = FxHashMap<RcLocal, Literal>;
 
@@ -220,8 +209,6 @@ fn refine_guard(condition: &RValue, taken: bool, captured: &FxHashSet<RcLocal>, 
                     _ => None,
                 };
                 if let Some((local, literal)) = pair {
-                    // Equality with a primitive literal excludes __eq. Numeric
-                    // zero is deliberately absent: +0 == -0 loses the sign bit.
                     let exact = match literal {
                         Literal::Nil | Literal::Boolean(_) => true,
                         Literal::String(bytes) => bytes.len() <= 1024,
@@ -233,7 +220,7 @@ fn refine_guard(condition: &RValue, taken: bool, captured: &FxHashSet<RcLocal>, 
                 }
             }
         }
-        _ => {} // Truthiness, type hints and calls named type/typeof prove no exact value.
+        _ => {}
     }
 }
 
@@ -323,9 +310,6 @@ fn function_has_goto(block: &Block) -> bool {
     })
 }
 
-// ---------------------------------------------------------------------------
-// 5.3 / 5.4: unused stores and redundant aliases
-
 fn remove_dead_discards_in_tree(block: &mut Block, function_upvalues: &FxHashSet<RcLocal>) {
     for (function, upvalues) in closure_functions(block) {
         remove_dead_discards_in_tree(&mut function.lock().body, &upvalues);
@@ -386,9 +370,6 @@ fn record_direct_closure_captures(
             };
             usage.entry(local.clone()).or_default().captured = true;
         }
-        // The child body is a different function. Its own cleanup invocation
-        // accounts for its locals; parent bindings are already represented by
-        // the closure's explicit upvalue list above.
         return;
     }
     for child in value.rvalues() {
@@ -561,9 +542,6 @@ fn dead_store_is_unused(
     usage.get(&candidate.destination).is_none_or(|local_usage| {
         local_usage.reads == 0
             && !local_usage.captured
-            // A prefix declaration owns the lexical binding for later writes.
-            // Keep it until those writes have themselves disappeared; otherwise
-            // `local v; v, x = call()` would silently turn `v` into a global.
             && (!candidate.prefix || local_usage.writes == 1)
     })
 }
@@ -615,14 +593,6 @@ fn remove_marked_statements(
 }
 
 fn disposable_unused_value(value: &RValue) -> bool {
-    // Keep recovered helper definitions and named tables even when all of their
-    // optimized call sites disappeared; they are valuable source structure and
-    // are not the scalar/lookup junk this cleanup targets.
-    // Use the bounded effect summary of the emitted expression. In particular,
-    // comparisons with primitive literals cannot dispatch __eq, but math.pi,
-    // non-finite constants and vector literals can emit environment lookups.
-    // Reading a captured value is disposable here: this deletes an unused
-    // evaluation in place, never moves it across a callback.
     let summary = crate::effects::summarize(value, &|_| true);
     !summary.exhausted && summary.effects.is_total_pure() && !contains_structural_definition(value)
 }
@@ -634,9 +604,6 @@ fn contains_structural_definition(value: &RValue) -> bool {
             .into_iter()
             .any(contains_structural_definition)
 }
-
-// ---------------------------------------------------------------------------
-// 5.9: a void return inside a function-tail loop is a break
 
 fn rewrite_tail_loop_returns_in_tree(block: &mut Block) {
     for (function, _) in closure_functions(block) {
@@ -683,7 +650,6 @@ fn replace_void_returns_with_break(block: &mut Block) {
                 replace_void_returns_with_break(&mut node.then_block.lock());
                 replace_void_returns_with_break(&mut node.else_block.lock());
             }
-            // A break inside a nested loop would target the wrong loop.
             Statement::While(_)
             | Statement::Repeat(_)
             | Statement::NumericFor(_)
@@ -692,9 +658,6 @@ fn replace_void_returns_with_break(block: &mut Block) {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// 5.7: preserve a named module table when it owns several functions
 
 fn recover_named_module_return(block: &mut Block, script_name: Option<&str>) {
     if count_declared_locals(block) >= MAX_ACTIVE_LOCALS {

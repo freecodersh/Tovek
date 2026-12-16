@@ -1,11 +1,3 @@
-//! Shared readability budget for expression-collapsing passes.
-//!
-//! A raw node count underestimates boolean tangles: mixed `and`/`or` trees and
-//! comparisons embedded in short-circuit logic are substantially harder to
-//! scan than arithmetic of the same size.  Keep the metric structural (and
-//! therefore allocation-free) instead of rendering an expression just to
-//! measure its text.
-
 use crate::{BinaryOperation, RValue, Select, Traverse};
 
 /// Largest scalar expression a collapse pass may manufacture.
@@ -144,8 +136,6 @@ mod tests {
             global("fallback"),
         );
 
-        // Seven nodes + two for the and/or transition + three for the nested
-        // comparison.
         assert_eq!(expression_cost(&expression), 12);
         assert!(expression_cost(&expression) < MAX_COLLAPSED_EXPRESSION_COST);
     }

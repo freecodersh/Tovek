@@ -1,26 +1,5 @@
-//! Friendly spellings for constants the compiler folded out of a library
-//! (opt-in: `--assume-standard-libraries`).
-//!
-//! At `-O2` the Luau compiler turns `math.pi` and `math.huge` into number
-//! constants, and with Roblox's vector options `Vector3.new(1, 2, 3)` into a
-//! vector constant. It does so only while the script never writes that global
-//! and never calls `getfenv`/`setfenv`. When the bytecode shows the same holds
-//! for the whole chunk, the library spelling compiles back to the identical
-//! constant under the compiler's own assumption, so it replaces the raw value.
-//! The spelling still reads the environment when it runs, which another
-//! script can replace (`getfenv(f).math = ...`), so the exact default keeps
-//! the literal:
-//!
-//! ```lua
-//! local angle = 3.141592653589793 * t     -->  local angle = math.pi * t
-//! part.Size = createVector(4, 1, 2)       -->  part.Size = Vector3.new(4, 1, 2)
-//! ```
-//!
-//! Otherwise the exact literal (`1e999`, `vector.create`) stays.
-
 use crate::{Block, Call, Global, Index, LValue, Literal, LocalRw, RValue, Statement, Traverse, Unary, UnaryOperation};
 
-/// Libraries whose folded constants may be spelled through the library.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Libraries {
     /// `math.pi` and `math.huge`.
@@ -73,8 +52,6 @@ fn spelled(literal: &Literal, libraries: Libraries) -> Option<RValue> {
             };
             Some(if number.is_sign_negative() { negate(magnitude) } else { magnitude })
         }
-        // A single-precision component is written in its shortest decimal
-        // form, which the compiler narrows back to the same float.
         Literal::Vector(x, y, z) if libraries.vector3 => {
             let wide = [x, y, z].map(|c| if c.is_finite() { c.to_string().parse().unwrap_or(f64::from(c)) } else { f64::from(c) });
             Some(signed_vector3(wide, libraries))
@@ -92,9 +69,6 @@ pub fn spell_vector3_constants(body: &mut Block) {
     rewrite_block(body, Libraries { math: false, vector3: true });
 }
 
-/// `Vector3.new(x, y, z)`, or `-Vector3.new(-x, -y, -z)` when every component
-/// is negative or `-0` and one is `-0` (negation flips each sign bit, so the
-/// folded constant is the same bit for bit).
 fn signed_vector3(components: [f64; 3], libraries: Libraries) -> RValue {
     let component = |c: f64| spelled(&Literal::Number(c), libraries).unwrap_or_else(|| Literal::Number(c).into());
     let negated = components.iter().all(|c| c.is_sign_negative() && !c.is_nan())

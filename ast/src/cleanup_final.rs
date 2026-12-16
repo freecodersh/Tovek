@@ -1,10 +1,3 @@
-//! Late, low-risk cleanup shared by the final decompiler pipeline.
-//!
-//! The individual rewrites are deliberately narrow: straight-line boolean
-//! propagation never crosses captured cells or loop back-edges; dead stores are
-//! removed only when their evaluation is disposable; and module-table recovery
-//! accepts only static fields.
-
 use std::collections::VecDeque;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -24,13 +17,9 @@ pub fn cleanup_final(block: &mut Block, script_name: Option<&str>) {
     recover_named_module_return(block, script_name);
 }
 
-// ---------------------------------------------------------------------------
-// 5.2: straight-line boolean propagation and dead branches
-
 type ConstantState = FxHashMap<RcLocal, Literal>;
 
 fn simplify_constants_in_tree(block: &mut Block) {
-    // Where a function is created in two places, each makes its own facts.
     let shared = !crate::functions::unshared(block);
     let tracked = crate::functions::marked(block, |body|
         constant_opportunities(body) == Some(true) && (shared || tracks_constants(body)));
@@ -52,11 +41,8 @@ fn simplify_constants_in_tree(block: &mut Block) {
     });
 }
 
-/// Whether some statement may tell a local's value. Without one the state
-/// stays empty, and which locals are captured is never asked.
 fn tracks_constants(block: &Block) -> bool {
     use crate::BinaryOperation as Op;
-    // What `reduce` may leave a local or a literal.
     fn atom(value: &RValue) -> bool {
         matches!(value, RValue::Local(_) | RValue::Literal(_) | RValue::Unary(_) | RValue::Binary(_) | RValue::IfExpression(_))
     }
@@ -73,8 +59,6 @@ fn tracks_constants(block: &Block) -> bool {
     })
 }
 
-/// A second read of the same binding, with no intervening statements, tests
-/// exactly the same truthiness. The value itself need not be a boolean.
 fn discard_repeated_tests(node: &mut crate::If) -> bool {
     let RValue::Local(first) = &node.condition else { return false };
     let mut changed = false;
@@ -274,8 +258,6 @@ fn refine_guard(condition: &RValue, taken: bool, captured: &FxHashSet<RcLocal>, 
                     _ => None,
                 };
                 if let Some((local, literal)) = pair {
-                    // Equality with a primitive literal excludes __eq. Numeric
-                    // zero is deliberately absent: +0 == -0 loses the sign bit.
                     let exact = match literal {
                         Literal::Nil | Literal::Boolean(_) => true,
                         Literal::String(bytes) => bytes.len() <= 1024,
@@ -287,7 +269,7 @@ fn refine_guard(condition: &RValue, taken: bool, captured: &FxHashSet<RcLocal>, 
                 }
             }
         }
-        _ => {} // Truthiness, type hints and calls named type/typeof prove no exact value.
+        _ => {}
     }
 }
 
@@ -363,10 +345,6 @@ fn collect_block_writes(block: &Block, written: &mut FxHashSet<RcLocal>) {
     }
 }
 
-// None preserves the old goto/label bailout. Some(false) proves that an
-// initially empty state stays empty and no If condition is independently
-// reduced. This adds flags to the existing structured-block scan, without
-// walking expressions or entering closure bodies.
 fn constant_opportunities(block: &Block) -> Option<bool> {
     let mut opportunity = false;
     for statement in &block.0 {
@@ -378,8 +356,6 @@ fn constant_opportunities(block: &Block) -> Option<bool> {
                     && matches!(assign.right.as_slice(), [RValue::Literal(Literal::Boolean(_))]);
             }
             Statement::If(node) => {
-                // Keep scanning both arms even when an opportunity is known:
-                // a goto anywhere disables propagation for this function.
                 constant_opportunities(&node.then_block.lock())?;
                 constant_opportunities(&node.else_block.lock())?;
                 opportunity = true;
@@ -394,24 +370,17 @@ fn constant_opportunities(block: &Block) -> Option<bool> {
     Some(opportunity)
 }
 
-// ---------------------------------------------------------------------------
-// 5.3 / 5.4: unused stores and redundant aliases
-
 fn upvalue_locals(upvalues: &[crate::Upvalue]) -> FxHashSet<RcLocal> {
     upvalues.iter().map(|upvalue| match upvalue {
         crate::Upvalue::Copy(local) | crate::Upvalue::Ref(local) => local.clone(),
     }).collect()
 }
 
-/// Whether some store looks dead in this function alone: the first one removed
-/// does, and an upvalue's store is refused later. A closure reads the locals
-/// it captures.
 fn holds_dead_discard(block: &Block) -> bool {
     fn store(statement: &Statement) -> Option<&RcLocal> {
         let Statement::Assign(assign) = statement else { return None };
         match (assign.left.as_slice(), assign.right.as_slice()) {
             ([LValue::Local(local)], []) => Some(local),
-            // Not disposable, whatever is in it.
             (_, [RValue::Call(_) | RValue::MethodCall(_) | RValue::Index(_) | RValue::Global(_) | RValue::Closure(_)
                 | RValue::Table(_) | RValue::Select(crate::Select::Call(_) | crate::Select::MethodCall(_))]) => None,
             ([LValue::Local(local)], [_]) => Some(local),
@@ -490,9 +459,6 @@ fn record_direct_closure_captures(
             };
             usage.entry(local.clone()).or_default().captured = true;
         }
-        // The child body is a different function. Its own cleanup invocation
-        // accounts for its locals; parent bindings are already represented by
-        // the closure's explicit upvalue list above.
         return;
     }
     value.visit_rvalues(&mut |child| {
@@ -671,9 +637,6 @@ fn dead_store_is_unused(
     usage.get(&candidate.destination).is_none_or(|local_usage| {
         local_usage.reads == 0
             && !local_usage.captured
-            // A prefix declaration owns the lexical binding for later writes.
-            // Keep it until those writes have themselves disappeared; otherwise
-            // `local v; v, x = call()` would silently turn `v` into a global.
             && (!candidate.prefix || local_usage.writes == 1)
     })
 }
@@ -725,14 +688,6 @@ fn remove_marked_statements(
 }
 
 fn disposable_unused_value(value: &RValue) -> bool {
-    // Keep recovered helper definitions and named tables even when all of their
-    // optimized call sites disappeared; they are valuable source structure and
-    // are not the scalar/lookup junk this cleanup targets.
-    // Use the bounded effect summary of the emitted expression. In particular,
-    // comparisons with primitive literals cannot dispatch __eq, but math.pi,
-    // non-finite constants and vector literals can emit environment lookups.
-    // Reading a captured value is disposable here: this deletes an unused
-    // evaluation in place, never moves it across a callback.
     let summary = crate::effects::summarize(value, &|_| true);
     !summary.exhausted && summary.effects.is_total_pure() && !contains_structural_definition(value)
 }
@@ -741,9 +696,6 @@ fn contains_structural_definition(value: &RValue) -> bool {
     matches!(value, RValue::Closure(_) | RValue::Table(_))
         || !value.visit_rvalues(&mut |child| !contains_structural_definition(child))
 }
-
-// ---------------------------------------------------------------------------
-// 5.9: a void return inside a function-tail loop is a break
 
 fn rewrite_tail_loop_returns(block: &mut Block) {
     let mut runtime = (0..block.0.len()).rev()
@@ -772,8 +724,6 @@ fn rewrite_tail_loop_returns(block: &mut Block) {
 }
 
 fn replace_void_returns_with_break(block: &mut Block) {
-    // A jump out of the loop alone in its arm would be the condition's own:
-    // the RETURN there is a `return` of the source.
     if let [Statement::Return(only)] = block.0.as_slice() && only.site.address != 0 {
         return;
     }
@@ -787,7 +737,6 @@ fn replace_void_returns_with_break(block: &mut Block) {
                 replace_void_returns_with_break(&mut node.then_block.lock());
                 replace_void_returns_with_break(&mut node.else_block.lock());
             }
-            // A break inside a nested loop would target the wrong loop.
             Statement::While(_)
             | Statement::Repeat(_)
             | Statement::NumericFor(_)
@@ -796,9 +745,6 @@ fn replace_void_returns_with_break(block: &mut Block) {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// 5.7: preserve a named module table when it owns several functions
 
 fn recover_named_module_return(block: &mut Block, script_name: Option<&str>) {
     if count_declared_locals(block) >= MAX_ACTIVE_LOCALS {
@@ -882,8 +828,6 @@ fn count_declared_locals(block: &Block) -> usize {
             direct
                 + match statement {
                     Statement::If(node) => {
-                        // Both arms can share a Block after an AST clone.
-                        // Release the first lock before acquiring the second.
                         let then_count = count_declared_locals(&node.then_block.lock());
                         let else_count = count_declared_locals(&node.else_block.lock());
                         then_count + else_count
@@ -1167,7 +1111,6 @@ mod tests {
             assert_eq!(!block.is_empty(), kept, "{before}");
             if kept { assert_eq!(block.to_string(), before); }
         }
-        // Exhausted summaries never grant permission to discard.
         let wide = Table::new(vec![(None, boolean(true)); 8193]);
         assert!(!super::disposable_unused_value(&wide.into()));
     }

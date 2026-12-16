@@ -1,16 +1,3 @@
-//! Complex return guards stay statements; short atomic arms may use if-expressions.
-//!
-//! The accompanying source was compiled with Luau c2ec0d4:
-//! `luau-compile --binary -O2 -g0 --fflags=false return_guard.luau`.
-//! Once the FASTCALL argument fold left nothing between the guard and the
-//! final `return`, SSA structuring fused the two RETURNs into
-//! `return v <= p2 and 1 or 1 + math.clamp(...)` (SkyGarden
-//! `PlantReplicator` `calculateScaleFactor`), and guards returning `true`
-//! then `false` into `return c and true or false` (SkyGarden
-//! `ItemDropFXClient`). `return c and a or b` compiles to a single RETURN,
-//! so complex guards retain their source-shaped statements. V2.7 permits the
-//! two atomic boolean arms as an if-expression, which still coerces the result.
-
 const BYTECODE: &[u8] = include_bytes!("fixtures/return_guard.luaubc");
 
 fn decompile() -> String {

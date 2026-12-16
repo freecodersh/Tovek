@@ -36,8 +36,6 @@ mod lifter;
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
-// See luau-lifter: the lifter is allocator-bound, mimalloc's per-thread
-// free-lists replace the slow Windows system allocator. Gated off under dhat.
 #[cfg(not(feature = "dhat-heap"))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -70,7 +68,6 @@ fn main() -> anyhow::Result<()> {
     let res = decompile(&chunk.function, true)?;
     let duration = start.elapsed();
 
-    // TODO: use BufWriter?
     let mut out = File::create(path.with_extension("dec.51.lua").file_name().unwrap())?;
     writeln!(out, "-- decompiled by Sentinel (took {:?})", duration)?;
     writeln!(out, "{}", res)?;
@@ -91,8 +88,6 @@ fn decompile(prototype: &lua51_deserializer::Function<'_>, parallel: bool) -> an
     const ID_STRIDE: u64 = 1 << 40;
     type Lifted = (Arc<Mutex<ast::Function>>, cfg::function::Function, Vec<ast::RcLocal>);
     let process = |(index, (ast_function, mut function, upvalues_in)): (usize, Lifted)| {
-            // Same deterministic disjoint ranges as the Luau pipeline. Rayon
-            // workers can execute functions in any order without sharing IDs.
             ast::set_local_id_base(id_base + index as u64 * ID_STRIDE);
             let (_, local_to_group, upvalue_in_groups, upvalue_passed_groups) =
                 cfg::ssa::construct(&mut function, &upvalues_in);
@@ -105,13 +100,6 @@ fn decompile(prototype: &lua51_deserializer::Function<'_>, parallel: bool) -> an
                 )
                 .flat_map(|(i, g)| g.into_iter().map(move |u| (u, i.clone())))
                 .collect::<IndexMap<_, _>>();
-            // TODO: REFACTOR: some way to write a macro that states
-            // if cfg::ssa::inline results in change then structure_jumps, structure_compound_conditionals,
-            // structure_for_loops and remove_unnecessary_params must run again.
-            // if structure_compound_conditionals results in change then dominators and post dominators
-            // must be recalculated.
-            // etc.
-            // the macro could also maybe generate an optimal ordering?
             let mut changed = true;
             let mut dominator_cache = None;
             while changed {
@@ -124,14 +112,10 @@ fn decompile(prototype: &lua51_deserializer::Function<'_>, parallel: bool) -> an
 
                 let conditionals_changed = structure_conditionals(&mut function, &|local| upvalue_to_group.contains_key(local));
                 if topology_changed || conditionals_changed { dominator_cache = None; }
-                // SELF stays `t.m(t, ...)`: Luau's `t:m(...)` looks the method
-                // up after the arguments run, and through a userdata's
-                // `__namecall`, neither of which Lua 5.1 does.
                 if conditionals_changed {
                     changed = true;
                 }
                 let mut local_map = FxHashMap::default();
-                // TODO: loop until returns false?
                 if ssa::construct::remove_unnecessary_params(&mut function, &mut local_map, None, None) {
                     changed = true;
                 }
@@ -159,7 +143,6 @@ fn decompile(prototype: &lua51_deserializer::Function<'_>, parallel: bool) -> an
             flatten_guards(&mut lifted);
             let block = Arc::new(lifted.into());
             LocalDeclarer::default().declare_locals(
-                // TODO: why does block.clone() not work?
                 Arc::clone(&block),
                 upvalues_in.iter().chain(&params),
             );
@@ -173,8 +156,6 @@ fn decompile(prototype: &lua51_deserializer::Function<'_>, parallel: bool) -> an
             }
             Ok((ByAddress(ast_function), upvalues_in))
         };
-    // Collect in input order before resolving errors, so the first failed
-    // function is deterministic as well as every successful function's IDs.
     let results = if parallel && lifted.len() > 1 {
         lifted.into_par_iter().enumerate().map(process).collect::<Vec<_>>()
     } else {
@@ -205,7 +186,7 @@ mod scheduling_tests {
         bytes.extend(7f64.to_le_bytes());
         bytes.extend((children.len() as u32).to_le_bytes());
         for child in children { bytes.extend(child); }
-        bytes.extend([0; 12]); // line positions, debug locals and upvalue names
+        bytes.extend([0; 12]);
         bytes
     }
 
@@ -213,7 +194,6 @@ mod scheduling_tests {
         if depth == 0 {
             prototype(vec![4, 30 | (2 << 23)], vec![], 1, 1)
         } else {
-            // CLOSURE r0 child0; capture parent's UPVAL0; RETURN r0.
             prototype(vec![36, 4, 30 | (2 << 23)], vec![captured_child(depth - 1)], 1, 1)
         }
     }
@@ -221,13 +201,13 @@ mod scheduling_tests {
     #[test]
     fn closure_capture_source_is_identical_in_serial_and_one_or_four_threads() {
         for depth in [0, 2, 6] {
-            let mut words = vec![1]; // LOADK r0 7
+            let mut words = vec![1];
             let mut children = Vec::new();
             for index in 0..5 {
-                words.extend([36 | ((index + 1) << 6) | (index << 14), 0]); // capture r0
+                words.extend([36 | ((index + 1) << 6) | (index << 14), 0]);
                 children.push(captured_child(depth));
             }
-            words.push(30 | (1 << 6) | (6 << 23)); // return the five closures
+            words.push(30 | (1 << 6) | (6 << 23));
             let bytes = prototype(words, children, 0, 6);
             let (rest, prototype) = lua51_deserializer::Function::parse(&bytes).unwrap();
             assert!(rest.is_empty());

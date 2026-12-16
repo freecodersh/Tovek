@@ -1,8 +1,3 @@
-//! Names open-source Luau gives to locals used a certain way, for locals no
-//! rule names. `learned_names.tsv` lists what a local does (`p fn lerp 1`:
-//! the second parameter of a function `lerp`), the name most repositories
-//! give such a local, and the percentage of them, smoothed. Only names five
-//! or more repositories agree on are listed; a name is a guess, never a fact.
 use std::{borrow::Cow, sync::OnceLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -15,7 +10,6 @@ pub(crate) const WEAK: [&str; 13] = ["callback", "data", "flag", "instance", "it
 
 const TABLE: &str = include_str!("learned_names.tsv");
 
-/// By the hash of a table line's use: the name and its percentage.
 fn table() -> &'static FxHashMap<u64, (&'static str, u8)> {
     static TABLE_BY_USE: OnceLock<FxHashMap<u64, (&'static str, u8)>> = OnceLock::new();
     TABLE_BY_USE.get_or_init(|| TABLE.lines().filter_map(|line| {
@@ -31,7 +25,6 @@ fn step(hash: u64, byte: u8) -> u64 {
     (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
 }
 
-/// A piece of a use, as the table spells it.
 trait Piece {
     fn hash(&self, hash: u64) -> u64;
 }
@@ -48,7 +41,6 @@ impl Piece for usize {
     }
 }
 
-/// `index/count`.
 impl Piece for (usize, usize) {
     fn hash(&self, hash: u64) -> u64 {
         self.1.hash("/".hash(self.0.hash(hash)))
@@ -68,7 +60,6 @@ fn local_name(local: &RcLocal) -> Option<String> {
     Some(data.namer_stem().map_or(name, |(stem, _)| stem).to_owned())
 }
 
-/// The last name of an expression, and the one before it.
 fn path(value: &RValue) -> Option<(Option<String>, String)> {
     match value {
         RValue::Local(local) => Some((None, local_name(local)?)),
@@ -83,7 +74,6 @@ fn path(value: &RValue) -> Option<(Option<String>, String)> {
     }
 }
 
-/// `getPlayerData` -> get, Player, Data.
 fn words(name: &str) -> impl Iterator<Item = &str> {
     let mut rest = name;
     std::iter::from_fn(move || {
@@ -110,8 +100,6 @@ pub(crate) fn names(block: &Block, wanted: FxHashMap<u64, char>) -> FxHashMap<u6
 
 struct Names {
     table: &'static FxHashMap<u64, (&'static str, u8)>,
-    /// What each local is: a parameter, a local, an iteration variable; in
-    /// upper case where a weak name stands.
     wanted: FxHashMap<u64, char>,
     found: FxHashMap<u64, (u8, &'static str)>,
     seen: FxHashSet<usize>,
@@ -127,14 +115,12 @@ impl Names {
         }
         if let Some(&(name, percentage)) = self.table.get(&hash) {
             let best = self.found.entry(id).or_insert((percentage, name));
-            // Equal evidence: whichever comes first in the alphabet.
             if (percentage, std::cmp::Reverse(name)) > (best.0, std::cmp::Reverse(best.1)) {
                 *best = (percentage, name);
             }
         }
     }
 
-    /// How `local` is bound; `with`: `=` for a later store, `#n` for a result's position.
     fn bound(&mut self, local: &RcLocal, value: &RValue, with: &str) {
         match value {
             RValue::Call(call) | RValue::Select(Select::Call(call)) => {
@@ -158,7 +144,6 @@ impl Names {
         }
     }
 
-    /// `binder`: the name the function is stored under; `contexts`: the call it is an argument of.
     fn closure(&mut self, closure: &Closure, binder: Option<&str>, contexts: &[(&str, String)]) {
         if !self.seen.insert(triomphe::Arc::as_ptr(&closure.function.0).addr()) { return; }
         let function = closure.function.lock();
@@ -201,7 +186,6 @@ impl Names {
         }
     }
 
-    /// Whether the callee names something of an argument.
     fn names_argument(&self, arguments: &[RValue]) -> bool {
         arguments.iter().any(|argument| match argument {
             RValue::Local(local) => self.wanted.contains_key(&local.stable_id()),
@@ -373,7 +357,6 @@ mod tests {
         let wanted = |what: [char; 2]| parameters.iter().map(RcLocal::stable_id).zip(what).collect::<FxHashMap<_, _>>();
         let found = names(&block, wanted(['p', 'P']));
         assert_eq!(found.get(&parameters[0].stable_id()), Some(&"className"));
-        // Only names known to say little are replaced, and by lines of their own.
         assert_eq!(found.get(&parameters[1].stable_id()), None);
         assert_eq!(words("getPlayer_data").collect::<Vec<_>>(), ["get", "Player", "data"]);
     }

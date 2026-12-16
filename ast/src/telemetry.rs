@@ -1,6 +1,3 @@
-//! Bounded, opt-in pass measurements. This module never retains AST owners.
-//! Times are nested per-thread wall durations, not CPU time or cross-worker
-//! exclusive time. Instrumented runs must not be used as speed benchmarks.
 #[cfg(feature = "phase-allocation-trace")]
 pub mod allocation;
 use std::{
@@ -244,8 +241,6 @@ impl State {
         let (allocation_inclusive, allocation_exclusive) = {
             let mut inclusive = allocation_end.difference(frame.allocation_start);
             inclusive.incomplete |= misnested;
-            // Live descendants now cross a removed parent. Their deltas still
-            // count events, but are no longer a disjoint nested attribution.
             if misnested {
                 for descendant in &mut self.stack[index..] {
                     descendant.allocation_start.incomplete = true;
@@ -315,7 +310,6 @@ impl Span {
         #[cfg(feature = "phase-allocation-trace")]
         let _allocations = allocation::Suppress::new();
         if let Some(completed) = self.stop() {
-            // The after-census is outside this phase's elapsed interval.
             let after = count_nodes(body, include_closures);
             report().lock().add(completed, self.before, Some(after));
         }
@@ -331,7 +325,6 @@ impl Drop for Span {
     }
 }
 
-/// Metrics belong to the innermost phase. Names are static and never input data.
 #[inline]
 pub fn count(name: &'static str, amount: u64) {
     #[cfg(feature = "phase-allocation-trace")]
@@ -505,7 +498,6 @@ mod tests {
         assert_eq!(completed.allocation_inclusive, allocation::Counts::default());
         report.add(completed, Some(nodes), Some(nodes));
         assert_eq!(allocation::snapshot(), before);
-        // Profiler data destruction is excluded by the exporting caller too.
         let _suppressed = allocation::Suppress::new();
         drop(report);
         drop(state);
@@ -544,8 +536,6 @@ mod tests {
         let _outer = Span::new("allocation-outer");
         let before = allocation::snapshot();
         {
-            // Unwinding itself allocates; exclude that runtime work here so
-            // the assertion isolates profiler restoration and bookkeeping.
             let _suppressed = allocation::Suppress::new();
             let _ = std::panic::catch_unwind(|| {
                 let _inner_context = enter(Some(context("allocation-inner")));

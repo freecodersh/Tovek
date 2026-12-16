@@ -1,38 +1,3 @@
-//! Luau's constant folding, for copies of helpers whose arguments the
-//! compiler folded (plan E2).
-//!
-//! Luau `-O2` inlines a call with a constant argument by binding the
-//! parameter to the constant and folding what the body computes from it:
-//! `frames(13)` for `local function frames(n) return n / 60 end` leaves the
-//! single constant `0.21666666666666667`, `fade(part, 0.5)` leaves `1 - k`
-//! as `0.5`. To rebuild such a call the de-inliner solves for the argument
-//! and then *proves* it: [`evaluate`] computes what the helper's code gives
-//! for that argument, exactly as the compiler folds constants
-//! (`Compiler/src/ConstantFolding.cpp` of the pinned luau-compile, release
-//! 736), and the rebuilt call stands only where that value is the site's
-//! constant bit for bit.
-//!
-//! The rules are the compiler's, minus everything that could differ when the
-//! rebuilt call runs:
-//! - numbers: `+ - * /` (IEEE double), `//` as `floor(a / b)`, `%` as
-//!   `a - floor(a / b) * b` (only where `floor(a / b) * b` is exact, so a
-//!   fused multiply-add in the VM gives the same), unary minus; `^` is
-//!   refused (`pow` may differ between the compiler's and the VM's libm);
-//! - strings: `..` of two strings up to 4096 bytes in all, `#` of a string;
-//! - `==`/`~=` as `constantsEqual` (`0 == -0`, NaN equal to nothing), `<`,
-//!   `<=`, `>`, `>=` on numbers only, `not`, `and`/`or` decided by a
-//!   constant left side, `if`-expressions decided by a constant condition;
-//! - calls only of pure local helpers ([`PureHelpers`]), which the compiler
-//!   inlines and folds the same way. A builtin call is never folded: the
-//!   compiler folds some (`math.floor(1.5)`), but the rebuilt call would
-//!   call the library at run time, which a script may have replaced.
-//!
-//! Vector literals use their recorded float precision, with componentwise
-//! arithmetic and XYZ access only. Constructors and vector library calls are
-//! never evaluated. The compiler's implicit fourth-component gate still applies.
-//! Integers (`LBC_CONSTANT_INTEGER`), tables, globals and any other
-//! expression are unknown, and so is a NaN: its payload is the hardware's.
-
 use rustc_hash::FxHashMap;
 
 use crate::{Binary, BinaryOperation, Literal, RValue, RcLocal, Select, Statement, Traverse, UnaryOperation};
@@ -40,11 +5,8 @@ use crate::{Binary, BinaryOperation, Literal, RValue, RcLocal, Select, Statement
 /// Luau's `kConstantFoldStringLimit`: the longest string `..` folds to.
 pub(crate) const STRING_LIMIT: usize = 4096;
 
-/// How deep calls of pure helpers inside one another are followed.
 const CALL_DEPTH: usize = 16;
 
-/// A constant the compiler folds: `Constant::Type_Nil`, `Type_Boolean`,
-/// `Type_Number` (never NaN here) and `Type_String`.
 #[derive(Clone, Debug)]
 pub(crate) enum Value {
     Nil,
@@ -68,7 +30,6 @@ impl Value {
         }
     }
 
-    /// A number, unless it is NaN, whose payload no rule here pins.
     fn number(value: f64) -> Option<Value> {
         (!value.is_nan()).then_some(Value::Number(value))
     }
@@ -89,7 +50,6 @@ impl Value {
         }
     }
 
-    /// `Constant::isTruthful`.
     fn truthy(&self) -> bool {
         !matches!(self, Value::Nil | Value::Boolean(false))
     }
@@ -108,7 +68,6 @@ impl Value {
     }
 }
 
-/// Luau's `constantsEqual`: what `==` folds to.
 fn constants_equal(left: &Value, right: &Value) -> Option<bool> {
     Some(match (left, right) {
         (Value::Nil, Value::Nil) => true,
@@ -123,9 +82,6 @@ fn constants_equal(left: &Value, right: &Value) -> Option<bool> {
     })
 }
 
-/// A local function whose whole body is `return V`, `V` computed from its
-/// parameters by folding rules only: a call of it with constant arguments
-/// is the constant [`evaluate`] gives, here and when the call runs.
 #[derive(Clone, Debug)]
 pub(crate) struct PureHelper {
     pub(crate) params: Vec<RcLocal>,
@@ -134,8 +90,6 @@ pub(crate) struct PureHelper {
     pub(crate) proto: Option<usize>,
 }
 
-/// The pure helpers of a module, by binder (each assigned only by its
-/// declaration).
 #[derive(Default, Debug)]
 pub(crate) struct PureHelpers(FxHashMap<RcLocal, PureHelper>);
 
@@ -165,7 +119,6 @@ impl PureHelpers {
                 PureHelper { params: function.parameters.clone(), value: value.clone(), proto: function.bytecode_proto_id },
             ));
         }
-        // A helper calling another one is pure once that one is.
         let mut pure = PureHelpers::default();
         loop {
             let before = pure.0.len();
@@ -221,8 +174,6 @@ pub(crate) fn specialization_folds(call: &crate::Call) -> bool {
     math_pow(call).is_some()
 }
 
-/// `math.pow(a, b)` as `a ^ b`, which the compiler folds alike; never with
-/// a parenthesized callee, which it neither folds nor fast-calls.
 fn math_pow(call: &crate::Call) -> Option<RValue> {
     if call.group_callee {
         return None;
@@ -256,7 +207,6 @@ fn evaluate_at(value: &RValue, env: &dyn Fn(&RcLocal) -> Option<Value>, helpers:
         RValue::Binary(binary) => {
             let left = evaluate_at(&binary.left, env, helpers, depth)?;
             match binary.operation {
-                // `la.isTruthful() ? ra : la`, whatever the right side is.
                 BinaryOperation::And if !left.truthy() => Some(left),
                 BinaryOperation::Or if left.truthy() => Some(left),
                 BinaryOperation::And | BinaryOperation::Or => evaluate_at(&binary.right, env, helpers, depth),
@@ -291,7 +241,6 @@ fn evaluate_at(value: &RValue, env: &dyn Fn(&RcLocal) -> Option<Value>, helpers:
     }
 }
 
-/// `foldUnary`.
 fn fold_unary(operation: UnaryOperation, value: &Value) -> Option<Value> {
     match (operation, value) {
         (UnaryOperation::Not, value) => Some(Value::Boolean(!value.truthy())),
@@ -302,7 +251,6 @@ fn fold_unary(operation: UnaryOperation, value: &Value) -> Option<Value> {
     }
 }
 
-/// `foldBinary`, `and`/`or` aside ([`evaluate_at`]).
 fn fold_binary(operation: BinaryOperation, left: &Value, right: &Value) -> Option<Value> {
     use BinaryOperation::*;
     match (operation, left, right) {
@@ -311,8 +259,6 @@ fn fold_binary(operation: BinaryOperation, left: &Value, right: &Value) -> Optio
         (Add | Sub | Mul, Value::Vector { components: a, double: ad }, Value::Vector { components: b, double: bd })
             if ad == bd => vector_arithmetic(operation, *a, *b, *ad),
         (Mul | Div, Value::Vector { components, double }, Value::Number(scalar)) => {
-            // In a three-component constant W=0. Luau refuses a fold whose
-            // fourth component would become NaN/inf in a four-wide VM.
             let scalar = if *double { *scalar } else { (*scalar as f32) as f64 };
             let w = if operation == Mul { 0.0 * scalar } else { 0.0 / scalar };
             if w != 0.0 { return None; }
@@ -331,9 +277,6 @@ fn fold_binary(operation: BinaryOperation, left: &Value, right: &Value) -> Optio
                 Div => Value::number(a / b),
                 IDiv => Value::number((a / b).floor()),
                 Mod => {
-                    // `a - floor(a / b) * b`: the product must be exact, or
-                    // a VM contracting it into a fused multiply-add would
-                    // round once where the compiler rounded twice.
                     let quotient = (a / b).floor();
                     let product = quotient * b;
                     (quotient.mul_add(b, -product) == 0.0).then_some(())?;
@@ -343,9 +286,6 @@ fn fold_binary(operation: BinaryOperation, left: &Value, right: &Value) -> Optio
                 LessThanOrEqual => Some(Value::Boolean(a <= b)),
                 GreaterThan => Some(Value::Boolean(a > b)),
                 GreaterThanOrEqual => Some(Value::Boolean(a >= b)),
-                // `pow` is the C library's, which may differ, but not where
-                // the result is an integer power of an integer it represents:
-                // any `pow` within an ulp gives that exactly.
                 Pow => {
                     if a.fract() != 0.0 || b.fract() != 0.0 || !(0.0..=64.0).contains(&b) {
                         return None;
@@ -425,8 +365,6 @@ pub(crate) fn solve(
     }
 }
 
-/// The value `unknown` must have for `value` to be `goal`, by exact
-/// inversion of each operation on the path to its one read.
 fn invert(
     value: &RValue,
     goal: Value,
@@ -446,8 +384,6 @@ fn invert(
             let (known, inner) = if in_left { (&binary.right, &binary.left) } else { (&binary.left, &binary.right) };
             let known = evaluate(known, env, helpers)?;
             let proposed = match (binary.operation, &known, &goal) {
-                // `p or k`: a truthy `p` is the value itself; `k` stands for
-                // a falsy one, taken as left out (`value or 8` as `8`).
                 (Or, _, _) if in_left => {
                     if goal.same(&known) {
                         Value::Nil
@@ -460,7 +396,6 @@ fn invert(
                 (Add, Value::Number(k), Value::Number(g)) => Value::Number(g - k),
                 (Sub, Value::Number(k), Value::Number(g)) => Value::Number(if in_left { g + k } else { k - g }),
                 (Mul, Value::Number(k), Value::Number(g)) if *k != 0.0 => Value::Number(g / k),
-                // A proposal only: the proof folds it back exactly.
                 (Pow, Value::Number(k), Value::Number(g)) if *g > 0.0 => {
                     Value::Number(if in_left { g.powf(1.0 / k) } else { g.ln() / k.ln() }.round())
                 }
@@ -514,9 +449,6 @@ fn invert(
     }
 }
 
-/// Numbers around `seed`, the shortest decimals first: for 1 to 17
-/// significant digits, `seed` and its four closest neighbors on each side
-/// rounded to that many. Each comes once.
 fn shortest_numbers(seed: f64) -> impl Iterator<Item = f64> {
     let mut seeds = vec![seed];
     if seed.is_finite() {
@@ -540,7 +472,6 @@ fn shortest_numbers(seed: f64) -> impl Iterator<Item = f64> {
         })
 }
 
-/// The next double after `value` up or down.
 fn step(value: f64, up: bool) -> f64 {
     if value == 0.0 {
         let smallest = f64::from_bits(1);
@@ -550,7 +481,6 @@ fn step(value: f64, up: bool) -> f64 {
     f64::from_bits(if (value > 0.0) == up { bits + 1 } else { bits - 1 })
 }
 
-/// `value` rounded to `digits` significant digits.
 fn round_digits(value: f64, digits: usize) -> f64 {
     if !value.is_finite() {
         return value;
@@ -644,7 +574,6 @@ mod tests {
         let goal = Value::of(&Literal::Vector(2.0, -0.0, 6.0)).unwrap();
         let solved = solve(&body, &goal, &argument, &|_| None, &PureHelpers::default()).unwrap();
         assert!(solved.same(&Value::of(&Literal::Vector(1.0, -0.0, 3.0)).unwrap()));
-        // Syntactic vector.create remains a mutable library lookup.
         assert!(fold(&Call::new(crate::Index::new(crate::Global::from("vector").into(), string("create")).into(),
             vec![number(1.0), number(2.0), number(3.0)]).into()).is_none());
     }
@@ -687,10 +616,6 @@ mod tests {
 
     use BinaryOperation::*;
 
-    /// Every expected value is what `luau-compile --text -O2` (release 736,
-    /// `D:/Medal/luau-tools-src/build`) loads for `print(<expression>)`:
-    /// the `LOADK`/`LOADN` constant, printed with 17 significant digits,
-    /// which round-trips.
     #[test]
     fn numbers_fold_as_luau_compile_folds_them() {
         assert_number(&binary(number(13.0), Div, number(60.0)), 0.21666666666666667);
@@ -720,12 +645,6 @@ mod tests {
         assert_number(&binary(unary(UnaryOperation::Negate, number(2.0)), Add, number(2.0)), 0.0);
     }
 
-    /// What the rules here refuse although the compiler folds it: `^`
-    /// (`2 ^ 0.5` loads 1.4142135623730951 from the compiler's `pow`), a
-    /// NaN (`0 / 0`, `0 % 0`, `1 % 0` load `nan` with the hardware's
-    /// payload), and a `%` whose `floor(a / b) * b` is inexact (`0.1 %
-    /// 0.01` loads 0, a fused multiply-add gives -3.5e-18). `1e300 % 3`
-    /// also loads 0, but there the product is exact: it folds.
     #[test]
     fn pow_nan_and_inexact_remainders_are_refused() {
         assert!(fold(&binary(number(2.0), Pow, number(0.5))).is_none());
@@ -741,10 +660,6 @@ mod tests {
         assert!(fold(&RValue::Literal(Literal::Vector(f32::NAN, 2.0, 3.0))).is_none());
     }
 
-    /// `"ab" .. "cd"` loads 'abcd'; 2048 + 2048 bytes fold, 2048 + 2049 do
-    /// not (`kConstantFoldStringLimit`), not even onto an empty string;
-    /// `"x" .. 1` and `1 .. 2` stay `CONCAT` (only strings fold); `#"hello"`
-    /// loads 5, `#""` 0; `-"2"` stays `MINUS`.
     #[test]
     fn strings_fold_within_the_compilers_limit() {
         assert_value(&binary(string("ab"), Concat, string("cd")), Value::String(b"abcd".to_vec()));
@@ -762,17 +677,11 @@ mod tests {
         assert!(fold(&unary(UnaryOperation::Negate, string("2"))).is_none());
     }
 
-    /// `0 == -0` loads true, `(0/0) == (0/0)` false and `~=` true (Luau's
-    /// `constantsEqual`); `nil == false`, `true == 1`, `"1" == 1` false;
-    /// `1 < 2`, `1 <= 1`, `2 >= 2` true, `1 > 2` false, `(0/0) < 1` false;
-    /// `"a" < "b"` stays a jump (numbers only).
     #[test]
     fn comparisons_fold_as_constants_equal_and_on_numbers_only() {
         let nan = || binary(number(0.0), Div, number(0.0));
         let negative_zero = unary(UnaryOperation::Negate, number(0.0));
         assert_value(&binary(number(0.0), Equal, negative_zero), Value::Boolean(true));
-        // The NaN itself is refused; equality with it is still decided by
-        // the rule (here on the evaluator's NaN-free values: see below).
         assert!(fold(&binary(nan(), Equal, nan())).is_none());
         assert_value(&binary(nil(), Equal, boolean(false)), Value::Boolean(false));
         assert_value(&binary(boolean(true), Equal, number(1.0)), Value::Boolean(false));
@@ -785,16 +694,10 @@ mod tests {
         assert_value(&binary(number(1.0), GreaterThan, number(2.0)), Value::Boolean(false));
         assert_value(&binary(number(2.0), GreaterThanOrEqual, number(2.0)), Value::Boolean(true));
         assert!(fold(&binary(string("a"), LessThan, string("b"))).is_none());
-        // NaN equals nothing, itself included.
         assert_eq!(constants_equal(&Value::Number(f64::NAN), &Value::Number(f64::NAN)), Some(false));
         assert_eq!(constants_equal(&Value::Number(0.0), &Value::Number(-0.0)), Some(true));
     }
 
-    /// `nil and 5` loads nil, `false and u` false, `false or "x"` 'x',
-    /// `true or u` true, `3 and 4` 4, `3 or u` 3; `true and u` and `nil or u`
-    /// fold to nothing (the result is `u`). `not nil` true, `not 0` and
-    /// `not "x"` false. `if true then 1 else 2` loads 1, `if nil then 1 else
-    /// 2` 2, `if 0 then "a" else u` 'a'.
     #[test]
     fn logic_folds_on_a_constant_left_side() {
         let unknown = || RValue::Local(RcLocal::default());
@@ -831,14 +734,11 @@ mod tests {
         let value = call(&frames, vec![number(13.0)]);
         let folded = evaluate(&value, &|_| None, &helpers).unwrap();
         assert!(folded.same(&Value::Number(0.21666666666666667)));
-        // A global's call (`math.floor(1.5)`, a library a script may have
-        // replaced) folds to nothing.
         let floor = RValue::Call(Call::new(
             RValue::Index(crate::Index::new(RValue::Global(crate::Global::new(b"math".to_vec())), string("floor"))),
             vec![number(1.5)],
         ));
         assert!(evaluate(&floor, &|_| None, &helpers).is_none());
-        // A call of an unknown local folds to nothing.
         assert!(evaluate(&call(&RcLocal::default(), vec![number(1.0)]), &|_| None, &helpers).is_none());
     }
 
@@ -856,14 +756,11 @@ mod tests {
                 other => panic!("{goal}: {other:?}"),
             }
         }
-        // `-0` is `frames(-0)`, bit for bit.
         assert!(matches!(solve_frames(-0.0), Some(Value::Number(found)) if found.to_bits() == (-0.0f64).to_bits()));
-        // Through a call: `linear(p) = { frames(p) ... }`'s value.
         let p = RcLocal::default();
         let through = call(&frames, vec![RValue::Local(p.clone())]);
         let found = solve(&through, &Value::Number(13.0 / 60.0), &p, &|_| None, &helpers).unwrap();
         assert!(found.same(&Value::Number(13.0)));
-        // `1 - k = 0.5` and `k * 10 = 5` (fade(part, 0.5)).
         let k = RcLocal::default();
         let equations = vec![
             (binary(number(1.0), Sub, RValue::Local(k.clone())), Literal::Number(0.5)),
@@ -871,22 +768,18 @@ mod tests {
         ];
         let solved = solve_equations(&equations, &FxHashMap::default(), std::slice::from_ref(&k), &helpers).unwrap();
         assert!(solved[&k].same(&Value::Number(0.5)));
-        // Two equations no one value satisfies.
         let contradiction = vec![
             (binary(number(1.0), Sub, RValue::Local(k.clone())), Literal::Number(0.5)),
             (binary(RValue::Local(k.clone()), Mul, number(10.0)), Literal::Number(6.0)),
         ];
         assert!(solve_equations(&contradiction, &FxHashMap::default(), std::slice::from_ref(&k), &helpers).is_none());
-        // Strings: `"Slot" .. n = "Slot7"`.
         let s = RcLocal::default();
         let slot = binary(string("Slot"), Concat, RValue::Local(s.clone()));
         assert!(solve(&slot, &Value::String(b"Slot7".to_vec()), &s, &|_| None, &helpers).unwrap().same(&Value::String(b"7".to_vec())));
-        // No inverse: `n // 2 = 3`, and `n` read twice.
         let idiv = binary(RValue::Local(n.clone()), IDiv, number(2.0));
         assert!(solve(&idiv, &Value::Number(3.0), &n, &|_| None, &helpers).is_none());
         let twice = binary(RValue::Local(n.clone()), Add, RValue::Local(n.clone()));
         assert!(solve(&twice, &Value::Number(4.0), &n, &|_| None, &helpers).is_none());
-        // `^` of integers giving an integer folds exactly, either way round.
         let pow = binary(RValue::Local(n.clone()), Pow, number(2.0));
         assert!(matches!(solve(&pow, &Value::Number(4.0), &n, &|_| None, &helpers), Some(Value::Number(n)) if n == 2.0));
         let exponent = binary(number(10.0), Pow, RValue::Local(n.clone()));

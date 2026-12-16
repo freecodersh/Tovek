@@ -1,13 +1,3 @@
-//! Shared decompile core used by both `decompile-folder` (`batch.rs`) and
-//! `validate-folder` (`validate.rs`).
-//!
-//! This is the single byte-for-byte decode/decompile/write path: the bash
-//! pipeline `grep -v '^--' | tr -d ' \t\r\n' | base64 -d` followed by an
-//! in-process decompile that appends one trailing `\n` (to match the legacy
-//! single-file `println!` and the `decompile_folder.sh` baseline tree).
-//!
-//! Both drivers MUST go through here so they never drift apart.
-
 use base64::prelude::*;
 use luau_lifter::DecompileOptions;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -54,7 +44,6 @@ pub(crate) enum WorkKind {
 
 pub(crate) enum Outcome {
     Ok,
-    /// Input had no base64 payload (the "Failed to get bytecode" files).
     Skipped,
     Fail(String),
 }
@@ -146,10 +135,6 @@ pub(crate) struct ExportManifestInventory {
     pub diagnostics: Vec<ExportManifestDiagnostic>,
 }
 
-/// An input the folder walk cannot turn into work: an entry it could not read,
-/// whose subtree is then never searched, or one of several inputs that would
-/// write the same output, where the last write would silently win. Each is a
-/// failure, so a run that misses an input never reports success.
 #[derive(Debug)]
 pub(crate) struct DiscoveryFailure {
     /// Path relative to SRC, forward-slashed.
@@ -171,10 +156,6 @@ pub(crate) fn build_work_with_extension(
     out: &Path,
     output_extension: &str,
 ) -> Result<(PathBuf, PathBuf, Vec<Work>, Vec<DiscoveryFailure>), i32> {
-    // canonicalize SRC (must exist) so the walk + strip_prefix share one verbatim
-    // form; OUT may not exist yet, so use `absolute` (no existence requirement,
-    // and keeps long paths Windows-safe). This asymmetry is load-bearing — do not
-    // "tidy" it to canonicalize both.
     let src_root = match std::fs::canonicalize(src) {
         Ok(p) => p,
         Err(e) => {
@@ -242,10 +223,6 @@ pub(crate) fn build_work_with_extension(
     Ok((src_root, out_root, work, failures))
 }
 
-/// Take out every input whose output another input also writes: `A.lua` and
-/// `A.LUA` both become `A.luau`, and where the file system ignores case
-/// (Windows, macOS) so do `Main.lua` and `main.lua`. Keeping either would make
-/// the result depend on which write lands last, so all of them fail.
 fn reject_shared_outputs(work: Vec<Work>, failures: &mut Vec<DiscoveryFailure>) -> Vec<Work> {
     let destination = |work: &Work| {
         if cfg!(any(windows, target_os = "macos")) { work.source_rel.to_lowercase() } else { work.source_rel.clone() }
@@ -451,10 +428,6 @@ pub(crate) fn build_work_from_export_manifest(
     };
     validate_declared_counts(&manifest, &mut inventory);
 
-    // Duplicate IDs are a property of the raw exporter inventory, not only of
-    // entries that survive schema/status/path validation. Reject every member
-    // of a duplicate set so a failed or malformed entry cannot leave another
-    // entry with an ambiguously queryable export_id.
     let mut raw_export_id_counts: HashMap<String, usize> = HashMap::new();
     for raw_script in &manifest.scripts {
         if let Some(export_id) = raw_script
@@ -979,8 +952,6 @@ pub(crate) fn prepare_analysis_root(out_root: &Path) -> Result<PathBuf, String> 
 
 pub(crate) struct GenerationLock {
     _file: File,
-    // On Windows this handle denies delete-sharing for the output root, so the
-    // path cannot be renamed and recreated around the held lock file.
     _root_directory: Option<File>,
     output_root: PathBuf,
 }
@@ -1041,9 +1012,6 @@ pub(crate) fn acquire_output_generation_lock(out_root: &Path) -> Result<Generati
 }
 
 pub(crate) fn invalidate_analysis_manifest(out_root: &Path) -> Result<(), String> {
-    // Remove provenance first: if invalidation is interrupted, consumers may
-    // still use the old manifest, but can never mistake old recovery data for
-    // the generation that is about to start writing sources.
     for (name, description) in [
         ("source-write-provenance.json", "source-write provenance"),
         ("manifest.json", "analysis manifest"),
@@ -1114,12 +1082,6 @@ pub(crate) fn validate_analysis_root_for_write(analysis_root: &Path) -> Result<(
     Ok(())
 }
 
-/// Writes `bytes` to `path` without writing through a link: a symbolic or
-/// hard link left in the output tree would carry the write into another file
-/// (an input, or another output), so it is replaced by a new file. A plain
-/// file only this path names is rewritten in place, and a new path costs one
-/// call, as a plain write does. A file that already holds `bytes` is left as
-/// it is: reading it back is some thirty times cheaper than writing it.
 fn write_fresh(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::{Read, Seek, Write};
     let holds = |file: &mut std::fs::File| -> std::io::Result<bool> {
@@ -1160,7 +1122,6 @@ pub(crate) struct OutputWriter<'a> {
 }
 
 impl OutputWriter<'_> {
-    /// Output bytes waiting to be written; past them a worker writes its own.
     const PENDING_LIMIT: usize = 64 << 20;
 
     /// Run `work` with writer threads, and return its result with the outputs
@@ -1183,7 +1144,6 @@ impl OutputWriter<'_> {
                     }
                 });
             }
-            // Dropped after `work`: the writers end with the last job.
             let writer = OutputWriter { jobs, pending: &pending };
             work(&writer)
         });
@@ -1200,8 +1160,6 @@ impl OutputWriter<'_> {
     }
 }
 
-/// The plain file at `path`, opened for writing without following a link,
-/// when no other name shares its contents.
 fn open_unaliased(path: &Path) -> Option<std::fs::File> {
     #[cfg(windows)]
     {
@@ -1218,9 +1176,6 @@ fn open_unaliased(path: &Path) -> Option<std::fs::File> {
     }
 }
 
-/// No directory under the output root may be a symbolic link, as on Windows,
-/// where each is opened without following a reparse point: a link could make
-/// two outputs one file (`out/B -> out/A`) or lead out of the root.
 #[cfg(not(windows))]
 fn reject_directory_links(root: &Path, dir: &Path) -> std::io::Result<()> {
     let relative = dir.strip_prefix(root).map_err(|_| {
@@ -1270,9 +1225,6 @@ pub(crate) fn size_pool(threads: usize) {
     }
 }
 
-/// Decode + decompile + write one file. Never panics out: a panic anywhere in
-/// the decompile pipeline is caught and reported as a `Fail`. Thin wrapper used
-/// by `decompile-folder`, which discards the source string.
 #[cfg(test)]
 pub(crate) fn process_one(
     w: &Work,
@@ -1282,13 +1234,6 @@ pub(crate) fn process_one(
     options: DecompileOptions,
 ) -> Outcome {
     decode_and_decompile(w, key, b64, true, false, verbose, options, None, None).0
-}
-
-pub(crate) fn process_one_cached(
-    w: &Work, key: u8, b64: &mut Vec<u8>, verbose: bool,
-    options: DecompileOptions, cache: Option<&crate::decompile_cache::Cache>,
-) -> Outcome {
-    decode_and_decompile(w, key, b64, true, false, verbose, options, None, cache).0
 }
 
 #[cfg(test)]
@@ -1308,6 +1253,7 @@ pub(crate) fn process_one_with_analysis(
     process_one_with_analysis_cached(w, key, b64, verbose, options, analysis_root, None)
 }
 
+#[cfg(test)]
 pub(crate) fn process_one_with_analysis_cached(
     w: &Work,
     key: u8,
@@ -1380,11 +1326,6 @@ pub(crate) fn process_one_capture(
     (outcome, source)
 }
 
-/// Process the exact bytes already read and hashed by a folder worker.
-/// The artifact of the previous input of a duplicate group. Identical bytecode
-/// with the same module hint, options and decode key decompiles to the same
-/// artifact (the invariant the artifact cache key relies on), so later members
-/// reuse it instead of decompiling again. Failures are never shared.
 #[derive(Default)]
 pub(crate) struct DuplicateMemo(std::cell::RefCell<Option<(Vec<u8>, luau_lifter::DecompileArtifact)>>);
 
@@ -1420,14 +1361,6 @@ pub(crate) fn process_one_preloaded(
     else { (outcome, None, None, None) }
 }
 
-/// The actual decode/decompile/write logic shared by both entry points.
-///
-/// * `write_skipped` — write a zero-byte file for empty-payload inputs.
-/// * `capture` — return `Some(source)` on success (otherwise `None`, and the
-///   source is moved straight into the on-disk bytes with no clone).
-/// * `verbose` — print `ok <rel>` to stderr on success (the `decompile-folder`
-///   `-v` behavior; kept inside the closure so its timing/threading is
-///   byte-for-byte unchanged).
 fn decode_and_decompile(
     w: &Work,
     key: u8,
@@ -1482,7 +1415,6 @@ fn decode_preloaded(
     memo: Option<&DuplicateMemo>,
     writer: Option<&OutputWriter>,
 ) -> (Outcome, Option<String>, Option<AnalysisManifestEntry>, Option<GeneratedSourceRecord>) {
-    // Only an analysis run lists its sources.
     let source_record = |bytes: &[u8]| analysis_root.map(|_| generated_source_record(w, bytes));
     compact_wrapper_payload(text, b64);
 
@@ -1573,8 +1505,6 @@ fn decode_preloaded(
         );
     }
 
-    // catch_unwind is the backstop for deep panics in the lifter/ssa/restructure
-    // passes. The common deserialize-failure path already comes back as Err.
     let compute = || -> Result<luau_lifter::DecompileArtifact, String> {
         if analysis_root.is_some() {
             luau_lifter::try_decompile_bytecode_artifact_with_diagnostics(
@@ -1602,9 +1532,6 @@ fn decode_preloaded(
     };
     let luau_lifter::DecompileArtifact { source, upvalue_analysis } = artifact;
 
-    // Append a trailing newline so output is byte-identical to the single-file
-    // mode (which prints via `println!`). When `capture` is set we keep the
-    // source string for the caller, so we must clone before consuming it.
     let (mut source_bytes, captured) = if capture {
         (source.as_bytes().to_vec(), Some(source))
     } else {
@@ -1699,8 +1626,6 @@ fn write_analysis_sidecar(
     source_bytes: &[u8],
     analysis: &luau_lifter::upvalue_analysis::ScriptUpvalueAnalysis,
 ) -> Result<AnalysisManifestEntry, String> {
-    // The contained writer keeps the sidecar inside the root; the run checked
-    // the root itself once.
     let scripts_root = analysis_root.join("scripts");
     let export_id = work
         .volt_export
@@ -1870,9 +1795,6 @@ fn write_content_addressed_file_contained(
             if verify_content_addressed_bytes(path, &existing, bytes, expected_sha256).is_ok() {
                 return Ok(());
             }
-            // The name pins the content: anything else there is a write an
-            // earlier run did not finish (it was killed mid-file), replaced
-            // whole so it cannot fail every later run.
             publish_contained(root, path, bytes, true).map_err(|error| {
                 format!("replace torn content-addressed artifact {}: {error}", path.display())
             })
@@ -2161,11 +2083,6 @@ mod windows_contained_fs {
     use std::ffi::OsString;
     use std::sync::{Arc, Mutex};
 
-    /// A directory of the output tree opened and checked once for a run,
-    /// holding the directories above it open too. Opened without
-    /// `FILE_SHARE_DELETE`, none of them can be renamed, deleted or swapped
-    /// for a link while held, so every file the run publishes there lands in
-    /// the root without opening and checking the whole chain again.
     struct HeldDirectory {
         handle: File,
         _parent: Option<Arc<HeldDirectory>>,
@@ -2173,7 +2090,6 @@ mod windows_contained_fs {
 
     type HeldKey = (PathBuf, Vec<OsString>);
 
-    /// The directories held by the runs in progress ([`hold_directories`]).
     static HELD: Mutex<Option<(usize, std::collections::HashMap<HeldKey, Arc<HeldDirectory>>)>> = Mutex::new(None);
 
     /// Hold the directories a run publishes into until it ends.
@@ -2194,8 +2110,6 @@ mod windows_contained_fs {
         }
     }
 
-    /// The held directory `root/components`, opening and checking what of
-    /// its chain no write of the run has yet; `None` outside a run.
     fn held_parent(root: &Path, components: &[&OsStr]) -> io::Result<Option<Arc<HeldDirectory>>> {
         let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some((_, directories)) = held.as_mut() else { return Ok(None) };
@@ -2408,10 +2322,6 @@ mod windows_contained_fs {
                 chain.parent()
             }
         };
-        // A new file needs no temporary when the run's manifest, written last,
-        // vouches for it: there is nothing to keep whole, and FILE_CREATE
-        // neither follows a link nor opens what is there. An existing file is
-        // replaced through a temporary, never written through.
         if !flush {
             match nt_create_relative(
                 parent,
@@ -2508,7 +2418,7 @@ mod windows_contained_fs {
             file_name,
             DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            1, // FILE_OPEN
+            1,
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
         )?;
         reject_reparse(&file)?;
@@ -2744,8 +2654,6 @@ mod windows_contained_fs {
     ) -> io::Result<()> {
         let wide = destination_name.encode_wide().collect::<Vec<_>>();
         let name_offset = offset_of!(FileRenameInfoLayout, file_name);
-        // Windows validates the full trailing WCHAR member even though
-        // FileNameLength excludes the terminator.
         let mut buffer = vec![0u8; name_offset + (wide.len() + 1) * 2];
         unsafe {
             let layout = buffer.as_mut_ptr() as *mut FileRenameInfoLayout;
@@ -2768,7 +2676,7 @@ mod windows_contained_fs {
                 &mut io_status,
                 buffer.as_ptr() as *const c_void,
                 buffer.len() as u32,
-                10, // FileRenameInformation
+                10,
             )
         };
         if status < 0 {
@@ -2908,7 +2816,6 @@ fn sync_parent_directory(parent: &Path) -> std::io::Result<()> {
 
 #[cfg(all(not(unix), any(test, not(windows))))]
 fn sync_parent_directory(_parent: &Path) -> std::io::Result<()> {
-    // MoveFileExW uses MOVEFILE_WRITE_THROUGH in replace_file on Windows.
     Ok(())
 }
 
@@ -2987,7 +2894,6 @@ mod tests {
         };
         assert_eq!(compute(b"one").unwrap().source, "one");
         assert_eq!(compute(b"one").unwrap().source, "one");
-        // Simulate a fingerprint collision or a changed, reread input.
         assert_eq!(compute(b"two").unwrap().source, "two");
         assert!(compute(b"bad").is_err());
         assert!(compute(b"bad").is_err());
@@ -3034,9 +2940,6 @@ mod tests {
             Ok(luau_lifter::DecompileArtifact { source: "return 1".into(), upvalue_analysis: None })
         }).unwrap();
         let mut scratch = Vec::new();
-        // YQ== is canonical for b"a". YR== has nonzero trailing bits; YQ lacks
-        // required padding. All wrappers must fail even with a matching decoded
-        // artifact already in the memo, and repeated failures remain isolated.
         for text in [b"YR==".as_slice(), b"-- duplicate\nY R==\n", b"YQ", b"bad!"] {
             let (outcome, entry, unavailable, source) = process_one_preloaded(
                 &work, text, 1, &mut scratch, false, DecompileOptions::default(), None, None, Some(&memo), None,
@@ -3070,8 +2973,6 @@ mod tests {
                     assert_eq!(std::fs::read(path).unwrap(), b"prepared");
                 });
             }
-            // All four writers must reach the guard without waiting for any
-            // earlier writer to publish. No global lock covers file writes.
             for _ in 0..4 {
                 ready_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             }
@@ -3274,8 +3175,6 @@ mod tests {
         let manifest_path = src.join(".volt-export-manifest.json");
         std::fs::write(&manifest_path, serde_json::to_vec(&value).unwrap()).unwrap();
 
-        // Manifest parsing validates this genuine parent. Swap it only after
-        // work construction to exercise the publication boundary itself.
         let (_, _, work, inventory) =
             build_work_from_export_manifest(&src, &out, "lua", &manifest_path).unwrap();
         assert_eq!(inventory.failed_scripts, 0);
@@ -3922,10 +3821,7 @@ mod tests {
     }
 
     #[test]
-    /// `out/Alias -> out/Real` would make `Real/Item` and `Alias/Item` one
-    /// file: a directory link under the output root refuses the run.
     #[cfg(unix)]
-    #[test]
     fn directory_links_under_the_output_root_are_refused() {
         let temp = TestDir::new("directory-link");
         let real = temp.0.join("Real");
@@ -3944,8 +3840,7 @@ mod tests {
         assert!(precreate_dirs(&[work("Real"), work("Alias")]).is_err());
     }
 
-    /// Plain mode writes the output directly, as a new file: a hard link left
-    /// at the output path keeps its old contents instead of taking the write.
+    #[test]
     fn source_fallback_without_analysis_writes_a_fresh_file() {
         let temp = TestDir::new("fallback-direct-write");
         let input = temp.0.join("input.lua");
@@ -4071,9 +3966,6 @@ mod tests {
         let out_root = std::fs::canonicalize(&out).unwrap();
         assert!(prepare_analysis_root(&out_root).is_err());
 
-        // Unix exposes directory symlinks as symlink files, so `remove_dir`
-        // returns ENOTDIR even though the link itself is valid.  Windows
-        // requires the directory-specific removal API for the same fixture.
         #[cfg(windows)]
         std::fs::remove_dir(&link).unwrap();
         #[cfg(unix)]
@@ -4134,7 +4026,6 @@ mod tests {
         std::fs::write(src.join("B.lua"), b"third").unwrap();
         let (_, _, work, failures) = build_work(&src, &temp.0.join("out")).unwrap();
         let kept = work.iter().map(|item| item.rel.as_str()).collect::<Vec<_>>();
-        // A case-insensitive file system keeps a single `A.lua` here.
         if std::fs::read_dir(&src).unwrap().count() == 3 {
             assert_eq!(kept, ["B.lua"]);
             assert_eq!(failures.len(), 2);
@@ -4159,7 +4050,7 @@ mod tests {
         let result = build_work(&src, &temp.0.join("out"));
         std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o755)).unwrap();
         if readable {
-            return; // root ignores the permission bits
+            return;
         }
         let (_, _, work, failures) = result.unwrap();
         assert_eq!(work.iter().map(|item| item.rel.as_str()).collect::<Vec<_>>(), ["visible.lua"]);

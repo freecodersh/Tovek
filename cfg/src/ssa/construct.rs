@@ -25,7 +25,6 @@ mod versions;
 #[cfg(test)]
 mod reference;
 
-/// The bytecode register of every SSA version.
 #[derive(Default)]
 pub struct RegisterGroups {
     first_id: u64,
@@ -57,18 +56,12 @@ impl FromIterator<(RcLocal, usize)> for RegisterGroups {
     }
 }
 
-/// The CFG topology and DFS order stay fixed throughout construction. A block
-/// becomes sealable when both it and its final predecessor have been visited.
-/// Bucket those events instead of polling every still-unsealed loop header on
-/// every block. Reverse insertion keeps simultaneous events in DFS order, as
-/// in the former retain scan, without allocating a Vec for every bucket.
 struct SealSchedule {
     heads: Vec<usize>,
     next: Vec<usize>,
 }
 
 impl SealSchedule {
-    /// `incoming` are the edges into each block and the blocks they leave.
     fn new(incoming: &[(EdgeIndex, usize)], incoming_of: &[Range<usize>]) -> Self {
         let blocks = incoming_of.len();
         let mut schedule = Self {
@@ -85,22 +78,6 @@ impl SealSchedule {
     }
 }
 
-// TODO: REFACTOR: move out of construct module
-// TODO: support RValues other than Local and use an local -> rvalue map
-// https://github.com/fkie-cad/dewolf/blob/7afe5b46e79a7b56e9904e63f29d54bd8f7302d9/decompiler/pipeline/ssa/phi_cleaner.py
-/// Remove mutually-recursive block parameters that merely carry one by-reference
-/// upvalue cell through nested loops.
-///
-/// A single loop produces `p = phi(cell, p)`, which the per-block cleanup below
-/// handles by ignoring the self edge. Nested loops instead produce an SCC such as
-/// `outer = phi(cell, inner); inner = phi(outer, inner)`. Looking at either phi
-/// alone makes the other parameter appear to be a second value, so out-of-SSA
-/// materializes a stale `local snapshot = cell`.
-///
-/// Collapse the whole SCC only when every member has already been marked by SSA
-/// construction as the same upvalue cell and every external value agrees with
-/// that group. Mixed values, non-local arguments, snapshots, and distinct cells
-/// reject the SCC; ordinary loop phis remain untouched.
 fn remove_upvalue_param_sccs(
     function: &mut Function,
     local_map: &mut FxHashMap<RcLocal, RcLocal>,
@@ -123,8 +100,6 @@ fn remove_upvalue_param_sccs(
         local
     }
 
-    // The overwhelmingly common captured-local function has no phi carrying a
-    // cell. Avoid all graph allocation/sorting in that case.
     let has_cell_phi = function.graph().edge_weights().any(|edge| {
         edge.arguments.iter().any(|(param, argument)| {
             upvalue_to_group.contains_key(resolve(param, local_map))
@@ -137,8 +112,6 @@ fn remove_upvalue_param_sccs(
         return false;
     }
 
-    // Stable ordering makes graph construction deterministic even though CFG
-    // edge storage itself is not an ordering contract.
     let mut params: Vec<RcLocal> = function
         .graph()
         .edge_weights()
@@ -194,11 +167,7 @@ fn remove_upvalue_param_sccs(
         }
     }
 
-    // Build the SCC condensation graph once. Kahn-style propagation labels each
-    // component exactly once after deterministic O(P log P) graph ordering,
-    // instead of repeatedly rescanning every CFG edge for every component.
     let mut direct: Vec<Option<CellLabel>> = vec![None; components.len()];
-    // Every version of the cell flowing into a component from outside it.
     let mut candidates: Vec<Vec<RcLocal>> = vec![Vec::new(); components.len()];
     let mut expected_group: Vec<Option<RcLocal>> = vec![None; components.len()];
     let mut dependencies: Vec<Vec<usize>> = vec![Vec::new(); components.len()];
@@ -208,8 +177,6 @@ fn remove_upvalue_param_sccs(
         for &node in component {
             let param = &graph[node];
             let Some(group) = upvalue_to_group.get(param) else {
-                // An unmarked phi may be a deliberate snapshot seeded from a
-                // live cell. Incoming provenance alone must never promote it.
                 invalid[component_index] = true;
                 continue;
             };
@@ -265,8 +232,6 @@ fn remove_upvalue_param_sccs(
             dependents[dependency].push(component);
         }
     }
-    // Components and their dependency lists were visited in stable ascending
-    // order, so each dependents list is already deterministic and sorted.
 
     #[derive(Clone)]
     enum LabelState {
@@ -308,10 +273,6 @@ fn remove_upvalue_param_sccs(
         {
             rejected = true;
         }
-        // Every version names the one cell variable, but the version standing
-        // for the phis must still be defined before their uses: a version a
-        // loop body writes (`b = a`) read at the loop's start would tie values
-        // that differ at that point, and destruction would merge them.
         if !rejected && let Some(label) = &mut label {
             let dominance = dominance.get_or_insert_with(|| CellDominance::new(function, &param_block));
             let phi_blocks = components[component].iter().map(|&node| param_block[&graph[node]]).collect::<Vec<_>>();
@@ -352,9 +313,6 @@ fn remove_upvalue_param_sccs(
     if removed.is_empty() {
         return false;
     }
-    // Retain against the caller's pre-existing map before adding this pass's new
-    // replacements; otherwise `P -> Q` input maps could leave raw P destinations
-    // behind after Q is removed.
     for edge in function.graph_mut().edge_weights_mut() {
         edge.arguments.retain(|(param, _)| {
             let param = resolve(param, local_map);
@@ -367,7 +325,6 @@ fn remove_upvalue_param_sccs(
     true
 }
 
-/// Where the versions of a function are defined, for dominance questions.
 struct CellDominance<'a> {
     dominators: crate::dominators::Dominators,
     param_block: &'a FxHashMap<RcLocal, NodeIndex>,
@@ -380,9 +337,6 @@ impl<'a> CellDominance<'a> {
         Self { dominators, param_block, written_in: statement_definitions(function) }
     }
 
-    /// Whether `local` is defined before the start of each of `blocks`: a
-    /// phi of the same block, a value written in a strict dominator, or a
-    /// value the function receives (a parameter or an upvalue).
     fn dominates_all(&self, local: &RcLocal, blocks: &[NodeIndex]) -> bool {
         let (definition, is_phi) = match (self.param_block.get(local), self.written_in.get(local)) {
             (Some(&block), _) => (block, true),
@@ -398,7 +352,6 @@ impl<'a> CellDominance<'a> {
     }
 }
 
-/// The block of each local a statement writes.
 fn statement_definitions(function: &Function) -> FxHashMap<RcLocal, NodeIndex> {
     let mut written_in = FxHashMap::default();
     for (node, block) in function.blocks() {
@@ -413,8 +366,6 @@ fn statement_definitions(function: &Function) -> FxHashMap<RcLocal, NodeIndex> {
 #[path = "construct/params_reference.rs"]
 mod params_reference;
 
-/// The name the param removal pass uses for `param`: its captured cell for a
-/// value renamed into one, the param itself otherwise.
 fn cell_param_name(
     cell_renamed: &FxHashSet<RcLocal>,
     local_map: &FxHashMap<RcLocal, RcLocal>,
@@ -429,12 +380,6 @@ fn cell_param_name(
     name.clone()
 }
 
-/// Whether replacing the captured cell version `param` by `arg`, a value
-/// outside its cell, would change what the cell is. Another register's value
-/// (`a = b` folded into the phi) is another variable: the closures' writes to
-/// `a` would reach `b`. A value of the same variable would part the cell from
-/// its later writes (`enabled = true` after the loop); versions that only
-/// carry the same value onward (phis) follow the replacement.
 fn splits_cell(
     function: &Function,
     upvalue_to_group: Option<&IndexMap<RcLocal, RcLocal>>,
@@ -462,9 +407,6 @@ fn splits_cell(
     total > usize::from(written.contains_key(param))
 }
 
-/// Whether the captured cell version `param` merges `arg`, a value outside
-/// its cell from another register (`a = b` folded into `a`'s phi): neither
-/// may stand for the other, or the closures' writes to `a` would reach `b`.
 fn holds_other_variable(
     upvalue_to_group: Option<&IndexMap<RcLocal, RcLocal>>,
     registers: Option<&RegisterGroups>,
@@ -494,24 +436,12 @@ fn remove_trivial_dependency(
 pub fn remove_unnecessary_params(
     function: &mut Function,
     local_map: &mut FxHashMap<RcLocal, RcLocal>,
-    // When provided (the post-construct fixpoint passes), a self-referential
-    // back-edge arg is excluded ONLY for a param that is an upvalue-cell version.
-    // This removes the trivial loop phi `p = phi(x, p)` of a by-ref upvalue cell —
-    // otherwise materialized as a pinned stale snapshot `local v2 = v` (C4) — while
-    // leaving every NON-upvalue loop-header phi exactly as before, so the
-    // restructurer (which relies on those phis) is unaffected. `None` reproduces
-    // the original behavior verbatim.
     upvalue_to_group: Option<&IndexMap<RcLocal, RcLocal>>,
-    // The bytecode register of each version, telling which values are one
-    // source variable; without it no cell phi takes another cell's value.
     registers: Option<&RegisterGroups>,
 ) -> bool {
     let mut changed = upvalue_to_group
         .is_some_and(|groups| remove_upvalue_param_sccs(function, local_map, groups));
-    // Values renamed into a captured cell below. A later block whose param is
-    // one of them keys its dependency graph by the new name.
     let mut cell_renamed = FxHashSet::default();
-    // Locals a statement writes + per-cell written counts, collected once a cell phi asks.
     let mut statement_writes = None;
     let mut group_member_counts: Option<FxHashMap<u64, usize>> = None;
     let mut graphs_built = 0u64;
@@ -525,17 +455,11 @@ pub fn remove_unnecessary_params(
             .graph()
             .edges_directed(node, Direction::Incoming)
             .collect::<Vec<_>>();
-        // The existing graph builder can fail on malformed incoming schemas.
-        // Retain its eager failure boundary for those public hand-built CFGs.
-        // Aligned schemas make construction total, so candidate discovery may
-        // precede it without changing a failure or any visible mutation.
         let aligned = edges.first().is_some_and(|first| edges.iter().skip(1).all(|edge| {
             edge.weight().arguments.len() == first.weight().arguments.len()
                 && edge.weight().arguments.iter().zip(&first.weight().arguments)
                     .all(|((param, _), (first_param, _))| param == first_param)
         }));
-        // Before anything is renamed, a removable parameter takes one local,
-        // or itself, from every edge.
         if aligned && local_map.is_empty() && !edges[0].weight().arguments.iter().enumerate().any(|(index, (param, _))| {
             let mut value = None;
             edges.iter().all(|edge| edge.weight().arguments[index].1.as_local()
@@ -562,13 +486,6 @@ pub fn remove_unnecessary_params(
                 {
                     continue;
                 }
-                // Is this loop-header param a version of a by-ref upvalue cell? The
-                // phi result itself is NOT in `upvalue_to_group` (only the captured
-                // versions are), but a cell's loop phi `p = phi(state_0, p)` has an
-                // INCOMING ARG that is a grouped cell version. Detecting via the args
-                // scopes the C4 self-back-edge exclusion to genuine upvalue-cell loop
-                // phis, leaving the non-upvalue loop phis the restructurer needs
-                // exactly as before.
                 let is_upvalue_cell = upvalue_to_group.is_some_and(|group| {
                     args_in_by_block
                         .iter()
@@ -583,11 +500,6 @@ pub fn remove_unnecessary_params(
                         })
                 });
                 if is_upvalue_cell {
-                    // C4 path: resolve the param, then collect distinct incoming
-                    // locals EXCLUDING the self-referential back-edge arg. The
-                    // trivial loop phi `p = phi(x, p)` then reduces to `x` (or, if
-                    // all-self, is removed), so a post-loop read binds to the live
-                    // cell instead of a pinned pre-loop snapshot.
                     let mut resolved_param = param;
                     while let Some(param_to) = local_map.get(resolved_param) {
                         resolved_param = param_to;
@@ -605,7 +517,6 @@ pub fn remove_unnecessary_params(
                             *resolved != resolved_param
                         });
                     let first = arguments.next();
-                    // Distinct raw aliases stay distinct, even when they resolve alike.
                     if !arguments.all(|argument| Some(argument) == first) {
                         continue;
                     }
@@ -614,17 +525,9 @@ pub fn remove_unnecessary_params(
                             arg = arg_to;
                         }
                         if *arg != resolved_param {
-                            // The loop phi of another variable copying a cell's
-                            // value (`a, c = c, a`) is that variable's, as any
-                            // loop phi is: replaced by the cell, `a` would be
-                            // named `c` through the loop.
                             if registers.is_some_and(|registers| registers.get(&resolved_param) != registers.get(arg)) {
                                 continue;
                             }
-                            // Replacing a cell's phi by a value outside the cell
-                            // could tie the cell to another variable or part it
-                            // from a later write: keep the phi, a copy into the
-                            // cell at loop entry.
                             if splits_cell(&*function, upvalue_to_group, registers, &mut statement_writes, &resolved_param, arg) {
                                 continue;
                             }
@@ -634,8 +537,6 @@ pub fn remove_unnecessary_params(
                         }
                         params_to_remove.insert(resolved_param.clone());
                     } else {
-                        // all-self phi `p = phi(p, p)` — the original code removed it
-                        // as trivial; reproduce that (preserves byte-identity).
                         remove_trivial_dependency(&mut dependency_graph, &mut deferred_trivial, &resolved_param);
                         params_to_remove.insert(resolved_param.clone());
                     }
@@ -659,14 +560,6 @@ pub fn remove_unnecessary_params(
                             {
                                 continue;
                             }
-                            // A captured cell's version merging one uncaptured
-                            // value (`local conn = nil`, then an unrelated `if`,
-                            // then `conn = sig:Connect(function() conn:Disconnect()
-                            // end)`): when the cell has other versions (a later
-                            // write), keep its identity by renaming the value to
-                            // the phi instead. Every use of the value precedes the
-                            // merge, so it reads the same content. A cell with no
-                            // other version is only read; the value can stand in.
                             let joins_cell = upvalue_to_group.is_some_and(|groups| {
                                 groups.get(param).is_some_and(|cell| {
                                     if groups.contains_key(arg) {
@@ -690,10 +583,8 @@ pub fn remove_unnecessary_params(
                                 params_to_remove.insert(param);
                                 continue;
                             }
-                            // param is not trivial, replace the param with the arg
                             removable_params.insert(param.clone(), arg.clone());
                         } else {
-                            // param is trivial: x = phi(x, x, ..., x)
                             remove_trivial_dependency(&mut dependency_graph, &mut deferred_trivial, param);
                         }
                         params_to_remove.insert(param.clone());
@@ -701,8 +592,6 @@ pub fn remove_unnecessary_params(
                 }
             }
             if !removable_params.is_empty() && dependency_graph.is_none() {
-                // Build from the untouched raw arguments, then replay the
-                // trivial removals in their original order.
                 let mut graph =
                     ParamDependencyGraph::with_param_names(function, node, |p| cell_param_name(&cell_renamed, local_map, p));
                 for local in deferred_trivial {
@@ -782,15 +671,11 @@ pub fn remove_unnecessary_params(
     changed
 }
 
-// TODO: STYLE: rename function
-// TODO: STYLE: rename `uses_local`, we need a generic name for ast nodes, maybe `traversible`?
 #[cfg(test)]
 fn apply_local_map_to_values_referenced<T: LocalRw + Traverse>(
     uses_local: &mut T,
     local_map: &FxHashMap<RcLocal, RcLocal>,
 ) {
-    // Preserve the write-then-read order, including repeated references, while
-    // walking operands directly instead of building a Vec at every tree node.
     let mut replace = |from: &mut RcLocal| {
         if let Some(mut to) = local_map.get(from) {
             while let Some(to_to) = local_map.get(to) {
@@ -802,14 +687,6 @@ fn apply_local_map_to_values_referenced<T: LocalRw + Traverse>(
     };
     uses_local.visit_local_writes_mut(&mut replace);
     uses_local.visit_local_reads_mut(&mut replace);
-    // The `local_map`-keyed map this loop used to build (`from -> to`) fed only
-    // the commented-out closure-body replace below; with no consumer it was pure
-    // overhead (two RcLocal clones per read-local), so it has been removed.
-    // uses_local.traverse_rvalues(&mut |rvalue| {
-    //     if let Some(closure) = rvalue.as_closure_mut() {
-    //         replace_locals(&mut closure.body, &map)
-    //     }
-    // });
 }
 
 fn apply_flat_local_map_to_values_referenced<T: LocalRw + Traverse>(
@@ -826,7 +703,6 @@ fn apply_flat_local_map_to_values_referenced<T: LocalRw + Traverse>(
     uses_local.visit_local_reads_mut(&mut replace);
 }
 
-// does not replace locals in child closures
 pub fn apply_local_map(function: &mut Function, local_map: FxHashMap<RcLocal, RcLocal>) {
     if local_map.is_empty() {
         return;
@@ -837,8 +713,6 @@ pub fn apply_local_map(function: &mut Function, local_map: FxHashMap<RcLocal, Rc
         for (from, to) in entries { trace.local_map(trace.phase, from, to); }
     }
     super::close_provenance::apply_local_map(function, &local_map);
-    // Flatten replacement chains once (matching the 64-hop cycle guard) so
-    // statement/edge updates do one hash lookup instead of walking chains.
     let mut flat_map: FxHashMap<RcLocal, RcLocal> =
         FxHashMap::with_capacity_and_hasher(local_map.len(), Default::default());
     for (old, new) in &local_map {
@@ -849,8 +723,6 @@ pub fn apply_local_map(function: &mut Function, local_map: FxHashMap<RcLocal, Rc
                 _ => break,
             }
         }
-        // A coalesced local inherits the bytecode-type naming hint of the versions
-        // it absorbs (first hint wins; the hints of one source local agree anyway).
         target.inherit_source_bindings(old);
         if let Some(hint) = old.0.lock().type_hint().map(str::to_string) {
             let mut locked = target.0.lock();
@@ -865,7 +737,6 @@ pub fn apply_local_map(function: &mut Function, local_map: FxHashMap<RcLocal, Rc
             *param = new_param.clone();
         }
     }
-    // The captures of the function literals kept aside (`Function::orphans`).
     for (_, closure) in &mut function.orphans {
         for capture in &mut closure.upvalues {
             let (ast::Upvalue::Copy(local) | ast::Upvalue::Ref(local)) = capture;
@@ -879,7 +750,6 @@ pub fn apply_local_map(function: &mut Function, local_map: FxHashMap<RcLocal, Rc
             apply_flat_local_map_to_values_referenced(stat, &flat_map);
         }
     }
-    // TODO: rename Stat::values, Expr::values to locals() and refer to locals as locals everywhere
     for (param, argument) in function.graph_mut().edge_weights_mut().flat_map(|edge| &mut edge.arguments) {
         if let Some(new_param) = flat_map.get(param) {
             *param = new_param.clone();
@@ -894,8 +764,6 @@ pub fn apply_local_map(function: &mut Function, local_map: FxHashMap<RcLocal, Rc
     }
 }
 
-/// Group the versions of every register a closure captures by reference here,
-/// per cell (see [`UpvaluesOpen`]). `incoming` cells have their own groups.
 fn mark_upvalues(
     function: &mut Function,
     blocks: &[NodeIndex],
@@ -922,8 +790,6 @@ fn mark_upvalues(
                     .entry(*locations.first().unwrap()).or_default().insert(value.clone());
             }
         };
-        // Phi results in an already-open cell are further versions of it.
-        // Every incoming edge repeats the same parameter identities.
         let mut params = function.edges_to_block(node)
             .flat_map(|(_, edge)| edge.arguments.iter().map(|(param, _)| param))
             .collect::<Vec<_>>();
@@ -935,8 +801,6 @@ fn mark_upvalues(
             statement.visit_local_writes(&mut |value| { mark(value, stat_index); true });
         }
     }
-    // Definitions a loop-carried cell takes over from before the loop. `None`
-    // is the value at function entry: the parameter in that register.
     for (old_local, locations, version) in &upvalues_open.carried {
         if incoming.contains_key(old_local) {
             continue;
@@ -956,8 +820,6 @@ fn mark_upvalues(
     passed
 }
 
-/// Record original SSA dependencies while lifted statement positions are still
-/// valid, before copy propagation removes statements.
 fn record_provenance(function: &mut Function) {
     let dependencies = function.blocks().flat_map(|(_, block)| block.iter().flat_map(|statement| {
         let reads = statement.values_read().into_iter().map(RcLocal::stable_id).collect::<Vec<_>>();
@@ -983,14 +845,10 @@ pub fn construct(
     Vec<(RcLocal, FxHashSet<RcLocal>)>,
     Vec<FxHashSet<RcLocal>>,
 ) {
-    // Tables over the versions below are sized from the first id.
     function.minted_ids = ast::current_local_id();
     if let Some(straight) = function.straight.take() { return straight.constructed(function); }
     if let Some(trace) = &mut function.provenance { trace.phase = "ssa_construction"; }
     for parameter in &function.parameters { parameter.0.lock().4.parameter = true; }
-    // if entry has predecessors, this might risk it never being incomplete
-    // resulting in broken params
-    // TODO: verify ^ and insert temporary entry that's removed if there is no block params (if its an issue)
     assert!(function
         .predecessor_blocks(function.entry().unwrap())
         .next()
@@ -1053,7 +911,6 @@ mod tests {
             }
             assert_eq!(ast::current_local_id(), next_id);
             assert_constructed_functions_equal(&actual, &expected);
-            // Both algorithms retain the same local identities at every site.
             for ((_, actual), (_, expected)) in actual.blocks().zip(expected.blocks()) {
                 for (actual, expected) in actual.iter().zip(expected.iter()) {
                     assert_eq!(actual.values_read(), expected.values_read());
@@ -1098,7 +955,6 @@ mod tests {
                 function.remove_block(nodes[3]);
             }
             let dfs: IndexSet<_> = Dfs::new(function.graph(), nodes[0]).iter(function.graph()).collect();
-            // Construction removes unreachable blocks before planning seals.
             for &node in &nodes {
                 if !dfs.contains(&node) { function.remove_block(node); }
             }
@@ -1156,12 +1012,9 @@ mod tests {
 
     fn renaming_fixture(seed: usize, width: usize) -> Function {
         let mut function = Function::new(seed);
-        // The reference keeps no variable together.
         function.inlined_elsewhere = true;
         let nodes: Vec<_> = (0..5).map(|_| function.new_block()).collect();
         function.set_entry(nodes[0]);
-        // A join followed by a backedge exercises both incomplete and sealed
-        // block parameters. Parallel input edges preserve duplicate read sites.
         for (from, to) in [(0, 1), (0, 2), (1, 3), (2, 3), (3, 2), (3, 4)] {
             function.graph_mut().add_edge(nodes[from], nodes[to], BlockEdge::default());
         }
@@ -1177,8 +1030,6 @@ mod tests {
             function.block_mut(node).unwrap().push(ast::Call::new(
                 ast::Global::from("consume").into(), values,
             ).into());
-            // Writes to the same source register must still create two distinct
-            // SSA definitions; subsequent reads observe the final destination.
             function.block_mut(node).unwrap().push(ast::Assign::new(
                 vec![locals[1].clone().into(), locals[1].clone().into(), locals[2].clone().into()],
                 vec![locals[2].clone().into(), locals[0].clone().into(), locals[1].clone().into()],
@@ -1193,7 +1044,7 @@ mod tests {
                 node_origin: Default::default(),
                 function: Default::default(),
                 upvalues: vec![
-                    ast::Upvalue::Ref(locals[4].clone()), // recursive capture
+                    ast::Upvalue::Ref(locals[4].clone()),
                     ast::Upvalue::Ref(locals[1].clone()),
                     ast::Upvalue::Copy(locals[1].clone()),
                 ],
@@ -1213,7 +1064,6 @@ mod tests {
         function
     }
 
-    /// Both constructions of `function`, the numbered one left in it.
     fn construct_like_reference(function: &mut Function, upvalues_in: &[RcLocal]) -> Constructed {
         let base = ast::current_local_id();
         let mut expected = function.clone();
@@ -1225,7 +1075,6 @@ mod tests {
         assert_constructed_functions_equal(function, &expected);
         assert_eq!(actual.2, upvalues);
         assert_eq!(actual.3, passed);
-        // The order of a group reaches coalescing.
         let ids = |group: &FxHashSet<RcLocal>| group.iter().map(RcLocal::stable_id).collect::<Vec<_>>();
         assert_eq!(actual.2.iter().map(|(_, group)| ids(group)).collect::<Vec<_>>(),
             upvalues.iter().map(|(_, group)| ids(group)).collect::<Vec<_>>());
@@ -1253,7 +1102,7 @@ mod tests {
             let mut function = Function::new(0);
             let nodes: Vec<_> = (0..5).map(|_| function.new_block()).collect();
             function.set_entry(nodes[0]);
-            function.remove_block(nodes[2]); // sparse NodeIndex storage
+            function.remove_block(nodes[2]);
             let width = 1 + seed % 9;
             let params: Vec<_> = (0..width).map(|_| RcLocal::default()).collect();
             let external: Vec<_> = (0..4).map(|_| RcLocal::default()).collect();
@@ -1296,8 +1145,6 @@ mod tests {
             assert_constructed_functions_equal(&function, &expected_function);
         }
 
-        // Mismatched incoming schemas may fail during the eager graph build.
-        // Preserve both the failure text and the graph state at that boundary.
         let mut function = Function::new(0);
         let [entry, other, join] = std::array::from_fn(|_| function.new_block());
         function.set_entry(entry);
@@ -1415,7 +1262,6 @@ mod tests {
         }
     }
 
-    /// `p = t` for a parameter, and `x = nil` unread before `x = 1` in a branch.
     #[test]
     fn assignments_of_one_variable_stay_together() {
         let call = |argument: &RcLocal| ast::Call::new(ast::Global::from("g").into(), vec![argument.clone().into()]);
@@ -1533,8 +1379,6 @@ mod tests {
                 function.block_mut(nodes[1]).unwrap().push(ast::Call::new(
                     ast::Global::from("observe").into(), vec![incoming.clone().into()],
                 ).into());
-                // Duplicate destinations must mint two versions of the same
-                // incoming cell, including when there are no outgoing captures.
                 function.block_mut(nodes[2]).unwrap().extend([
                     ast::Assign::new(vec![incoming.clone().into(), incoming.clone().into()],
                         vec![value.clone().into(), ast::Literal::Number(2.0).into()]).into(),
@@ -1775,8 +1619,6 @@ mod tests {
             vec![(snapshot.clone(), snapshot.clone())],
         );
 
-        // Only the source is a cell. The phi result deliberately has no cell
-        // provenance and must stay a value snapshot.
         let groups = IndexMap::from_iter([(cell, group)]);
         let mut map = FxHashMap::default();
         assert!(!remove_upvalue_param_sccs(&mut function, &mut map, &groups));
@@ -1984,8 +1826,6 @@ mod tests {
         let uninit_reg = RcLocal::default();
         let out_reg = RcLocal::default();
 
-        // Only `then_b` defines `uninit_reg`; `else_b` leaves it unwritten so
-        // `join`'s phi reads the entry-live-in non-parameter register.
         function.block_mut(branch).unwrap().push(
             ast::Assign::new(vec![cond.clone().into()], vec![ast::Literal::Boolean(true).into()])
                 .into(),
@@ -2017,13 +1857,11 @@ mod tests {
         function.set_edges(else_b, vec![(join, BlockEdge::new(BranchType::Unconditional))]);
 
         let (_, groups, _, _) = construct(&mut function, &[]);
-        // Entry block must now define the uninitialized register as `nil`.
         assert!(function.block(entry).unwrap().iter().any(|stmt| matches!(
             stmt,
             ast::Statement::Assign(a)
                 if a.left.len() == 1 && matches!(&a.right[..], [ast::RValue::Literal(ast::Literal::Nil)])
         )));
-        // SSA destruction must succeed without panicking on `Point::NOWHERE`.
         Destructor::new(&mut function, IndexMap::default(), FxHashSet::default())
             .with_register_groups(&groups)
             .destruct();

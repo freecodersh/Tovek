@@ -1,5 +1,5 @@
 use std::{
-    borrow::{Borrow, Cow},
+    borrow::Cow,
     cell::RefCell,
     io::Write,
 };
@@ -51,7 +51,6 @@ impl<'a> Labeller<'a, NodeIndex, EdgeIndex> for FunctionLabeller<'a> {
                     for local in s.values() {
                         let name = &mut local.0 .0.lock().0;
                         if name.is_none() {
-                            // TODO: ugly
                             *name = Some(format!("v{}", self.counter.borrow()));
                             *self.counter.borrow_mut() += 1;
                         }

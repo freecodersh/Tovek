@@ -1,11 +1,3 @@
-//! Vector constants must not look up a mutable environment every time a
-//! function runs. Source has no vector literal token, so capture the standard
-//! runtime constructor once, before executing the recovered chunk. A chunk with
-//! no local/register headroom left, or with a closure that has no room for one
-//! more upvalue, calls `vector.create` inline instead, where Luau resolves that
-//! path once at load time (the script never assigns `vector` and keeps its
-//! environment, as the output assumes of other scripts too): it then folds the
-//! call back into the constant.
 use rustc_hash::FxHashMap;
 
 use crate::{
@@ -13,19 +5,10 @@ use crate::{
     Upvalue,
 };
 
-/// How the chunk's vector constants print, decided once per chunk from its
-/// bytecode (`luau-lifter`'s `vector_spelling`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VectorSpelling {
-    /// `local createVector = vector.create` once at the top, then
-    /// `createVector(x, y, z)`. A constant must not look its constructor up
-    /// when it runs: code outside the chunk may replace the function's
-    /// environment (`getfenv(f).vector = ...`) after it loaded, and the
-    /// bytecode's constant ignores that.
     #[default]
     Snapshot,
-    /// `Vector3.new(x, y, z)` for Roblox client bytecode under its readonly
-    /// standard constructor. Generic compiler configuration is not this proof.
     Vector3New,
 }
 
@@ -62,8 +45,6 @@ pub fn materialize_vectors(
             RValue::Literal(Literal::Vector(..) | Literal::VectorD(..))
         ) || value.rvalues().into_iter().any(contains_vector)
     }
-    // A tree too large or deep to plan a binding for can still spell its
-    // constants in place.
     let inventory = match crate::lower_conditionals::prepare_local_rewrite(body, |block| {
         block
             .iter()
@@ -131,7 +112,7 @@ pub fn materialize_vectors(
 /// live expression temporaries at once. Keep the conservative sum elsewhere.
 pub(crate) fn register_bound(value: &RValue) -> usize {
     match value {
-        RValue::Closure(_) => 1, // CAPTURE reads existing local/upvalue slots
+        RValue::Closure(_) => 1,
         RValue::Literal(Literal::Vector(..) | Literal::VectorD(..)) => 5,
         RValue::Table(table) => {
             let array = table
@@ -211,7 +192,6 @@ mod tests {
         assert!(text.contains("return createVector(1, 2, 3)"), "{text}");
     }
 
-    /// 200 top-level locals (Luau's limit), then `return VECTOR`.
     fn full_frame(mut prefix: Vec<Statement>) -> Block {
         for i in 0..200 {
             let mut declaration = Assign::new(
@@ -234,17 +214,12 @@ mod tests {
         assert!(text.contains("return vector.create(0.1, -0, 1)"), "{text}");
         assert!(!text.contains("createVector"), "{text}");
 
-        // The script replaces `vector`: no source spelling is exact.
         let assignment = Assign::new(vec![crate::LValue::Global(Global(b"vector".to_vec()))], vec![Literal::Nil.into()]);
         let mut body = full_frame(vec![assignment.into()]);
         assert!(materialize_vectors(&mut body).is_err());
     }
 }
 
-/// The chunk's own `local X = vector.create`, which every constant can name
-/// instead of a second binding: a top-level declaration no constant comes
-/// before, never assigned again, read before anything else runs or in a chunk
-/// that keeps `vector` fixed ([`constructor_fixed`]).
 fn existing_constructor(body: &Block) -> Option<crate::RcLocal> {
     let index = body.0.iter().position(|statement| matches!(statement, Statement::Assign(assign)
         if assign.prefix && matches!(assign.left.as_slice(), [crate::LValue::Local(_)])
@@ -260,20 +235,14 @@ fn existing_constructor(body: &Block) -> Option<crate::RcLocal> {
         .then(|| local.clone())
 }
 
-/// Luau's upvalue limit per function.
 const MAX_UPVALUES: usize = 200;
 
-/// Whether every closure the shared constructor binding would reach (one
-/// using a vector constant, or enclosing one that does) can capture it
-/// without exceeding [`MAX_UPVALUES`].
 fn captures_fit(body: &Block) -> bool {
     let mut fits = true;
     vector_block(&body.0, &mut FxHashMap::default(), &mut fits);
     fits
 }
 
-/// Whether `statements` use a vector constant, closures included; clears
-/// `fits` when a closure using one has no upvalue left for the constructor.
 fn vector_block(statements: &[Statement], functions: &mut FxHashMap<usize, bool>, fits: &mut bool) -> bool {
     fn visit(value: &RValue, functions: &mut FxHashMap<usize, bool>, fits: &mut bool) -> bool {
         match value {
@@ -324,11 +293,6 @@ fn vector_block(statements: &[Statement], functions: &mut FxHashMap<usize, bool>
     used
 }
 
-/// Whether `vector.create` read anywhere in the chunk is the library's: the
-/// chunk assigns neither the global `vector` nor a member of it, and names
-/// neither getfenv nor setfenv (`_G.getfenv` included). Luau then resolves
-/// the path once at load time. A work list, not recursion, so any depth is
-/// decided.
 fn constructor_fixed(body: &Block) -> bool {
     fn rooted_at_vector(mut value: &RValue) -> bool {
         while let RValue::Index(index) = value {
@@ -338,7 +302,6 @@ fn constructor_fixed(body: &Block) -> bool {
     }
     let mut functions: Vec<triomphe::Arc<parking_lot::Mutex<crate::Function>>> = Vec::new();
     let mut seen = rustc_hash::FxHashSet::default();
-    // Scans one function body; nested blocks are walked in place.
     let mut scan = |body: &Block, functions: &mut Vec<_>| -> bool {
         let mut blocks: Vec<triomphe::Arc<parking_lot::Mutex<Block>>> = Vec::new();
         let mut check = |statements: &[Statement], blocks: &mut Vec<_>, functions: &mut Vec<_>| -> bool {
@@ -405,7 +368,6 @@ fn vector_create() -> RValue {
 }
 
 struct Context {
-    /// `None` when the chunk has no headroom for the shared binding.
     constructor: Option<RcLocal>,
     functions: FxHashMap<usize, bool>,
 }
@@ -414,8 +376,6 @@ impl Context {
     fn value(&mut self, value: &mut RValue) -> bool {
         let components = match value {
             RValue::Literal(Literal::Vector(x, y, z)) => {
-                // Keep the shortest round-tripping f32 spelling in source; a
-                // NaN or infinity keeps its sign, which no spelling carries.
                 Some([*x, *y, *z].map(|n| if n.is_finite() {
                     ryu::Buffer::new().format_finite(n).parse::<f64>().unwrap()
                 } else {

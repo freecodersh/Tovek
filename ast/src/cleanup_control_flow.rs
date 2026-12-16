@@ -1,11 +1,3 @@
-//! Final control-flow presentation, after helper matching and naming.
-//!
-//! Rewrites move existing statements/conditions without copying evaluations.
-//! Direct declarations are never lifted out of their lexical block: names
-//! have already been assigned, and extending a scope could shadow a later
-//! local/global or exhaust Luau's register budget. Loop control is summarized
-//! bottom-up; a nested loop's break/continue never belongs to its parent.
-
 use crate::{Block, Literal, RValue, Repeat, Statement};
 
 #[derive(Default, Clone, Copy)]
@@ -53,7 +45,6 @@ fn break_guard(statement: &Statement) -> bool {
         && branch.else_block.lock().0.iter().all(trivia)
 }
 
-/// `if c then return x end`: the `return`.
 fn return_guard(statement: &Statement) -> Option<Statement> {
     let Statement::If(branch) = statement else { return None; };
     let then = branch.then_block.lock();
@@ -65,12 +56,9 @@ fn return_guard(statement: &Statement) -> Option<Statement> {
 }
 
 fn cleanup_block(block: &mut Block, else_arm: bool) -> Flow {
-    // Keep an existing elseif chain together. Its children are still visited.
     let elseif = else_arm && singleton_if(block);
     let mut flow = Flow::default();
     let last = block.0.iter().rposition(|statement| !trivia(statement));
-    // Where this block changes: whether the statement there stays, and what
-    // comes after it.
     let mut edits: Vec<(usize, bool, Vec<Statement>)> = Vec::new();
     for (index, statement) in block.0.iter_mut().enumerate() {
         match statement {
@@ -105,7 +93,6 @@ fn cleanup_block(block: &mut Block, else_arm: bool) -> Flow {
                     {
                         let Statement::If(branch) = body.0.remove(head) else { unreachable!() };
                         node.condition = crate::flatten_guards::negate(branch.condition);
-                        // Continues reevaluate this same head test, including its effects.
                         let comments = branch.then_block.lock().0.iter().filter(|s| trivia(s)).cloned()
                             .chain(branch.else_block.lock().0.iter().filter(|s| trivia(s)).cloned())
                             .collect::<Vec<_>>();
@@ -114,8 +101,6 @@ fn cleanup_block(block: &mut Block, else_arm: bool) -> Flow {
                         && let Some(head) = body.0.iter().position(|statement| !trivia(statement))
                         && let Some(ret) = return_guard(&body.0[head])
                     {
-                        // Leaving only by returns, nothing after the loop runs
-                        // but this exit: `while c do ... end; return x`.
                         let Statement::If(branch) = body.0.remove(head) else { unreachable!() };
                         node.condition = crate::flatten_guards::negate(branch.condition);
                         after_loop = Some(ret);
@@ -126,8 +111,6 @@ fn cleanup_block(block: &mut Block, else_arm: bool) -> Flow {
                 {
                     let mut body = node.block.lock();
                     if let Some(end) = body.0.iter().rposition(|statement| !trivia(statement)) {
-                        // The loop runs once. Flattening is safe only when no
-                        // earlier exit would be retargeted to an enclosing loop.
                         if matches!(body.0[end], Statement::Break(_))
                             && body_flow.breaks == 1 && !declares_local(&body)
                         {
@@ -137,7 +120,6 @@ fn cleanup_block(block: &mut Block, else_arm: bool) -> Flow {
                         }
                         if break_guard(&body.0[end]) {
                             let Statement::If(branch) = body.0.remove(end) else { unreachable!() };
-                            // Preserve comments belonging to the removed latch.
                             body.0.extend(branch.then_block.lock().0.iter().filter(|s| trivia(s)).cloned());
                             body.0.extend(branch.else_block.lock().0.iter().filter(|s| trivia(s)).cloned());
                             let replacement = Repeat::new(branch.condition, Block(std::mem::take(&mut body.0)));
@@ -171,8 +153,6 @@ fn cleanup_block(block: &mut Block, else_arm: bool) -> Flow {
             if kept {
                 output.push(statement);
             }
-            // A chain of nested one-shot wrappers passes the same buffer
-            // outward without copying it at every nesting level.
             if output.is_empty() {
                 output = after;
             } else {

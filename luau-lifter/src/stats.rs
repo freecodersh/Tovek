@@ -1,8 +1,3 @@
-//! `--stats-json`: what the de-inliners rebuilt and refused, per script
-//! ([`ast::reconstruction_stats::Stats`]). Each completed decompilation adds
-//! its script; [`write_json`] writes them all, sorted by name, when the
-//! process finishes. Off by default: an unrequested run computes nothing.
-
 use std::{
     io::{self, BufWriter, Write},
     path::PathBuf,
@@ -13,7 +8,6 @@ use ast::reconstruction_stats::Stats;
 
 struct Sink {
     path: PathBuf,
-    /// The name of a script decompiled without one (the single-file CLI).
     unnamed: String,
     scripts: Mutex<Vec<(String, Stats)>>,
 }

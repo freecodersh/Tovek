@@ -1,52 +1,3 @@
-//! Keep the identity of a closure that one bytecode constant shares.
-//!
-//! Luau loads a closure whose captures never change with DUPCLOSURE: every
-//! load of one constant yields the same object while the captured values
-//! stay rawequal (`lvmexecute.cpp`, `LOP_DUPCLOSURE`). Luau's `-O2` inliner
-//! compiles one function literal at every inlined call site against that one
-//! constant, so `x.callback == y.callback` holds in the bytecode. Printed as
-//! two literals, the copies would recompile to two constants and compare
-//! unequal.
-//!
-//! When two or more copies escape (anything but a call reads them), they
-//! become one binding, declared right before the first statement making a
-//! copy, in the innermost block holding them all:
-//!
-//! ```lua
-//! print(({ cb = function() return 2 end }).cb == ({ cb = function() return 2 end }).cb)
-//! -- becomes
-//! local function cb() return 2 end
-//! print(({ cb = cb }).cb == ({ cb = cb }).cb)
-//! ```
-//!
-//! The copies must capture the same locals, each visible there and never
-//! written after its declaration, or an upvalue of the function (one cell for
-//! every copy), so the one closure captures what each copy did. A recursive
-//! `local function` copy captures itself, the shared closure: the first copy's
-//! declaration becomes the binding and the others read it. Copies that only
-//! calls read keep their literals: nothing can compare them. Escaping copies
-//! that capture different variables stay separate: in the bytecode they are
-//! one object only while the values happen to be equal, which no source
-//! spells without the helper (README, "Output and validation").
-//!
-//! The constant also caches: the first run of any copy fills it with that
-//! copy's captured values, and a later run reuses the closure only while its
-//! own values stay rawequal to those, making a new closure otherwise. Copies
-//! capturing different values are thus unlike separate literals, each with
-//! a constant of its own. Where one copy runs before every other (it runs
-//! whenever its statement does, and that statement comes first), another
-//! copy whose captures can never equal the first one's values (bound to a
-//! different constant, or to a literal of a different function) makes a new
-//! closure on every run. [`LoadedConstants::mark_uncached_copies`] marks such
-//! a copy made anew right after linking (its `closure_constant` cleared), so
-//! every later pass treats it as the NEWCLOSURE it behaves as: the
-//! de-inliner may rebuild it into a call of its helper, which makes a new
-//! closure too, and [`crate::fresh_closures`] keeps it new where it stays a
-//! literal.
-//!
-//! Most chunks have no copies at all. [`LoadedConstants`], filled while
-//! lifting, tells so without walking the tree.
-
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use triomphe::Arc;
@@ -56,25 +7,13 @@ use crate::{
     inline_temps::collect_closures_in_statement,
 };
 
-/// One constant of one prototype: `(prototype, constant slot)`.
 type Key = (usize, usize);
 
-/// A position in a function body: a statement index, and which block of that
-/// statement the path continues into (`None`: the statement's own values).
 type Step = (usize, Option<u8>);
 
-/// The closures the chunk's DUPCLOSURE instructions load, recorded while
-/// lifting. Two literals of one function body load one constant only when
-/// its prototype loads it at two instructions, or when a pass copied one
-/// literal: tail duplication shares the copied closure's function, and no
-/// pass before [`share_closure_constants`] builds a function with a constant
-/// slot of its own. With neither, the walk is skipped.
 #[derive(Default)]
 pub struct LoadedConstants {
-    /// Some prototype loads one closure constant at two instructions.
     repeated: bool,
-    /// Every closure a DUPCLOSURE loads. Besides this list, only the tree
-    /// holds them once the lifter's own tables are gone.
     functions: Vec<Arc<Mutex<Function>>>,
 }
 
@@ -92,8 +31,6 @@ impl LoadedConstants {
         self.repeated |= slots.windows(2).any(|pair| pair[0] == pair[1]);
     }
 
-    /// Whether two literals of one function body can load one constant: a
-    /// repeated load, or a function that two places of the tree share.
     fn may_repeat(&self) -> bool {
         if self.repeated {
             crate::telemetry::count("closure_identity_repeated_loads", 1);
@@ -145,8 +82,6 @@ fn key(closure: &Closure) -> Option<Key> {
     Some((function.bytecode_proto_id?, function.closure_constant?))
 }
 
-/// The keyed closure literals of one function body (nested functions aside),
-/// and the functions nested in it.
 fn census(body: &Block) -> (FxHashMap<Key, usize>, Vec<by_address::ByAddress<Arc<Mutex<Function>>>>) {
     let mut nested = Vec::new();
     let mut counts = FxHashMap::<Key, usize>::default();
@@ -161,7 +96,6 @@ fn census(body: &Block) -> (FxHashMap<Key, usize>, Vec<by_address::ByAddress<Arc
     (counts, nested)
 }
 
-/// Whether some function body in `body` holds two literals of one constant.
 #[cfg(debug_assertions)]
 fn repeats_a_constant(body: &Block, visited: &mut FxHashSet<usize>) -> bool {
     let (counts, nested) = census(body);
@@ -173,7 +107,6 @@ fn repeats_a_constant(body: &Block, visited: &mut FxHashSet<usize>) -> bool {
 
 fn share_in_function(body: &mut Block, parameters: &[RcLocal], visited: &mut FxHashSet<usize>) {
     let (counts, nested) = census(body);
-    // De-inline copies can share one body: each is shared once.
     for function in nested {
         if visited.insert(Arc::as_ptr(&function.0) as usize) {
             let mut function = function.lock();
@@ -195,14 +128,10 @@ fn share_in_function(body: &mut Block, parameters: &[RcLocal], visited: &mut FxH
 struct Site {
     path: Vec<Step>,
     upvalues: Vec<Upvalue>,
-    /// The local of `f = function() ... end`, and whether the statement
-    /// declares it (`local function f`).
     bound: Option<(RcLocal, bool)>,
 }
 
 impl Site {
-    /// `local function f() ... f ... end`: the closure capturing its own
-    /// binding, which in the bytecode is the shared closure itself.
     fn captures_itself(&self, upvalue: &Upvalue) -> bool {
         matches!((upvalue, &self.bound), (Upvalue::Copy(local), Some((bound, _))) if local == bound)
     }
@@ -223,7 +152,6 @@ fn share_copies(body: &mut Block, key: Key, facts: &FunctionFacts) {
             }
         });
     });
-    // A copy bound to a local whose every read calls it cannot be compared.
     let escaping = copies.iter().filter(|copy| copy.bound.as_ref().is_none_or(|(local, _)| facts.escapes(local))).count();
     if escaping < 2 {
         return;
@@ -247,12 +175,9 @@ fn share_copies(body: &mut Block, key: Key, facts: &FunctionFacts) {
     let stable = first.upvalues.iter().all(|upvalue| first.captures_itself(upvalue) || match upvalue {
         Upvalue::Copy(local) => !facts.declared.contains(local)
             || visible.contains(local) && facts.writes(local) == 0,
-        // A reference to a local of this function would see its writes.
         Upvalue::Ref(local) => !facts.declared.contains(local),
     });
     let captures_itself = first.upvalues.iter().any(|upvalue| first.captures_itself(upvalue));
-    // A copy capturing itself: the first copy's definition moves up as the
-    // shared binding, and its body keeps naming that binding.
     let definition = if captures_itself { definition_start(body, first, facts) } else { None };
     if !same_captures || !stable || captures_itself && definition.is_none() {
         crate::telemetry::count("closure_identity_unshared", 1);
@@ -285,18 +210,13 @@ fn share_copies(body: &mut Block, key: Key, facts: &FunctionFacts) {
     declare_copies(body, &shared);
 }
 
-/// What a capture holds whenever a copy runs, as far as telling copies apart
-/// goes: a local declared with a constant, or with a literal of a function,
-/// and never written.
 #[derive(Clone)]
 enum Held {
     Constant(crate::Literal),
-    /// A closure of this bytecode prototype.
     Closure(usize),
 }
 
 impl Held {
-    /// Whether no value `self` holds is ever rawequal to one `other` holds.
     fn never_equals(&self, other: &Held) -> bool {
         use crate::Literal::*;
         match (self, other) {
@@ -304,13 +224,11 @@ impl Held {
             (Held::Constant(a), Held::Constant(b)) => match (a, b) {
                 (Nil, Nil) => false,
                 (Boolean(a), Boolean(b)) => a != b,
-                // `0 == -0`, and NaN equals nothing, itself included.
                 (Number(a), Number(b)) => a != b,
                 (Integer(a), Integer(b)) => a != b,
                 (String(a), String(b)) => a != b,
                 (Vector(a, b, c), Vector(x, y, z)) => a != x || b != y || c != z,
                 (VectorD(a, b, c), VectorD(x, y, z)) => a != x || b != y || c != z,
-                // A number and an integer, or a vector in each encoding.
                 (Number(_) | Integer(_), Number(_) | Integer(_)) | (Vector(..) | VectorD(..), Vector(..) | VectorD(..)) => {
                     false
                 }
@@ -334,8 +252,6 @@ fn mark_in_function(body: &Block, parameters: &[RcLocal], visited: &mut FxHashSe
         return;
     }
     keys.sort_unstable();
-    // Which copy runs first is read off the nesting of blocks, which a
-    // `goto` would bypass.
     let mut jumps = false;
     walk(body, &mut Vec::new(), &mut |statement, _| {
         jumps |= matches!(statement, Statement::Goto(_) | Statement::Label(_));
@@ -368,8 +284,6 @@ fn mark_in_function(body: &Block, parameters: &[RcLocal], visited: &mut FxHashSe
     }
 }
 
-/// One closure literal loading the constant, and whether it runs every time
-/// its statement does (no `and`, `or` or `if` expression arm holds it).
 struct Load {
     path: Vec<Step>,
     upvalues: Vec<Upvalue>,
@@ -413,9 +327,6 @@ fn mark_copies(body: &Block, key: Key, held: &FxHashMap<RcLocal, Held>, marked: 
     }
 }
 
-/// Every closure literal of a statement's own values, and whether it is
-/// evaluated whenever the statement is: neither the right operand of `and`
-/// or `or` nor an arm of an `if` expression holds it.
 fn closures_with_guards(statement: &Statement, visit: &mut impl FnMut(&Closure, bool)) {
     fn values(value: &RValue, always: bool, visit: &mut impl FnMut(&Closure, bool)) {
         match value {
@@ -451,13 +362,6 @@ fn closures_with_guards(statement: &Statement, visit: &mut impl FnMut(&Closure, 
     });
 }
 
-/// Whether the copy at `first` runs before the one at `other` can, on every
-/// path: `first` runs whenever its statement does, and either that statement
-/// comes first in the innermost block holding both, reached through blocks
-/// that always run (a `repeat` body, a numeric `for` that makes a trip, a
-/// `while true`) with no `break` or `continue` before it, or it is the
-/// condition (or the loop's values) of the statement holding `other` in a
-/// block.
 fn runs_before(body: &Block, first: &[Step], other: &[Step]) -> bool {
     let common = first.iter().zip(other).take_while(|(a, b)| a == b && a.1.is_some()).count();
     let (Some(&(at, child)), Some(&(other_at, other_child))) = (first.get(common), other.get(common)) else {
@@ -478,14 +382,10 @@ fn runs_before(body: &Block, first: &[Step], other: &[Step]) -> bool {
     before
 }
 
-/// Whether running the statement `steps[0]` names in `block` always reaches
-/// the copy `steps` lead to.
 fn always_reaches(block: &Block, steps: &[Step]) -> bool {
     let Some((&(index, child), rest)) = steps.split_first() else { return false };
     let statement = &block.0[index];
     let Some(child) = child else {
-        // The copy is in this statement's own values. A `repeat` reads its
-        // condition only after a body that may break out.
         return rest.is_empty() && !matches!(statement, Statement::Repeat(_));
     };
     let enters = match statement {
@@ -507,8 +407,6 @@ fn always_reaches(block: &Block, steps: &[Step]) -> bool {
     !nested.0[..next].iter().any(leaves_loop) && always_reaches(&nested, rest)
 }
 
-/// Whether a statement can leave the loop around it other than by leaving
-/// the function: a `break` or `continue` outside any inner loop (or a goto).
 fn leaves_loop(statement: &Statement) -> bool {
     match statement {
         Statement::Break(_) | Statement::Continue(_) | Statement::Goto(_) => true,
@@ -519,9 +417,6 @@ fn leaves_loop(statement: &Statement) -> bool {
     }
 }
 
-/// Where the first copy's definition starts: its own statement for `local
-/// function f`, or the bare `local f` right before `f = function`. `None`
-/// when `f` has another write, which a copy reading `f` could see.
 fn definition_start(body: &Block, site: &Site, facts: &FunctionFacts) -> Option<usize> {
     let (local, declares) = site.bound.as_ref()?;
     let (block_path, last) = site.path.split_at(site.path.len() - 1);
@@ -543,7 +438,6 @@ fn is_bare_declaration(statement: &Statement, local: &RcLocal) -> bool {
         && matches!(assign.left.as_slice(), [LValue::Local(declared)] if declared == local))
 }
 
-/// `local f` then `f = shared`, where a copy was, as `local f = shared`.
 fn declare_copies(block: &mut Block, shared: &RcLocal) {
     let mut index = 1;
     while index < block.0.len() {
@@ -575,8 +469,6 @@ fn key_matches(closure: &Closure, key: Key) -> bool {
     self::key(closure) == Some(key)
 }
 
-/// The innermost block holding every copy, and the index of the first
-/// statement in it that makes one.
 fn shared_position(copies: &[Site]) -> Option<(Vec<Step>, usize)> {
     let first = &copies.first()?.path;
     let mut depth = 0;
@@ -587,15 +479,10 @@ fn shared_position(copies: &[Site]) -> Option<(Vec<Step>, usize)> {
     Some((first[..depth].to_vec(), index))
 }
 
-/// What one function declares and writes, nested functions' writes included.
 struct FunctionFacts {
     parameters: Vec<RcLocal>,
-    /// Declared in this function (parameters, `local`, loop variables).
     declared: FxHashSet<RcLocal>,
-    /// Writes by statements other than a declaration, here and in nested
-    /// functions.
     writes: FxHashMap<RcLocal, usize>,
-    /// Read as anything but a call's function.
     escaping_reads: FxHashMap<RcLocal, usize>,
 }
 
@@ -614,7 +501,6 @@ impl FunctionFacts {
         facts
     }
 
-    /// Writes and non-call reads in `body` and every function nested in it.
     fn census(&mut self, body: &Block, visited: &mut FxHashSet<usize>) {
         let mut nested = Vec::new();
         walk(body, &mut Vec::new(), &mut |statement, _| {
@@ -625,8 +511,6 @@ impl FunctionFacts {
                 }
                 true
             });
-            // Reads minus the captures (the closure body's reads count) and
-            // minus calls of a local.
             statement.visit_local_reads(&mut |local| {
                 *self.escaping_reads.entry(local.clone()).or_default() += 1;
                 true
@@ -672,7 +556,6 @@ impl FunctionFacts {
         self.escaping_reads.get(local).is_some_and(|&count| count > 0)
     }
 
-    /// Locals in scope right before statement `index` of the block at `path`.
     fn visible_at(&self, body: &Block, (path, index): &(Vec<Step>, usize)) -> FxHashSet<RcLocal> {
         let mut visible = self.parameters.iter().cloned().collect::<FxHashSet<_>>();
         let mut block_path = Vec::new();
@@ -681,7 +564,6 @@ impl FunctionFacts {
                 for statement in &block.0[..step_index] {
                     visible.extend(declarations(statement));
                 }
-                // Entering a loop body brings its variables into scope.
                 if child.is_some() {
                     match &block.0[step_index] {
                         Statement::NumericFor(numeric_for) => {
@@ -698,8 +580,6 @@ impl FunctionFacts {
     }
 }
 
-/// The locals a statement declares in its block (`local`), or a loop's
-/// variables, which its body declares.
 fn declarations(statement: &Statement) -> Vec<RcLocal> {
     match statement {
         Statement::Assign(assign) if assign.prefix => {
@@ -711,7 +591,6 @@ fn declarations(statement: &Statement) -> Vec<RcLocal> {
     }
 }
 
-/// Every statement of a function body (not of nested functions), with its path.
 fn walk(block: &Block, path: &mut Vec<Step>, visit: &mut impl FnMut(&Statement, &[Step])) {
     for (index, statement) in block.0.iter().enumerate() {
         path.push((index, None));
@@ -726,8 +605,6 @@ fn walk(block: &Block, path: &mut Vec<Step>, visit: &mut impl FnMut(&Statement, 
     }
 }
 
-/// The blocks of a statement, by position: an `if`'s then and else blocks,
-/// a loop's body.
 fn child_block(statement: &Statement, child: u8) -> Option<&Arc<Mutex<Block>>> {
     match (statement, child) {
         (Statement::If(r#if), 0) => Some(&r#if.then_block),
@@ -760,7 +637,6 @@ fn with_block(block: &mut Block, path: &[Step], visit: &mut impl FnMut(&mut Bloc
     }
 }
 
-/// Every copy in the function body reads `shared`; `kept` takes the first.
 fn replace_copies(block: &mut Block, key: Key, shared: &RcLocal, kept: &mut Option<RValue>) {
     for statement in &mut block.0 {
         statement.traverse_rvalues(&mut |value| {
@@ -798,7 +674,6 @@ mod tests {
         Call::new(RValue::Global(Global::from("print")), arguments).into()
     }
 
-    /// `print({cb = function() end}, {cb = function() end})`: one closure.
     #[test]
     fn escaping_copies_of_one_constant_share_one_binding() {
         let mut block = Block(vec![print(vec![table(closure(Some(3), vec![])), table(closure(Some(3), vec![]))])]);
@@ -808,7 +683,6 @@ mod tests {
         assert!(text.starts_with("local function"), "{text}");
     }
 
-    /// A NEWCLOSURE copy is a new object each time, as two literals are.
     #[test]
     fn fresh_closures_stay_literals() {
         let mut block = Block(vec![print(vec![table(closure(None, vec![])), table(closure(None, vec![]))])]);
@@ -816,7 +690,6 @@ mod tests {
         assert_eq!(block.to_string().matches("function").count(), 2);
     }
 
-    /// Two inlined `local function f() ... f() ... end` copies, only called.
     #[test]
     fn copies_only_called_keep_their_literals() {
         let (first, second) = (RcLocal::default(), RcLocal::default());
@@ -826,7 +699,6 @@ mod tests {
             assign.into()
         };
         let call = |local: &RcLocal| -> Statement { Call::new(local.clone().into(), vec![]).into() };
-        // `t = f()`: a one-result call is a `Select`.
         let store = |local: &RcLocal| -> Statement {
             Assign::new(vec![RcLocal::default().into()], vec![Select::Call(Call::new(local.clone().into(), vec![])).into()]).into()
         };
@@ -836,8 +708,6 @@ mod tests {
         assert_eq!(block.to_string().matches("function").count(), 2);
     }
 
-    /// Copies capturing different locals are one object only while the values
-    /// are equal: they stay literals.
     #[test]
     fn copies_capturing_different_values_stay_literals() {
         let (a, b) = (RcLocal::default(), RcLocal::default());
@@ -858,8 +728,6 @@ mod tests {
         assert_eq!(block.to_string().matches("function").count(), 2);
     }
 
-    /// The same capture, declared before both copies and never written: the
-    /// binding goes after that declaration, in the block holding both copies.
     #[test]
     fn shared_binding_follows_its_captures() {
         let value = RcLocal::default();
@@ -876,9 +744,6 @@ mod tests {
         assert_eq!(block.to_string().matches("function").count(), 1);
     }
 
-    /// Two inlined `local function f() ... f ... end` copies that escape: the
-    /// first definition is the shared closure, the second copy reads it. The
-    /// lifter writes such a definition as `local f` then `f = function`.
     #[test]
     fn escaping_recursive_copies_share_the_first_binding() {
         for separate_declaration in [false, true] {
@@ -898,7 +763,6 @@ mod tests {
             share_closure_constants(&mut block);
             let text = block.to_string();
             assert_eq!(text.matches("function").count(), 1, "{text}");
-            // The second copy is `local second = first`, right before its use.
             let copy = block.0.iter().position(|statement| matches!(statement, Statement::Assign(assign)
                 if assign.prefix && assign.right == [RValue::Local(first.clone())])).expect(&text);
             assert!(matches!(&block.0[copy + 1], Statement::Call(_)), "{text}");
@@ -906,9 +770,6 @@ mod tests {
         }
     }
 
-    /// The gate: a prototype loading one constant twice, or one literal two
-    /// places of the tree share (a pass copied it), lets the walk run; a
-    /// constant loaded once and held once skips it.
     #[test]
     fn loaded_constants_skip_the_walk_only_without_copies() {
         let function = || Arc::new(Mutex::new(Function { bytecode_proto_id: Some(1), closure_constant: Some(3), ..Function::default() }));
@@ -920,8 +781,6 @@ mod tests {
         loaded.record_prototype([&first, &second].into_iter());
         assert!(loaded.may_repeat(), "one prototype loads slot 3 twice");
 
-        // The test's own handle is dropped: only the list and the tree hold
-        // a function, as in the pipeline.
         let copied = function();
         let mut loaded = LoadedConstants::default();
         loaded.record_prototype(std::iter::once(&copied));
@@ -941,7 +800,6 @@ mod tests {
         assert_eq!(block.0.len(), 1);
     }
 
-    /// A capture written after its declaration may differ between copies.
     #[test]
     fn written_capture_stays_literals() {
         let value = RcLocal::default();
@@ -958,8 +816,6 @@ mod tests {
         assert_eq!(block.to_string().matches("function").count(), 2);
     }
 
-    /// `local function h() end` for a prototype, then `t = <copy of K
-    /// capturing h>`: one loop body of `bindk(h)` -O2 inlined.
     fn bound_copy(prototype: usize) -> (Block, Arc<Mutex<Function>>) {
         let h = RcLocal::default();
         let bound = Function { bytecode_proto_id: Some(prototype), ..Function::default() };
@@ -976,9 +832,6 @@ mod tests {
         crate::NumericFor::new(Literal::Number(1.0).into(), limit, Literal::Number(1.0).into(), RcLocal::default(), body).into()
     }
 
-    /// `for i = 1, 2 do <bindk(h1)> end; repeat <bindk(h2)> until true`: the
-    /// first copy fills the constant's cache with `h1`; `h2`, a closure of
-    /// another function, never equals it, so the second copy is made anew.
     #[test]
     fn a_copy_another_copy_cached_differently_is_made_anew() {
         let loaded = LoadedConstants { repeated: true, functions: Vec::new() };
@@ -993,9 +846,6 @@ mod tests {
         assert_eq!(second.lock().closure_constant, None);
     }
 
-    /// Unmarked: the first copy in a loop that may make no trip (no copy is
-    /// known to run first), copies of one prototype's closures, or no
-    /// repeated load at all.
     #[test]
     fn a_copy_may_share_when_the_first_run_or_the_values_are_unknown() {
         let unknown_trips = || {

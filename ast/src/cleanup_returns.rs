@@ -1,29 +1,3 @@
-//! Remove redundant trailing void `return` statements from function bodies.
-//!
-//! The Luau lifter materialises the implicit return at the end of every function
-//! as an explicit value-less `return`. Source code almost never writes that — a
-//! function simply falls off its end — so the machine-shaped tail reads worse
-//! than the original:
-//!
-//! ```luau
-//! local function onDone()
-//!     setState(false)
-//!     return        -- <- redundant; the function returns nothing either way
-//! end
-//! ```
-//!
-//! This pass strips that trailing value-less return from every closure/function
-//! body so the output matches idiomatic source.
-//!
-//! Scope: only the *function/chunk tail* — the last statement of a body. Returns
-//! inside nested branches / loop tails are deliberately left untouched: a `return` there is a real
-//!     early exit (it skips the rest of the enclosing function), not a
-//!     fall-through no-op, so removing it would change control flow.
-//!
-//! Dropping a value-less tail return is always semantics-preserving: in Luau a
-//! function ending in `return` (no values) returns exactly the same zero values
-//! as one that simply runs off its end.
-
 use crate::{Block, Literal, LocalRw, RValue, RcLocal, Return, Statement};
 
 /// Entry point. Falling off the end of a chunk and `return` with zero values are
@@ -56,11 +30,9 @@ fn after_loop(block: &mut Block) {
     block.0.push(found.into());
 }
 
-/// The ways out of a loop.
 #[derive(Default)]
 struct Exits {
     returned: Option<Return>,
-    /// Some other way than the RETURN of `returned`.
     others: bool,
     declared: rustc_hash::FxHashSet<RcLocal>,
 }
@@ -98,8 +70,6 @@ fn break_at_returns(block: &mut Block) {
     }
 }
 
-/// Recurse through control-flow blocks belonging to one function without
-/// mistaking a branch tail for the function tail.
 fn clean_same_function_block(block: &mut Block) {
     truncate_after_unconditional_transfer(block);
     for statement in &mut block.0 {
@@ -107,10 +77,6 @@ fn clean_same_function_block(block: &mut Block) {
     }
 }
 
-/// Luau's grammar requires `return` to be the last statement in its block, and
-/// anything after an unconditional return/break/continue is unreachable anyway.
-/// Preserve legacy low-level blocks containing labels: an external goto may
-/// enter their suffix, so ordinary fallthrough reasoning is insufficient there.
 fn truncate_after_unconditional_transfer(block: &mut Block) {
     let Some(terminal) = block.0.iter().position(|statement| {
         matches!(
@@ -151,13 +117,7 @@ fn strip_trailing_void_return(body: &mut Block) {
     strip_tail(body, true);
 }
 
-/// Drop a value-less return that ends a block in tail position: the function
-/// body, and every arm of an `if` that is itself in tail position, where the
-/// return skips nothing either. A then-arm keeps its only statement so no
-/// empty arm is left behind (`if c then return end` is a real guard shape).
 fn strip_tail(block: &mut Block, may_empty: bool) {
-    // Skip trailing `Empty` placeholders (they render to nothing) to find the
-    // real last statement.
     let Some(pos) = block.0.iter().rposition(|s| !matches!(s, Statement::Empty(_))) else {
         return;
     };
@@ -176,10 +136,6 @@ fn strip_tail(block: &mut Block, may_empty: bool) {
     }
 }
 
-/// In tail position, `if c then A return end` followed only by an `if` is
-/// that `if` as the guard's `elseif`: the return merely skipped it
-/// (`if c then A elseif d then B end`). A value return stays a guard, and so
-/// does a guard with no other statement.
 fn merge_tail_guards(block: &mut Block) {
     loop {
         let mut real = (0..block.0.len()).rev().filter(|&i| !matches!(block.0[i], Statement::Empty(_)));
@@ -206,9 +162,6 @@ fn merge_tail_guards(block: &mut Block) {
     }
 }
 
-/// `if c then A else B return end` in tail position, whose return the source
-/// writes, is the guard `if not c then B return end A`; the same the other
-/// way around.
 fn lift_after_written_return(block: &mut Block) {
     let Some(pos) = block.0.iter().rposition(|s| !matches!(s, Statement::Empty(_))) else { return };
     let Statement::If(branch) = &mut block.0[pos] else { return };
@@ -228,7 +181,6 @@ fn lift_after_written_return(block: &mut Block) {
     strip_tail(block, false);
 }
 
-/// [`strip_tail`], unless the source writes the return.
 fn strip_arm(block: &mut Block, may_empty: bool) {
     if !crate::source_lines::ends_in_written_return(block) {
         strip_tail(block, may_empty);
@@ -304,8 +256,6 @@ mod tests {
 
     #[test]
     fn strips_void_returns_ending_tail_if_arms() {
-        // `if c then a() return elseif d then return else b() return end`
-        // at the function tail: no arm return skips anything.
         let inner = If::new(
             global("d"),
             Block(vec![void_return()]),
@@ -321,8 +271,6 @@ mod tests {
 
         cleanup_redundant_returns(&mut block);
 
-        // A then-arm keeps its only `return`: dropping it would leave an
-        // empty arm (`if d then return end` is a real guard).
         assert_eq!(
             f.lock().body.to_string(),
             "if c then\n\ta()\nelseif d then\n\treturn\nelse\n\tb()\nend"
@@ -331,7 +279,6 @@ mod tests {
 
     #[test]
     fn tail_guards_before_a_final_if_become_an_elseif_chain() {
-        // `if a then x() return end if b then y() return end if c then z() end`
         let guard = |name: &str, action: &str| {
             If::new(global(name), Block(vec![call(action), void_return()]), Block::default()).into()
         };
@@ -383,7 +330,6 @@ mod tests {
 
     #[test]
     fn preserves_return_inside_nested_branch() {
-        // The early `return` inside the `if` is a real exit, not a tail no-op.
         let f = function(vec![
             If::new(global("cond"), Block(vec![void_return()]), Block(vec![])).into(),
             call("after"),
@@ -409,7 +355,6 @@ mod tests {
 
         cleanup_redundant_returns(&mut block);
 
-        // tail `return` gone; the early `return` inside the `if` is preserved.
         assert_eq!(
             f.lock().body.to_string(),
             "if cond then\n\treturn\nend\n\nafter()"
@@ -445,7 +390,6 @@ mod tests {
 
         cleanup_redundant_returns(&mut block);
 
-        // The value-less return before the trailing `Empty` placeholder is gone.
         let body = f.lock();
         assert!(!body
             .body
@@ -467,9 +411,6 @@ mod tests {
 
     #[test]
     fn cleans_closure_defined_inside_if_body() {
-        // The closure lives inside an `if` block of the *current* function, so it
-        // is reached only by the control-flow recursion (case 2), not by the
-        // top-level rvalue scan — its own tail return must still be stripped.
         let f = function(vec![call("inner"), void_return()]);
         let mut block = Block(vec![If::new(
             global("cond"),
@@ -485,9 +426,6 @@ mod tests {
 
     #[test]
     fn keeps_void_return_followed_by_trailing_label() {
-        // A `::label::` after the tail return may be a backward-`goto` target, so
-        // the void return is not actually the tail — the pass conservatively
-        // refuses to strip when the last non-`Empty` statement is not the return.
         let f = function(vec![
             call("step"),
             void_return(),
@@ -508,16 +446,12 @@ mod tests {
 
     #[test]
     fn cleans_closure_in_return_value_position() {
-        // The closure is reached through a `return <closure>` rvalue — verifies
-        // `post_traverse_rvalues` covers return-value position.
         let inner = function(vec![call("inner"), void_return()]);
         let outer = function(vec![Return::new(vec![closure(&inner)]).into()]);
         let mut block = Block(vec![Call::new(global("use"), vec![closure(&outer)]).into()]);
 
         cleanup_redundant_returns(&mut block);
 
-        // outer's tail `return <closure>` is a value return -> preserved;
-        // the returned closure's own void tail -> stripped.
         assert!(matches!(&outer.lock().body.0[0], Statement::Return(r) if r.values.len() == 1));
         assert_eq!(inner.lock().body.to_string(), "inner()");
     }

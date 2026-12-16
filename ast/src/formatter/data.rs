@@ -1,6 +1,3 @@
-//! Layout for generated data without source line hints. Keep the ordinary
-//! value writer for table elements so source maps cover the same literals.
-
 use std::fmt::{self, Write};
 
 use super::{Formatter, IndentationMode, PREFERRED_LINE_WIDTH};
@@ -57,9 +54,6 @@ impl<W: fmt::Write> Formatter<'_, W> {
             return write!(self.output, "{literal}");
         }
 
-        // In a binary literal, backslash-z consumes subsequent whitespace.
-        // Wrap only between complete tokens. The first payload space after
-        // a break needs a decimal escape, including before another digit.
         let mut column = self.column() + 1;
         let mut token = String::with_capacity(4);
         self.output.write_char('"')?;
@@ -71,7 +65,6 @@ impl<W: fmt::Write> Formatter<'_, W> {
                 Self::write_escaped_byte(&mut token, byte, bytes.get(index + 1).copied())?;
             }
             if column + token.len() + 2 > PREFERRED_LINE_WIDTH {
-                // A source comment here would become part of the literal.
                 writeln!(self.output, "\\z")?;
                 self.indentation_mode
                     .display(&mut self.output, self.indentation_level + 1)?;

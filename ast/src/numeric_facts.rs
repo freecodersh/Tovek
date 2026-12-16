@@ -1,5 +1,3 @@
-//! Small runtime proofs for late motion, independent of names/type hints.
-//! Only single-write declarations and checked numeric-for counters seed facts.
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
 use crate::{BinaryOperation, Block, LValue, Literal, RValue, RcLocal, Statement, UnaryOperation};
@@ -11,7 +9,6 @@ fn primitive(value: &RValue, numbers: &FxHashSet<RcLocal>, remaining: &mut usize
     if *remaining == 0 || depth >= 64 { return None; }
     *remaining -= 1;
     match value {
-        // Non-finite numbers and pi are emitted through environment lookups.
         RValue::Literal(Literal::Number(n))
             if n.is_finite() && n.abs().to_bits() != std::f64::consts::PI.to_bits() => Some(Primitive::Number),
         RValue::Local(local) if numbers.contains(local) => Some(Primitive::Number),
@@ -37,10 +34,6 @@ pub(crate) fn total(value: &RValue, numbers: &FxHashSet<RcLocal>) -> bool {
 
 #[cfg(test)]
 fn number_result(value: &RValue, numbers: &FxHashSet<RcLocal>) -> bool {
-    // Luau's LEN instruction either produces a number or raises; the VM checks
-    // the result of __len too (pinned lvmutils.cpp, luaV_dolen). The evaluation
-    // itself remains effectful. Only a completed single-write snapshot seeds
-    // this fact; it never grants motion/deletion permission to the LEN node.
     matches!(value, RValue::Unary(unary) if unary.operation == UnaryOperation::Length)
         || primitive(value, numbers, &mut 1024, 0) == Some(Primitive::Number)
 }
@@ -75,7 +68,6 @@ fn collect_reference(block: &Block, usage: &crate::inline_temps::Usages) -> FxHa
         }
     }
     let mut numbers = FxHashSet::default();
-    // Facts only accumulate. A bounded fallback leaves later aliases unknown.
     for _ in 0..16 {
         let before = numbers.len();
         visit(block, usage, &mut numbers);
@@ -84,10 +76,6 @@ fn collect_reference(block: &Block, usage: &crate::inline_temps::Usages) -> FxHa
     numbers
 }
 
-/// Extract the exact numeric proof's prerequisites once. The proof accepts only
-/// numeric literals/locals, numeric unary minus and arithmetic, so its outcome
-/// is the conjunction of these local facts. LEN is a completed numeric snapshot
-/// regardless of its operand, as in the original inference rule.
 fn dependencies(value: &RValue, locals: &mut Vec<RcLocal>, remaining: &mut usize, depth: usize) -> bool {
     if *remaining == 0 || depth >= 64 { return false; }
     *remaining -= 1;
@@ -144,8 +132,6 @@ pub(crate) fn collect(block: &Block, usage: &crate::inline_temps::Usages) -> FxH
             for dependent in dependents {
                 missing[dependent] -= 1;
                 if missing[dependent] == 0 {
-                    // Earlier candidates observe this fact on the next legacy
-                    // scan, later candidates observe it in the current scan.
                     pending.insert((round + usize::from(dependent <= index), dependent));
                 }
             }

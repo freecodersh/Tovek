@@ -1,29 +1,8 @@
-//! `--style compact`: write a scalar select as a Luau if-expression.
-//!
-//! ```lua
-//! local mode                          local mode = if flag then "a" else "b"
-//! if flag then mode = "a" else    =>
-//!     mode = "b" end
-//! ```
-//!
-//! Every arm of the `if` chain must be exactly one assignment of one value to
-//! the same local. A select with a value-exact boolean idiom is written as that
-//! idiom (`c and t`, `not c or t`) instead. The expression evaluates the conditions in the same order
-//! and then exactly one arm, which the assignment truncates to one value just
-//! like each arm's own assignment did, so `false`/`nil` and every effect keep
-//! their order. A chain without a final `else` only folds into the local's
-//! declaration, where the missing arm is the declared `nil`.
-//!
-//! Arms stay statements when a value is a function or table literal, or when
-//! the expression would not fit on one readable line.
-
 use crate::{Block, LValue, Literal, LocalRw, RValue, RcLocal, Statement, Traverse};
 use crate::deinline_safety::CaptureSafety;
 use crate::functions::Marked;
 
-/// Longest one-line if-expression (condition and arms) this style writes.
 const MAX_WIDTH: usize = 90;
-/// Longest `if ... elseif ...` chain folded into one expression.
 const MAX_ARMS: usize = 4;
 
 pub fn compact_conditionals(block: &mut Block) {
@@ -33,19 +12,16 @@ pub fn compact_conditionals(block: &mut Block) {
 /// Default presentation: two atomic arms in a value position, at most 72
 /// columns including the assignment/return and four columns per indent.
 pub fn readable_conditionals(block: &mut Block) {
-    // Only a select among the statements makes another.
     let marked = crate::functions::marked(block, holds_select);
     if marked.is_empty() {
         return;
     }
-    // A shared function is told by its owners.
     crate::functions::unowned(block, |block| {
         let safety = CaptureSafety::captures(block);
         rewrite(block, false, 0, Some(&safety), Some(&marked));
     });
 }
 
-/// Whether [`compact_block`] finds a select in one function's statements.
 fn holds_select(block: &Block) -> bool {
     block.0.iter().enumerate().any(|(index, statement)| {
         let mut found = matches!(statement, Statement::If(_)) && (returned_select(statement, block.0.get(index + 1)).is_some() || {
@@ -58,7 +34,6 @@ fn holds_select(block: &Block) -> bool {
     })
 }
 
-/// `marked`: the functions to rewrite; all of them unless given.
 fn rewrite(block: &mut Block, compact: bool, depth: usize, safety: Option<&CaptureSafety>, marked: Option<&Marked>) {
     for statement in &mut block.0 {
         compact_nested(statement, compact, depth, safety, marked);
@@ -67,8 +42,6 @@ fn rewrite(block: &mut Block, compact: bool, depth: usize, safety: Option<&Captu
 }
 
 fn compact_nested(statement: &Statement, compact: bool, depth: usize, safety: Option<&CaptureSafety>, marked: Option<&Marked>) {
-    // shortcut: charge possible multiline groups even when they stay flat;
-    // use the formatter's exact layout if these conservative skips matter.
     let value_depth = depth + usize::from(!compact && match statement {
         Statement::Call(call) => call.arguments.len() > 1,
         Statement::MethodCall(call) => call.arguments.len() > 1,
@@ -79,7 +52,6 @@ fn compact_nested(statement: &Statement, compact: bool, depth: usize, safety: Op
     statement.visit_lvalues(&mut |left| left.visit_rvalues(&mut |value| {
         compact_nested_value(value, compact, value_depth, safety, marked); true
     }));
-    // Shared blocks can print at different depths, just like shared function bodies.
     let rewrite_child = |child: &triomphe::Arc<parking_lot::Mutex<Block>>| {
         if compact || triomphe::Arc::strong_count(child) == 1 {
             rewrite(&mut child.lock(), compact, depth + 1, safety, marked);
@@ -101,13 +73,11 @@ fn compact_nested(statement: &Statement, compact: bool, depth: usize, safety: Op
 fn compact_nested_value(value: &RValue, compact: bool, depth: usize, safety: Option<&CaptureSafety>, marked: Option<&Marked>) {
     if let RValue::Closure(closure) = value {
         if marked.is_some_and(|marked| marked.get(&closure.function.0).is_none()) { return; }
-        // shortcut: shared bodies keep statements; use a maximum-depth census if more compaction is needed.
         if !compact && triomphe::Arc::strong_count(&closure.function.0) > 1 { return; }
         rewrite(&mut closure.function.lock().body, compact, depth + 1, safety, marked);
         return;
     }
     let child_depth = depth + usize::from(!compact && match value {
-        // Tables increase the formatter's indentation even when their fields stay flat.
         RValue::Table(_) => true,
         RValue::Call(call) | RValue::Select(crate::Select::Call(call)) => call.arguments.len() > 1,
         RValue::MethodCall(call) | RValue::Select(crate::Select::MethodCall(call)) => call.arguments.len() > 1,
@@ -129,19 +99,14 @@ fn compact_block(block: &mut Block, compact: bool, depth: usize, safety: Option<
             if readable_width(&replacement, depth) || truncates && lays_out(&replacement, depth) {
                 block.0[index] = replacement;
                 if consumes_next { block.0.remove(index + 1); }
-                // It may be the last arm of another.
                 index = index.saturating_sub(1);
                 if !matches!(block.0[index], Statement::If(_)) { index += 1; }
                 continue;
             }
         }
-        // `local x` directly before the chain: the missing arm is its `nil`.
         let declared = index
             .checked_sub(1)
             .and_then(|previous| bare_declaration(&block.0[previous]));
-        // A single assignment can make a captured binding look immutable.
-        // Keep the stores unless another write in this function survives
-        // the fold, e.g. a swap in the following loop.
         if let (Some(target), Some(safety)) = (declared.as_ref(), safety)
             && !safety.uncaptured(target)
         {
@@ -153,8 +118,6 @@ fn compact_block(block: &mut Block, compact: bool, depth: usize, safety: Option<
                 continue;
             }
         }
-        // Luau loads the nil of a `local x`; where none is loaded, the source
-        // had an `if` expression.
         let loads_nil = declared.as_ref().is_some_and(|local| local.0.lock().4.declared_nil
             || !block.0[index - 1].as_assign().unwrap().right.is_empty());
         if !compact && loads_nil { index += 1; continue; }
@@ -193,9 +156,6 @@ fn compact_block(block: &mut Block, compact: bool, depth: usize, safety: Option<
     }
 }
 
-/// `local k = #t + 1; local v = if ...; t[k] = v` on the line of the store is
-/// `t[#t + 1] = if ...`: Luau evaluates the key before the value. How many
-/// declarations went.
 fn stored_at_once(block: &mut Block, at: usize) -> usize {
     let generated = |local: &RcLocal| !local.has_source_binding() && !local.preserve_binding();
     let declared = |statement: &Statement| match statement {
@@ -233,9 +193,6 @@ fn stored_at_once(block: &mut Block, at: usize) -> usize {
     removed
 }
 
-/// `local v = if ...` read once by the next statement, after values that run
-/// no code, on the lines of that statement: the value goes where it is read
-/// (`UDim2.new(0, if c then a else b, 0, 0)`). How many declarations went.
 fn taken_where_read(block: &mut Block, at: usize, depth: usize) -> usize {
     let Some(Statement::Assign(declaration)) = block.0.get(at) else { return 0 };
     let ([LValue::Local(local)], [value @ RValue::IfExpression(_)]) = (&declaration.left[..], &declaration.right[..]) else { return 0 };
@@ -268,9 +225,6 @@ fn taken_where_read(block: &mut Block, at: usize, depth: usize) -> usize {
     1
 }
 
-/// Visits `operand` in the order Luau evaluates it, putting `value` where it
-/// reads `local`; `pure` while what runs before reads nothing that may run
-/// code.
 fn evaluated(operand: &mut RValue, local: &RcLocal, value: &RValue, reads: &mut usize, pure: &mut bool, found: &mut bool) {
     if let RValue::Local(read) = operand && read == local {
         *reads += 1;
@@ -284,18 +238,15 @@ fn evaluated(operand: &mut RValue, local: &RcLocal, value: &RValue, reads: &mut 
         _ => false,
     };
     if !*found && !simple && !matches!(operand, RValue::Call(_) | RValue::MethodCall(_) | RValue::Select(_) | RValue::Table(_)) {
-        // Its operands first, then the operation itself.
         operand.visit_rvalues_mut(&mut |inner| { evaluated(inner, local, value, reads, pure, found); true });
         if !*found { *pure = false; }
         return;
     }
     if simple { return; }
     operand.visit_rvalues_mut(&mut |inner| { evaluated(inner, local, value, reads, pure, found); true });
-    // A call runs after its operands.
     if !*found && matches!(operand, RValue::Call(_) | RValue::MethodCall(_) | RValue::Select(_)) { *pure = false; }
 }
 
-/// `local x` or `local x = nil`, one target.
 fn bare_declaration(statement: &Statement) -> Option<RcLocal> {
     let Statement::Assign(assign) = statement else { return None };
     if !assign.prefix || assign.parallel || assign.left.len() != 1 {
@@ -314,8 +265,6 @@ fn first_assigned_local(statement: &Statement) -> Option<RcLocal> {
     assign.left.first().and_then(LValue::as_local).cloned()
 }
 
-/// The if-expression equivalent to this `if` chain assigning `target`, or
-/// `None` when any arm is not exactly `target = value`.
 fn select_value(statement: &Statement, target: &RcLocal, else_is_nil: bool, depth: usize, compact: bool) -> Option<RValue> {
     let Statement::If(r#if) = statement else { return None };
     if depth >= if compact { MAX_ARMS } else { 1 }
@@ -323,7 +272,6 @@ fn select_value(statement: &Statement, target: &RcLocal, else_is_nil: bool, dept
     {
         return None;
     }
-    // `else_is_nil`: the chain folds into the target's declaration.
     let then_value = arm_value(&r#if.then_block.lock(), target, else_is_nil, compact)?;
     let else_block = r#if.else_block.lock();
     let else_value = match else_block.0.as_slice() {
@@ -335,9 +283,6 @@ fn select_value(statement: &Statement, target: &RcLocal, else_is_nil: bool, dept
     Some(crate::conditional_expressions::select_expression(r#if.condition.clone(), then_value, else_value))
 }
 
-/// The value of an arm that is exactly `target = value`. Folded into the
-/// declaration `local target = ...`, a value reading `target` would read an
-/// outer binding instead (`Assign::reads_own_target`).
 fn arm_value(block: &Block, target: &RcLocal, into_declaration: bool, compact: bool) -> Option<RValue> {
     let [Statement::Assign(assign)] = block.0.as_slice() else { return None };
     if assign.prefix || assign.parallel || assign.left.len() != 1 || assign.right.len() != 1 {
@@ -350,9 +295,6 @@ fn arm_value(block: &Block, target: &RcLocal, into_declaration: bool, compact: b
     (if compact { !contains_closure(value) } else { atomic(value) }).then(|| value.clone())
 }
 
-/// Keep ordinary calls in their branches. Preserve the layout of arithmetic,
-/// builtin calls and recovered helpers in declarations. A recovered call
-/// carries its annotation on the declaration. Short circuits are separate.
 fn readable_select(value: &RValue, declaration: bool) -> bool {
     let RValue::IfExpression(node) = value else { return true };
     let readable_arm = |arm: &RValue| {
@@ -375,13 +317,10 @@ fn atomic(value: &RValue) -> bool {
     }
 }
 
-/// Whether a `return` gives one value, whatever its value gives.
 fn one_value(ret: &crate::Return) -> bool {
     matches!(ret.values.as_slice(), [value] if !matches!(value, RValue::Call(_) | RValue::MethodCall(_) | RValue::VarArg(_)))
 }
 
-/// The `return` of one value that `statement` and perhaps the one `following`
-/// are, whether it is, and whether a call in them shows it.
 fn returned_select(statement: &Statement, following: Option<&Statement>) -> Option<(crate::Return, bool, bool)> {
     let Statement::If(branch) = statement else { return None; };
     let arm = |block: &Block| {
@@ -397,11 +336,8 @@ fn returned_select(statement: &Statement, following: Option<&Statement>) -> Opti
     } else if let [nested @ Statement::If(_)] = otherwise.0.as_slice() {
         returned_select(nested, following)?
     } else { (arm(&otherwise)?, false, false) };
-    // The arms of one `return if` load the same register.
     if yes.site.differs(no.site) && yes.site.register != no.site.register { return None; }
-    // `return f()` hands on every result: one of a call is a value's.
     let truncated = yes.site.differs(no.site) && [&yes, &no].iter().any(|ret| matches!(ret.values[..], [RValue::Select(_)]));
-    // They share its line, or have one each below the condition's.
     let lines = (yes.node_origin.1.first(), no.node_origin.1.first());
     if let (Some(first), Some(second)) = lines
         && !truncated && first != second && !(second == first + 1 && branch.node_origin.1.last().is_some_and(|line| line < first))
@@ -411,11 +347,9 @@ fn returned_select(statement: &Statement, following: Option<&Statement>) -> Opti
     let written = yes.site.differs(no.site);
     let one_line = written && lines.0.is_some() && lines.0 == lines.1 && branch.node_origin.1.last().is_none_or(|line| Some(line) == lines.0);
     if !one_line && !truncated && !chained && !(atomic(&yes.values[0]) && atomic(&no.values[0])) { return None; }
-    // `return p < 1` returns once.
     let boolean = |ret: &crate::Return| matches!(ret.values[..], [RValue::Literal(Literal::Boolean(_))]);
     if written && !one_line && boolean(&yes) && boolean(&no) && crate::is_boolean(&branch.condition) { return None; }
     let (site, [yes, no]) = (yes.site, [yes, no].map(|mut ret| crate::untruncated(ret.values.remove(0))));
-    // `and` and `or` return once.
     let value = if written {
         crate::IfExpression::new(branch.condition.clone(), yes, no).into()
     } else {
@@ -425,8 +359,6 @@ fn returned_select(statement: &Statement, following: Option<&Statement>) -> Opti
     Some((crate::Return { site, ..crate::Return::new(vec![value]) }, consumes_next, truncated || chained || one_line))
 }
 
-/// One line, or one per keyword of the `if` expression, and those of a
-/// value it spans.
 fn lays_out(statement: &Statement, depth: usize) -> bool {
     let text = Block(vec![statement.clone()]).to_string();
     text.lines().enumerate().all(|(index, line)| {
@@ -439,7 +371,6 @@ fn lays_out(statement: &Statement, depth: usize) -> bool {
 }
 
 fn readable_width(statement: &Statement, depth: usize) -> bool {
-    // A block preview also emits the mandatory inferred-call site comment.
     let text = Block(vec![statement.clone()]).to_string();
     !text.contains('\n') && text.chars().count() + depth * 4 <= 72
 }
@@ -558,9 +489,6 @@ mod tests {
         assert_eq!(block.to_string(), "total = if flag then double(total * 2) else halve(total * 2)");
     }
 
-    /// `local mode; if flag then mode = describe(mode) ...`: in `local mode =
-    /// if flag then describe(mode) ...` the read would name an outer `mode`.
-    /// As a reassignment the read keeps its variable and the chain folds.
     #[test]
     fn value_reading_the_declared_target_stays_a_statement() {
         let flag = local("flag");
@@ -649,7 +577,6 @@ mod tests {
         let safety = super::CaptureSafety::captures(&nested);
         super::rewrite(&mut nested, false, 2, Some(&safety), None);
         assert_eq!(nested.0.len(), 2, "indentation counts toward the line budget");
-        // The source declared it before the branches.
         mode.0.lock().4.declared_nil = true;
         let mut declared = Block(vec![declare(&mode), chain()]);
         super::readable_conditionals(&mut declared);

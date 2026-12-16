@@ -1,11 +1,3 @@
-//! The single-file CLI reports a bad invocation instead of exiting silently.
-//!
-//! Its argument errors were `expect`/`panic!` calls, and the process-wide
-//! quiet panic hook (which keeps caught per-function panics off stderr)
-//! swallowed their messages: no arguments, an unknown flag, a missing flag
-//! value or an unreadable file all exited 101 with nothing printed
-//! (fr-dynamic F6). They now print the error and the usage line and exit 2.
-
 use std::process::Command;
 
 fn run(args: &[&str]) -> (Option<i32>, String) {

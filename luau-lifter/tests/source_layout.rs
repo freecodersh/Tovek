@@ -1,9 +1,3 @@
-//! With line info, a script prints laid out as its source: blank lines, the
-//! rows of a table, arguments and methods on lines of their own, and
-//! statement bodies on their header's line.
-//!
-//! The accompanying source was compiled with `luau-compile --binary -O1 -g2`.
-
 const BYTECODE: &[u8] = include_bytes!("fixtures/source_layout.luaubc");
 
 #[test]

@@ -1,5 +1,3 @@
-//! Diagnostic node ancestry that survives moves and real AST copies.
-//! No local owners, source spelling, effect facts or lifetime certificates.
 use std::{fmt, sync::Arc};
 use crate::{RValue, Statement, Select};
 
@@ -80,7 +78,6 @@ impl Origin {
         self.1.merge(other.1);
         let Some(other_data) = &other.0 else { return; };
         let Some(data) = &mut self.0 else {
-            // The parts are those of the other node.
             self.0 = other.0.as_ref().map(|data| Box::new(Data { parts: Vec::new(), ..(**data).clone() }));
             return;
         };
@@ -93,7 +90,6 @@ impl Origin {
         data.inputs.dedup();
         data.incomplete |= data.inputs.len() > INPUT_LIMIT;
         data.inputs.truncate(INPUT_LIMIT);
-        // Conflicting synthesis producers remain unknown, never relabeled.
         if data.synthesized != other.synthesized { data.synthesized = None; }
     }
 }
@@ -110,7 +106,6 @@ impl fmt::Debug for Origin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("Origin") }
 }
 
-// Keep semantic debug fingerprints exactly as they were before instrumentation.
 macro_rules! semantic_debug {
     ($name:ident; $($field:ident),+ $(,)?) => {
         impl std::fmt::Debug for crate::$name {

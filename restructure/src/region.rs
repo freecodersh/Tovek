@@ -1,11 +1,3 @@
-//! A conservative, source-shaped CFG structurer.
-//!
-//! The regular matcher is intentionally permissive because it is useful for
-//! partially reduced graphs.  This pass is the opposite: it never mutates the
-//! CFG and only returns an AST after proving that all reachable blocks have a
-//! unique source-level owner.  Any uncertainty returns `None`, leaving the
-//! existing structurer and its semantics-preserving dispatcher as fallbacks.
-
 use ast::{
     Assign, Binary, Block, GenericFor, If, LValue, Literal, LocalRw, RValue, RcLocal, Reduce,
     Statement, Traverse, Unary, UnaryOperation,
@@ -22,8 +14,6 @@ use petgraph::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{cell::OnceCell, fmt};
 
-/// A proof obligation whose failure makes it unsafe to try a weaker
-/// source-shaping matcher on the same CFG.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnsafeStructureReason {
     CapturedCellReorder,
@@ -68,9 +58,6 @@ impl fmt::Display for UnsafeStructureReason {
     }
 }
 
-/// Result of the proof-driven source-like structurer.  `Unsupported` means
-/// this pass has no representation for the graph; `Unsafe` means it found a
-/// concrete semantic obstruction that weaker matchers must not bypass.
 #[derive(Debug)]
 pub enum StructureAttempt {
     Structured(Block),
@@ -90,13 +77,7 @@ struct LoopInfo {
     right: Vec<RValue>,
     origin: Option<ast::ForOrigin>,
     while_condition: Option<RValue>,
-    /// A natural cycle without a separate header test. The complete header
-    /// belongs inside `while true`; a join equal to the header means no exit.
     whole_header: bool,
-    /// Numeric-for loops do not carry the generic iterator provenance or
-    /// result tuple.  Keep their semantic operands alongside the common
-    /// region ownership so nested numeric loops can use the same path/exit
-    /// machinery as generic-for loops.
     numeric: Option<NumericLoopInfo>,
 }
 
@@ -109,32 +90,18 @@ struct NumericLoopInfo {
     step: RValue,
 }
 
-/// Live-in/live-out sets of the reachable blocks, per local on its first
-/// query: a block × local matrix is quadratic in a long function.
-///
-/// * LiveIn(B) = uses(B) ⋃ [LiveOut(B) ∖ defs(B)], with `uses` the reads
-///   before any write in the block;
-/// * LiveOut(B) = ⋃ over each edge B → T of [LiveIn(T) ∖ dests(edge)] ⋃
-///   sources(edge), the edge's arguments being one parallel copy.
 struct Liveness {
     ids: FxHashMap<u64, u32>,
     slot: FxHashMap<NodeIndex, usize>,
-    /// Per slot, its reachable incoming edges: (source slot, edge).
     incoming: Vec<Vec<(usize, usize)>>,
-    /// `(local, slot)` facts sorted by local: upward-exposed reads, writes and
-    /// the reads of the arguments a block passes on; `(local, edge)` for the
-    /// locals an edge assigns.
     uses: Vec<(u32, u32)>,
     defs: Vec<(u32, u32)>,
     sources: Vec<(u32, u32)>,
     destinations: Vec<(u32, u32)>,
-    /// Per local, the ascending slots it is live into and out of.
     rows: Vec<OnceCell<(Box<[u32]>, Box<[u32]>)>>,
     scratch: std::cell::RefCell<LivenessScratch>,
 }
 
-/// Per slot (or edge), the last local (plus one) found there: no clearing
-/// between locals.
 struct LivenessScratch {
     defined: Vec<u32>,
     assigned: Vec<u32>,
@@ -143,7 +110,6 @@ struct LivenessScratch {
     work: Vec<usize>,
 }
 
-/// The slots (or edges) of `local`'s facts.
 fn local_facts(facts: &[(u32, u32)], local: u32) -> impl Iterator<Item = usize> + '_ {
     facts[facts.partition_point(|&(id, _)| id < local)..].iter()
         .take_while(move |&&(id, _)| id == local)
@@ -168,8 +134,6 @@ impl Liveness {
         self.contains(node, local, true)
     }
 
-    /// The blocks `local` is live into and out of: back from its reads to its
-    /// writes, not across an edge assigning it.
     fn walk(&self, local: u32) -> (Box<[u32]>, Box<[u32]>) {
         let mut scratch = self.scratch.borrow_mut();
         let LivenessScratch { defined, assigned, entered, exited, work } = &mut *scratch;
@@ -212,7 +176,6 @@ impl Liveness {
     }
 }
 
-/// A set of blocks.
 #[derive(Default)]
 struct NodeSet {
     present: Vec<bool>,
@@ -250,19 +213,15 @@ struct Analysis {
     reachable: NodeSet,
     nodes: Vec<NodeIndex>,
     post_dominators: PostDominators,
-    // Whole-CFG fixed point is needed only for differing loop-export maps.
     liveness: OnceCell<Liveness>,
     loops_by_init: FxHashMap<NodeIndex, LoopInfo>,
     loops_by_header: FxHashMap<NodeIndex, LoopInfo>,
     numeric_loops_by_init: FxHashMap<NodeIndex, LoopInfo>,
     numeric_loops_by_header: FxHashMap<NodeIndex, LoopInfo>,
     while_loops_by_header: FxHashMap<NodeIndex, LoopInfo>,
-    // Built only if exhaustion-path proof asks about a copied nil value.
     nil_definitions: OnceCell<FxHashMap<RcLocal, Option<NodeIndex>>>,
     proof_census: OnceCell<ProofCensus>,
     loop_census: OnceCell<ProofCensus>,
-    /// Where closures capturing each local are made, inside structured
-    /// statements and other closures too.
     captured_by: OnceCell<FxHashMap<RcLocal, Vec<ProofSite>>>,
     dominators: DominanceIndex,
 }
@@ -284,12 +243,8 @@ impl ProofSite {
     }
 }
 
-/// Only the outer CFG's owned values are immutable. Descendant closure and
-/// structured-block bodies may be published through Arc<Mutex<_>> by another
-/// function worker, so their capture answers are deliberately never cached.
 #[derive(Default)]
 struct ProofCensus {
-    /// The locals recorded; `None` for all.
     tracked: Option<FxHashSet<u64>>,
     reads: FxHashMap<u64, Vec<NodeIndex>>,
     writes: FxHashMap<u64, Vec<NodeIndex>>,
@@ -303,8 +258,6 @@ impl ProofCensus {
     fn record_node(tracked: &Option<FxHashSet<u64>>, index: &mut FxHashMap<u64, Vec<NodeIndex>>, local: u64, node: NodeIndex) {
         if tracked.as_ref().is_some_and(|tracked| !tracked.contains(&local)) { return; }
         let nodes = index.entry(local).or_default();
-        // Analysis visits nodes in index order; repeated reads within a block
-        // need only one node for these boolean membership queries.
         if nodes.last() != Some(&node) { nodes.push(node); }
     }
 
@@ -394,8 +347,6 @@ impl ProofCensus {
         if queried && access & (PROOF_CAPTURE | PROOF_REF_CAPTURE) != 0 {
             nodes.extend(self.dynamic_nodes.iter().copied());
         }
-        // Used only to narrow boolean membership searches, never to allocate
-        // exports or select an owner. Preserve Analysis's original node order.
         nodes.sort_unstable_by_key(|node| node.index());
         nodes.dedup();
         nodes
@@ -448,9 +399,6 @@ mod proof_census_regressions {
             }
             let analysis = Analysis::new(&function).unwrap();
             assert!(analysis.ref_captured_locals_before_init(&function, init).is_empty());
-            // Build and reuse the index before publication. Even an empty child
-            // or structured block remains a dynamic candidate, never a cached
-            // negative answer about its future nested reference captures.
             let initial = analysis.proof_nodes(&function, [hidden.stable_id()], PROOF_REF_CAPTURE);
             assert!(initial.contains(&entry));
             let published: Statement = Assign::new(vec![RcLocal::default().into()], vec![closure(&hidden, true).into()]).into();
@@ -564,12 +512,7 @@ mod proof_census_regressions {
     }
 }
 
-/// Dominance is an ancestor query in the immediate-dominator tree. Walking
-/// the parents for every CFG edge is quadratic even on an acyclic chain.
-/// Half-open DFS intervals answer the same query in constant time. Missing
-/// nodes (unreachable nodes and holes in StableDiGraph) never dominate a node.
 struct DominanceIndex {
-    /// Empty for a missing node.
     intervals: Vec<std::ops::Range<u32>>,
 }
 
@@ -577,7 +520,6 @@ impl DominanceIndex {
     fn new(function: &Function, entry: NodeIndex) -> Self {
         let tree = cfg::dominators::Dominators::new(function.graph(), entry);
         let bound = function.graph().node_bound();
-        // Each node's first child, and the next child of its parent.
         let mut children = vec![(None::<NodeIndex>, None::<NodeIndex>); bound];
         for node in function.graph().node_indices() {
             if let Some(parent) = tree.immediate_dominator(node) {
@@ -730,13 +672,8 @@ mod dominance_regressions {
     }
 }
 
-/// Immediate post-dominators of nodes whose paths cannot enter a closed,
-/// non-terminating component. A virtual exit joins the real terminal blocks.
-/// This preserves the previous fail-closed semantics without V squared sets.
 struct PostDominators(Vec<PostDominator>);
 
-/// A node's immediate post-dominator (a node index; the one past the last is
-/// the virtual exit) and its depth in the tree, 0 for a node outside it.
 #[derive(Clone, Copy, Default)]
 struct PostDominator {
     parent: u32,
@@ -755,8 +692,6 @@ impl PostDominators {
                 work.extend(predecessors(node));
             }
         }
-        // A path that may enter a component never reaching the exit has no
-        // post-dominator here; nor has any path into it.
         work.extend(nodes.iter().copied().filter(|node| !reaches_exit[node.index()]));
         let mut divergent = vec![false; exit];
         while let Some(node) = work.pop() {
@@ -765,8 +700,6 @@ impl PostDominators {
             }
         }
 
-        // Cooper, Harvey and Kennedy over the reversed graph, whose root is
-        // the virtual exit.
         const NONE: u32 = u32::MAX;
         let mut post = vec![NONE; exit + 1];
         let mut order = Vec::with_capacity(nodes.len());
@@ -839,8 +772,6 @@ impl PostDominators {
 mod postdom_regressions {
     use super::*;
 
-    // Deliberately retain the former set-based definition as a small-graph
-    // oracle, independent of the new reversed-graph tree implementation.
     fn reference(function: &Function, nodes: &[NodeIndex]) -> FxHashMap<NodeIndex, FxHashSet<NodeIndex>> {
         let universe: FxHashSet<_> = nodes.iter().copied().collect();
         let mut reaches = FxHashSet::default();
@@ -913,10 +844,6 @@ fn collect_closure_captures(
     captured: &mut FxHashSet<RcLocal>,
     seen_closures: &mut FxHashSet<usize>,
 ) {
-    // The same function body may be shared by multiple closure sites while
-    // each site carries a distinct upvalue vector.  Account for this
-    // occurrence's captures before using the body identity as a recursion
-    // guard.
     captured.extend(closure.upvalues.iter().map(|upvalue| match upvalue {
         ast::Upvalue::Copy(local) | ast::Upvalue::Ref(local) => local.clone(),
     }));
@@ -949,7 +876,6 @@ fn collect_rvalue_captures_with_seen(
     captured: &mut FxHashSet<RcLocal>,
     seen_closures: &mut FxHashSet<usize>,
 ) {
-    // The traversal visits nested expressions but not the root value.
     if let RValue::Closure(closure) = value {
         collect_closure_captures(closure, captured, seen_closures);
     }
@@ -976,9 +902,6 @@ fn collect_statement_captures_with_seen(
         }
     });
     match statement {
-        // `Traverse` intentionally stops at structured statement bodies, so
-        // inspect those blocks explicitly to find closures hidden behind an
-        // `If`, loop, or already-structured generic-for node.
         Statement::If(node) => {
             collect_block_captures_with_seen(&node.then_block.lock(), captured, seen_closures);
             collect_block_captures_with_seen(&node.else_block.lock(), captured, seen_closures);
@@ -1091,10 +1014,6 @@ fn rvalue_has_ref_capture_of(value: &RValue, locals: &[RcLocal]) -> bool {
     !locals.is_empty() && CaptureQuery::new(true, &|local| locals.contains(local)).expression(value)
 }
 
-/// Boolean queries do not need an owning set of every captured local. Keep body
-/// observations scoped to this call: another worker may publish a descendant
-/// between calls. In particular, check every site's upvalues before deduplicating
-/// its shared body, exactly like the collectors above.
 struct CaptureQuery<'a> {
     ref_only: bool,
     matches: &'a dyn Fn(&RcLocal) -> bool,
@@ -1195,8 +1114,6 @@ mod capture_query_tests {
         let local = RcLocal::default();
         let closure = ast::Closure { node_origin: Default::default(), function: Default::default(),
             upvalues: vec![ast::Upvalue::Ref(local.clone())] };
-        // The old eager collector would lock this body despite already finding
-        // the answer. A borrowed, nonblocking predicate needs no such lock.
         let function = closure.function.clone();
         let _held = function.lock();
         let value: RValue = closure.into();
@@ -1358,10 +1275,6 @@ fn statement_contains_unlowered_control_with_seen_mode(
             | Statement::GenericForInit(_)
             | Statement::GenericForNext(_)
     );
-    // Even when the marker itself is consumed by the outer CFG pass, its RHS
-    // may contain a closure.  Scan nested values before applying the
-    // root-marker exception so hidden protocol markers cannot bypass the
-    // preflight.
     let mut nested_control = false;
     statement.traverse_rvalues_ref(&mut |value| {
         if !nested_control {
@@ -1397,10 +1310,6 @@ fn statement_contains_unlowered_control_with_seen_mode(
     }
 }
 
-/// Whether a statement of `block` closes upvalues or holds others: the
-/// bodies of its closures (when any can hold a closure) or blocks of its own.
-/// Nested functions are lowered apart, so the bodies seen here are empty
-/// unless another worker published one already.
 fn block_hides_statements(block: &Block, may_hold_closures: bool) -> bool {
     let nonempty = |block: &triomphe::Arc<parking_lot::Mutex<Block>>| !block.lock().is_empty();
     block.iter().any(|statement| {
@@ -1428,9 +1337,6 @@ fn block_hides_statements(block: &Block, may_hold_closures: bool) -> bool {
 fn block_contains_hidden_unlowered_control(block: &Block) -> bool {
     let mut seen_closures = FxHashSet::default();
     block.iter().any(|statement| {
-        // The top-level CFG markers are consumed by this pass; only markers
-        // hidden in an already-structured child block or closure body make the
-        // resulting source-like AST incomplete.
         let is_root_marker = matches!(
             statement,
             Statement::NumForInit(_)
@@ -1451,8 +1357,6 @@ impl Analysis {
         Self::build(function, false)
     }
 
-    /// With `preparation_headers`, a `while` header may end with a nested
-    /// loop's preparation (see `find_while_loops`).
     fn build(function: &Function, preparation_headers: bool) -> Option<Self> {
         let entry = function.entry().as_ref().copied()?;
         let mut reachable = NodeSet::default();
@@ -1466,11 +1370,6 @@ impl Analysis {
         let mut nodes = reachable.nodes.clone();
         nodes.sort_unstable();
 
-        // Edge arguments are SSA phi copies.  They are sourceable when the
-        // destination is a local and the source block actually branches; a
-        // parallel assignment is emitted on the edge below.  Reject malformed
-        // transfers (duplicate destinations or a transfer after a terminal
-        // statement) instead of silently dropping a value.
         let transfers = function.graph().edge_weights().any(|edge| !edge.arguments.is_empty());
         for node in nodes.iter().filter(|_| transfers) {
             let has_terminal = function.block(*node).is_some_and(|block| {
@@ -1532,8 +1431,6 @@ impl Analysis {
     }
 
     fn liveness(&self, function: &Function) -> &Liveness {
-        // Only the immutable outer CFG's reads and writes are examined; nested
-        // block/closure bodies are deliberately opaque to LocalRw.
         self.liveness.get_or_init(|| Self::compute_liveness(function, &self.nodes, &self.reachable))
     }
 
@@ -1541,7 +1438,6 @@ impl Analysis {
         self.proof_census.get_or_init(|| ProofCensus::new(function, &self.nodes, None))
     }
 
-    /// The census of the loops' own locals, which nearly all proofs ask about.
     fn loop_census(&self, function: &Function) -> &ProofCensus {
         self.loop_census.get_or_init(|| {
             let mut tracked = FxHashSet::default();
@@ -1555,10 +1451,6 @@ impl Analysis {
         })
     }
 
-    /// Whether a closure made in a node of `scope` captures one of `locals`;
-    /// on an edge from one only where `edges`. A closure's body names the
-    /// cells it shares with the function once the bodies are linked, after
-    /// this: its captures stay those of its creation.
     fn captured_in(&self, function: &Function, locals: &[RcLocal], edges: bool, scope: impl Fn(NodeIndex) -> bool) -> bool {
         let captured_by = self.captured_by.get_or_init(|| {
             let mut captured_by: FxHashMap<RcLocal, Vec<ProofSite>> = FxHashMap::default();
@@ -1650,12 +1542,6 @@ impl Analysis {
         definitions
     }
 
-    /// Standard backwards liveness over the complete reachable CFG.  Unlike
-    /// the old `visited` heuristic, this fixed point follows loop backedges.
-    /// Edge arguments are parallel transfers: their destinations are defined
-    /// on the edge and their right-hand sides are read after branch selection.
-    /// The least fixed point is unique, so dense bit rows give exactly the
-    /// sets of the former hashed worklist.
     fn compute_liveness(function: &Function, nodes: &[NodeIndex], reachable: &NodeSet) -> Liveness {
         let mut ids = FxHashMap::<u64, u32>::default();
         let mut id = |local: &RcLocal| {
@@ -1766,10 +1652,6 @@ impl Analysis {
                 .filter(|edge| reachable.contains(&edge.target()))
             {
                 let mut edge_live = live_in[&edge.target()].clone();
-                // Edge arguments are simultaneous parallel copies.  Remove
-                // every destination before adding any source, otherwise a
-                // swap (`a <- b, b <- a`) would erase `b` while processing
-                // the second pair and under-approximate edge liveness.
                 for (destination, _) in &edge.weight().arguments {
                     edge_live.remove(destination);
                 }
@@ -1801,12 +1683,6 @@ impl Analysis {
         (live_in, live_out)
     }
 
-    /// Collect closure captures that can be established before a particular
-    /// generic-for preparation executes.  A whole-function capture set is too
-    /// broad: a closure created only in the loop body or after the loop cannot
-    /// observe the iterator preparation.  Reverse reachability from the init
-    /// block keeps the guard precise while still covering an indirect local
-    /// callable initialized on any predecessor path.
     fn ref_captured_locals_before_init(
         &self,
         function: &Function,
@@ -1818,9 +1694,6 @@ impl Analysis {
         }
         let candidates = &self.loop_census(function).dynamic_captures;
         if candidates.is_empty() { return FxHashSet::default(); }
-        // A dominating site certainly reaches init. Only ambiguous candidates
-        // require the old reverse walk; retain at most one temporary set per
-        // query, not a growing set for every loop preparation.
         let pre_nodes = OnceCell::new();
         let can_reach_init = |candidate| {
             self.dominators.dominates(candidate, init) || pre_nodes.get_or_init(|| {
@@ -1945,11 +1818,6 @@ impl Analysis {
                 let set = natural.entry(header).or_default();
                 set.insert(header);
                 set.insert(*source);
-                // An empty generic-for body is represented by a self-looping
-                // FORGLOOP header.  There is no natural-loop predecessor to
-                // walk in that case; walking the header's ordinary
-                // predecessors would incorrectly absorb the init/tail chain
-                // into the loop and make the candidate appear multi-entry.
                 if *source == header {
                     continue;
                 }
@@ -1967,25 +1835,8 @@ impl Analysis {
             }
         }
 
-        // A compiler-emitted generic-for is a semantic loop even when every
-        // body path exits before reaching FORGLOOP again (for example an
-        // always-break or always-return body).  Such a loop has no dominance
-        // backedge and therefore does not occur in `natural`.  Seed those
-        // candidates from the identity-bearing provenance as well.  The
-        // ownership walk is deliberately conservative: every body node must
-        // be dominated by the body entry, and traversal stops at the
-        // exhaustion/follow edge or at an outer target.  This prevents a
-        // straight-line tail after the loop from being swallowed by the body.
         let pc_index = OnceCell::new();
         let block_at_pc = |pc| pc_index.get_or_init(|| function.block_start_pc_index()).get(&pc).copied();
-        // Whether the FORGLOOP body edge enters the block the compiler placed
-        // at `body_pc`. An empty body (`body_pc == step_pc`) has none. When a
-        // nested loop's back edge also targets `body_pc` (a `repeat` opening
-        // the body), the lifter splits the FORGLOOP edge with an empty,
-        // PC-less block that only forwards to it. A body that only breaks
-        // (the backedge threaded to the instruction after FORGLOOP's AUX)
-        // gets such a block too, forwarding where exhaustion goes: the AUX
-        // word's block at `follow_pc`.
         let enters_body_at = |body_entry: NodeIndex, origin: &ast::ForOrigin, node: NodeIndex| {
             let forwarding = |block: &ast::Block| block.is_empty();
             let threaded_break = origin.body_pc == origin.step_pc + 2;
@@ -2015,18 +1866,9 @@ impl Analysis {
                 if !reachable.contains(&body_entry) {
                     return None;
                 }
-                // Luau can compile an unconditional `break` without a
-                // separate body block: both FORGLOOP arms target the follow
-                // block, so the provenance body target aliases follow.  This
-                // is still a source-level loop whose body is exactly
-                // `break`; only accept the alias when the PC envelope agrees.
                 if direct_break && origin.body_pc != origin.follow_pc {
                     return None;
                 }
-                // Production lifter output carries exact PC ranges.  Require
-                // the CFG branch targets to agree with the provenance envelope
-                // whenever ranges are available; this is what distinguishes a
-                // direct outer exit from the source loop's own follow block.
                 if block_at_pc(origin.step_pc)
                     .is_some_and(|node| node != header)
                     || block_at_pc(origin.body_pc)
@@ -2049,9 +1891,6 @@ impl Analysis {
                     if !reachable.contains(&node) || !owned.insert(node) {
                         continue;
                     }
-                    // A body node with an incoming path that bypasses the
-                    // FORGLOOP header is a shared/multi-entry region, not a
-                    // single source-level loop body.
                     if !dominators.dominates(body_entry, node)
                     {
                         return None;
@@ -2059,10 +1898,6 @@ impl Analysis {
                     if let Some(range) = function.block_pc_range(node)
                         && (range.start < origin.body_pc || range.start >= origin.follow_pc)
                     {
-                        // A block outside the compiler-emitted body envelope
-                        // belongs to an ancestor/tail region even when the
-                        // whole-function dominator tree says it is reachable
-                        // only through this body path.
                         return None;
                     }
                     for edge in function.edges(node) {
@@ -2075,9 +1910,6 @@ impl Analysis {
                         {
                             work.push(target);
                         }
-                        // Otherwise this is an outer/terminal target.  It is
-                        // intentionally left outside the owned set so the
-                        // normal path builder can classify it as break/return.
                     }
                 }
                 owned
@@ -2086,13 +1918,6 @@ impl Analysis {
             })
             .collect_vec();
         for (header, owned, _origin) in semantic_headers {
-            // Natural-loop discovery sees only paths that return to the
-            // FORGLOOP header.  A body arm that terminates with `return` (or
-            // another terminal transfer) is still owned by the source-level
-            // loop, but is absent from that reverse backedge walk.  Merge the
-            // provenance-seeded ownership into an existing natural candidate
-            // so those terminal arms are represented instead of becoming
-            // spurious external exits with no common post-dominator.
             candidates
                 .entry(header)
                 .and_modify(|existing| existing.extend(owned.iter().copied()))
@@ -2107,19 +1932,8 @@ impl Analysis {
                 .and_then(|block| block.last())
                 .and_then(|statement| statement.as_generic_for_next())
             else {
-                // Unmodelled numeric/irreducible cycles are handled by the
-                // existing path and dispatcher structurers.
                 continue;
             };
-            // The provenance envelope identifies the bytecode interval owned
-            // by this FORGLOOP body.  Natural-loop reverse walks can cross an
-            // enclosing loop when a body branch exits early and later
-            // re-enters the iterator preparation (the common `for` inside a
-            // retry/while shape).  Trim only nodes whose concrete PC range is
-            // outside that interval; unknown-range adapter blocks are kept
-            // for the structural checks below.  This turns the compiler's
-            // exact body/follow metadata into an ownership boundary instead
-            // of rejecting an otherwise reducible nested loop.
             if let Some(origin) = next.origin() {
                 nodes_in_loop.retain(|node| {
                     *node == header
@@ -2133,19 +1947,12 @@ impl Analysis {
             let normal_exit = else_edge.target();
             let direct_break = body_entry == normal_exit;
             if direct_break {
-                // The direct-break form has no body node: the follow block is
-                // shared by both FORGLOOP arms and must remain outside the
-                // loop so the surrounding path can consume it once.
                 if nodes_in_loop.len() != 1 {
                     continue;
                 }
             } else if !nodes_in_loop.contains(&body_entry) || nodes_in_loop.contains(&normal_exit) {
                 continue;
             }
-            // A natural loop with an entry other than its header cannot be
-            // represented by a single source `for`.  Reject the candidate as
-            // a whole; a `continue` inside this inner iterator would merely
-            // advance to the next node and accidentally accept the region.
             if nodes_in_loop.iter().any(|node| {
                 *node != header
                     && function
@@ -2203,11 +2010,6 @@ impl Analysis {
             if res_locals.is_empty() || init_statement.0.right.is_empty() {
                 continue;
             }
-            // Every production generic-for marker must carry an exact
-            // prep/step pair.  A missing pair is indistinguishable from an
-            // older/custom protocol encoding and is therefore fail-closed;
-            // tests that construct markers by hand attach an explicit test
-            // origin before entering this proof.
             let Some(origin) = (match (init_statement.origin(), next.origin()) {
                 (Some(init_origin), Some(next_origin))
                     if init_origin == next_origin
@@ -2224,12 +2026,6 @@ impl Analysis {
             }) else {
                 continue;
             };
-            // When the lifter supplied PC envelopes, every non-header node
-            // owned by this candidate must lie between the compiler's body
-            // target and the instruction after FORGLOOP.  Apply this check to
-            // natural candidates too: otherwise a malformed/transformed CFG
-            // whose semantic ownership proof failed could still be accepted
-            // by the older backedge-only set and swallow an outer tail.
             if block_at_pc(origin.step_pc)
                 .is_some_and(|node| node != header)
                 || block_at_pc(origin.body_pc)
@@ -2285,17 +2081,6 @@ impl Analysis {
         Some((by_init, by_header))
     }
 
-    /// Discover reducible `while` regions from a conditional header and a
-    /// natural backedge.  Luau's jump structuring may leave a source `while`
-    /// as a plain `If` block whose body eventually reaches the header through
-    /// a nested iterator; recovering that shape here prevents a harmless
-    /// loop-carried condition from becoming a cross-loop goto.
-    ///
-    /// A header ending with a nested loop's preparation (the lifter keeps the
-    /// code opening the body and a nested `for` prep in one block) is only a
-    /// candidate with `preparation_headers`: the generic-for re-entry lowering
-    /// handles the simple `while true do for ... end end` shapes more
-    /// compactly, so these headers are a fallback when it cannot.
     fn find_while_loops(
         function: &Function,
         nodes: &[NodeIndex],
@@ -2317,7 +2102,6 @@ impl Analysis {
                 let Some(block) = function.block(header) else {
                     continue;
                 };
-                // A FORGLOOP/FORNLOOP block heads its own `for`.
                 if block.iter().any(|statement| match statement {
                     Statement::GenericForNext(_) | Statement::NumForNext(_) => true,
                     Statement::GenericForInit(_) | Statement::NumForInit(_) => !preparation_headers,
@@ -2350,11 +2134,6 @@ impl Analysis {
             let read = |natural: &FxHashSet<NodeIndex>, whole: bool| {
                 Self::read_while_candidate(function, header, natural, whole, preparation_headers, dominators, post_dominators)
             };
-            // A header choosing between the body and code that only it enters
-            // and that only ends the function (`repeat if c then return end
-            // ... until d`) may fail as a conditional loop whose exit is that
-            // code (`while not c`): read it again as `while true`, the
-            // `return` then the body of an `if` inside the loop.
             let terminal_outside_arm = |natural: &FxHashSet<NodeIndex>| {
                 function.conditional_edges(header).is_some_and(|(then_edge, else_edge)| {
                     let (then_target, else_target) = (then_edge.target(), else_edge.target());
@@ -2368,8 +2147,6 @@ impl Analysis {
                 })
             };
             while let Some(info) = read(&natural, false).or_else(|| terminal_outside_arm(&natural).then(|| read(&natural, true)).flatten()) {
-                // What a nested loop owns (a `return` in its body) is inside
-                // this one too.
                 let size = natural.len();
                 natural.extend(for_loops.into_iter().chain([&result]).flat_map(|loops| loops.values())
                     .filter(|nested| info.nodes.contains(&nested.header) && !nested.nodes.is_subset(&info.nodes))
@@ -2383,11 +2160,6 @@ impl Analysis {
         result
     }
 
-    /// Whether the code a loop exit opens belongs to the loop alone: every
-    /// block reachable from `exit` is dominated by `header`, so the region
-    /// can only end the function (a `return` inside the body). An exit
-    /// reaching a block other paths enter too (an enclosing loop's back
-    /// edge, a shared tail) is code after the loop.
     fn exit_region_is_terminal(
         function: &Function,
         exit: NodeIndex,
@@ -2408,9 +2180,6 @@ impl Analysis {
         true
     }
 
-    /// Reads one natural cycle (`natural`, from [`Self::find_while_loops`])
-    /// as a `while` loop: conditional on its header's `if` when exactly one
-    /// arm stays inside the cycle, else (or with `whole`) as `while true`.
     fn read_while_candidate(
         function: &Function,
         header: NodeIndex,
@@ -2443,28 +2212,6 @@ impl Analysis {
             None => (header, header, true),
         };
         {
-            // Whole-header cycles can have several terminal fringes
-            // (for example two cleanup loops ending in different
-            // returns). Own every header-dominated path until an entry
-            // shared with code outside this cycle. Such a shared entry
-            // remains the source loop's exit port.
-            //
-            // So does the join of the cycle's own exits, even where only
-            // the cycle reaches it. `repeat ... continue ... break ...
-            // until c` puts both arms of the header's `if` inside the cycle
-            // (a whole-header loop), and the block after the loop, entered
-            // from the `break` and from the `until` exit alone, is
-            // dominated by the header: owned, it would sit in the body
-            // twice. In a nested loop that join is the enclosing loop's code
-            // after this one (its `until` test and back edge), which this
-            // header dominates too. Exits that end the function (`return`)
-            // may have no common join. The port is then the join of the
-            // exits the body cannot own: one opening code that is not the
-            // loop's alone (see `exit_region_is_terminal`), or, in a `while
-            // true` reading, one entered by more than one edge (a `break`
-            // and the `until` exit). The others are `return`s inside the
-            // body, as before. (A conditional reading owns a shared
-            // terminal exit as before: the walk may copy a small one.)
             let exit_port = {
                 let exits = owned
                     .iter()
@@ -2509,8 +2256,6 @@ impl Analysis {
                 work.extend(function.successor_blocks(node));
             }
         }
-        // A body node with an incoming edge bypassing the header is a
-        // multi-entry region and cannot be represented by one `while`.
         if owned.iter().any(|node| {
             *node != header
                 && function
@@ -2519,9 +2264,6 @@ impl Analysis {
         }) {
             return None;
         }
-        // Keep ownership inside this candidate's natural interval.  A
-        // nested source loop may contribute its own nodes, but a sibling
-        // tail reached only after the loop must not be absorbed.
         owned.insert(body_entry);
         let external_targets = owned
             .iter()
@@ -2573,13 +2315,6 @@ impl Analysis {
         })
     }
 
-    /// Discover numeric-for regions from the explicit FORNPREP/FORNLOOP
-    /// markers.  Numeric loops have no generic iterator protocol or
-    /// provenance payload, but their marker pair still carries the complete
-    /// source operands and a reducible CFG gives us an exact source-level
-    /// representation.  Keep this analysis separate from generic-for
-    /// discovery so a malformed numeric candidate cannot weaken the latter's
-    /// provenance checks.
     fn find_numeric_loops(
         function: &Function,
         nodes: &[NodeIndex],
@@ -2631,8 +2366,6 @@ impl Analysis {
 
         let mut by_init = FxHashMap::default();
         let mut by_header = FxHashMap::default();
-        // A numeric-for body can return on every path, so it need not have a
-        // natural backedge. The explicit marker still identifies its header.
         for header in nodes {
             if function
                 .block(*header)
@@ -2655,19 +2388,9 @@ impl Analysis {
             };
             let body_entry = then_edge.target();
             let normal_exit = else_edge.target();
-            // A header whose body and exhaustion arms alias the same CFG node
-            // has no source-level representation: emitting `break` would
-            // execute one iteration, while an aliased branch can also denote
-            // an empty/infinite protocol shape.  Keep this ambiguous marker
-            // pair fail-closed rather than guessing a body.
             if body_entry == normal_exit {
                 continue;
             }
-            // Natural loops contain only paths returning to the header. Add
-            // body-owned terminal arms before finding the external join;
-            // otherwise an early return looks like a second post-loop exit.
-            // Stop at normal exhaustion and at any node whose entry bypasses
-            // the body. This cannot absorb an enclosing loop's continuation.
             let mut work = vec![body_entry];
             let mut seen = FxHashSet::default();
             while let Some(node) = work.pop() {
@@ -2685,9 +2408,6 @@ impl Analysis {
                 continue;
             }
 
-            // Every body node must be owned solely by this loop.  A shared
-            // entry/tail would require a path-sensitive region split that the
-            // source-like builder does not yet model.
             if nodes_in_loop.iter().any(|node| {
                 *node != header
                     && function
@@ -2738,10 +2458,6 @@ impl Analysis {
                 continue;
             }
             if next_counter != &counter {
-                // A body with no backedge can retain distinct SSA versions
-                // for FORNPREP's hidden counter and the first FORNLOOP result.
-                // With another step, a fixed input would repeat the same
-                // value, so only the one-step shape can use source `for`.
                 if function.predecessor_blocks(header).any(|node| node != init)
                     || nodes.iter().any(|node| {
                         if *node == init || *node == header {
@@ -2797,15 +2513,9 @@ impl Analysis {
             if by_init.insert(init, info.clone()).is_some()
                 || by_header.insert(header, info).is_some()
             {
-                // Ambiguous marker identity is unsupported; discard both
-                // maps rather than selecting one candidate nondeterministically.
                 return (FxHashMap::default(), FxHashMap::default());
             }
         }
-        // Natural loops may be nested, but two partially-overlapping numeric
-        // regions cannot each be represented by one source `for`.  Reject the
-        // whole analysis rather than allowing hash-map iteration order to pick
-        // one candidate and silently consume the other's body.
         if !loop_regions_are_nested(by_header.values().map(|info| &info.nodes)) {
             return (FxHashMap::default(), FxHashMap::default());
         }
@@ -2813,14 +2523,8 @@ impl Analysis {
     }
 }
 
-/// Every overlapping pair of source loop regions must be nested. Indexing
-/// membership avoids comparing all pairs of disjoint sibling loops. A pair
-/// is checked once, on its first shared node; the same subset proof decides
-/// acceptance, independent of the hash iteration order.
 fn loop_regions_are_nested<'a>(regions: impl IntoIterator<Item = &'a FxHashSet<NodeIndex>>) -> bool {
     let regions = regions.into_iter().collect_vec();
-    // A small number of loops needs no membership index, especially when one
-    // outer region is large and the inner regions have only a few nodes.
     if regions.len() <= 8 {
         return regions.iter().enumerate().all(|(index, left)| {
             regions[index + 1..].iter().all(|right| {
@@ -2926,8 +2630,6 @@ mod lazy_analysis_regressions {
             assert_eq!(loop_regions_are_nested(&regions), expected, "seed={seed}");
             assert_eq!(loop_regions_are_nested(regions.iter().rev()), expected, "reversed seed={seed}");
         }
-        // Nested regions, sibling regions, duplicates and empty regions all
-        // remain valid; a partial overlap must still reject the entire set.
         let mut regions: Vec<FxHashSet<_>> = (0..6).flat_map(|level| {
             (0..64).step_by(1 << level).map(move |start| {
                 (start..start + (1 << level)).map(NodeIndex::new).collect()
@@ -2955,8 +2657,6 @@ mod lazy_analysis_regressions {
             assert_eq!(LOOP_REGION_NODE_VISITS.with(std::cell::Cell::get), 4 * count);
             assert_eq!(LOOP_REGION_PAIR_CHECKS.with(std::cell::Cell::get), 0);
 
-            // An enclosing region introduces one subset check per sibling,
-            // even though each sibling shares several nodes with it.
             regions.push((0..4 * count).map(NodeIndex::new).collect());
             LOOP_REGION_NODE_VISITS.with(|visits| visits.set(0));
             LOOP_REGION_PAIR_CHECKS.with(|checks| checks.set(0));
@@ -3021,7 +2721,6 @@ mod shared_tail_regressions {
             let actual = query(&builder, left, right, None, None, false);
             assert_eq!(actual.0, expected.0);
             assert_eq!(actual.0, Some(tail[0]));
-            // A longer tail is tried from its entries only.
             assert_eq!(expected.1, if count <= 256 { 2 + 2 * count } else { 4 });
             assert_eq!(actual.1, 4);
             assert_eq!(actual.2, 2 * count + 6);
@@ -3053,8 +2752,6 @@ mod shared_tail_regressions {
                 res_locals: Vec::new(), right: Vec::new(), origin: None,
                 while_condition: None, whole_header: true, numeric: None,
             };
-            // Header exclusions and loop ownership are search constraints even
-            // when testing a graph that the emitter itself would decline.
             for &node in &nodes[1..] {
                 if random(8) == 0 {
                     analysis.while_loops_by_header.insert(node, region.clone());
@@ -3084,14 +2781,6 @@ mod shared_tail_regressions {
     }
 }
 
-/// Where control continues after a loop whose exits leave for `targets`.
-/// Exit-based post-dominance has no answer for a node that can reach a
-/// non-terminating region (every node of a `while true` main loop), so fall
-/// back to a local proof: the chain of single-successor blocks from a target
-/// is taken on every path from it, and the first block that every chain
-/// contains is passed through by all exits.
-/// Visit `statement` and every statement nested in its blocks (`if`, loops),
-/// not the bodies of closures, which are separate functions.
 fn visit_nested_statements(statement: &Statement, visit: &mut dyn FnMut(&Statement)) {
     visit(statement);
     let blocks = match statement {
@@ -3109,8 +2798,6 @@ fn visit_nested_statements(statement: &Statement, visit: &mut dyn FnMut(&Stateme
     }
 }
 
-/// The blocks each local is read or written in, nested statements and edge
-/// transfers included.
 fn local_blocks(function: &Function) -> FxHashMap<RcLocal, FxHashSet<NodeIndex>> {
     let mut blocks: FxHashMap<RcLocal, FxHashSet<NodeIndex>> = FxHashMap::default();
     for (node, block) in function.blocks() {
@@ -3134,10 +2821,6 @@ fn local_blocks(function: &Function) -> FxHashMap<RcLocal, FxHashSet<NodeIndex>>
     blocks
 }
 
-/// Give a conditional's else arm the fresh cells of `copied_cell_renames`:
-/// its reads and writes and the captures of its closures, in every nested
-/// block (unshared first: a statement cloned from the CFG may share its
-/// nested blocks with the then arm's copy).
 fn rename_copied_cells(block: &mut Block, renames: &FxHashMap<RcLocal, RcLocal>) {
     if renames.is_empty() {
         return;
@@ -3182,10 +2865,6 @@ fn loop_continuation(
     if let Some(join) = loop_exit_join(function, header, targets, post_dominators) {
         return Some(join);
     }
-    // A return shared with an outer branch (or a direct `continue` jump to an
-    // enclosing loop's dominating header) is not owned by the loop and ends
-    // this loop's control flow without joining its continuation. Keep the
-    // normal exit even when it matches so exhaustion still yields a join port.
     let continuing = targets.iter().copied()
         .filter(|&node| {
             node == normal_exit
@@ -3214,9 +2893,6 @@ fn loop_continuation(
     {
         return Some(join);
     }
-    // Under the fallback analysis, an exit arm that flows directly back to an
-    // enclosing loop header (so `header` joins it via a later outer iteration)
-    // is an outer `continue`, not a join with sibling inner-loop exits.
     let non_reentering = non_terminal.iter().copied()
         .filter(|&node| {
             node == normal_exit
@@ -3229,9 +2905,6 @@ fn loop_continuation(
     {
         return Some(join);
     }
-    // Inside a non-terminating outer loop (e.g. `while true do ... end`),
-    // exit-rooted post-dominators are empty. Fall back to the nearest node
-    // forward-reachable from every continuing exit without re-entering `header`.
     if non_terminal.len() >= 2 && common_postdominator(&non_terminal, post_dominators).is_none() {
         let bfs = |start: NodeIndex| {
             let mut dist = FxHashMap::<NodeIndex, usize>::default();
@@ -3260,9 +2933,6 @@ fn loop_continuation(
         if let Some(join) = nearest_common(&all_idx) {
             return Some(join);
         }
-        // When some exits lead only to distinct shared `return` blocks while
-        // the rest eventually rejoin an enclosing dominating loop header,
-        // pick the nearest common node among the non-returning exits.
         let non_returning: Vec<usize> = (0..maps.len())
             .filter(|&i| maps[i].keys().any(|&n| n != header && dominators.dominates(n, header)))
             .collect();
@@ -3279,8 +2949,6 @@ fn loop_exit_join(
     targets: &[NodeIndex],
     post_dominators: &PostDominators,
 ) -> Option<NodeIndex> {
-    // An enclosing loop with no exit of its own leaves through this one: a
-    // join met only by running this loop again is not code after it.
     let met_again = |join: NodeIndex| join != header && targets.iter().any(|&target| {
         post_dominators.common(target, header) == Some(header) && post_dominators.common(header, join) == Some(join)
     });
@@ -3302,9 +2970,6 @@ fn loop_exit_join(
     })
 }
 
-/// A return can be emitted on each incoming path without giving that path
-/// ownership of a shared tail. Restrict this to one explicit return; neither
-/// a break (whose loop owner matters) nor arbitrary statements qualify.
 fn is_return_block(function: &Function, node: NodeIndex) -> bool {
     if function.successor_blocks(node).next().is_some() {
         return false;
@@ -3314,14 +2979,9 @@ fn is_return_block(function: &Function, node: NodeIndex) -> bool {
     matches!((statements.next(), statements.next()), (Some(Statement::Return(_)), None))
 }
 
-/// A block that stores a few values and jumps on (`r = -1`): an inlined
-/// helper's `return -1`, or that only jumps (two `continue`s). Like a shared return, every path reaching it may run
-/// its own copy, so a loop exit that lands in it beside an outside branch can
-/// `r = -1; break` instead of failing the function.
 fn is_copyable_block(function: &Function, node: NodeIndex) -> bool {
     let Some(block) = function.block(node) else { return false };
     let mut statements = block.iter().filter(|statement| !is_ignorable(statement));
-    // Copies of a closure would share one body (see the v0.5 scope bug).
     let mut has_closure = false;
     let stores = statements.by_ref().take(3).all(|statement| {
         statement.traverse_rvalues_ref(&mut |value| has_closure |= matches!(value, RValue::Closure(_)));
@@ -3340,8 +3000,6 @@ fn common_postdominator(
     post_dominators: &PostDominators,
 ) -> Option<NodeIndex> {
     let first = *targets.first()?;
-    // A single exit port is its own join, including in a non-terminating
-    // enclosing cycle where exit-based post-dominator sets are empty.
     if targets.iter().all(|target| *target == first) {
         return Some(first);
     }
@@ -3351,29 +3009,10 @@ fn common_postdominator(
 struct LoopContext<'a> {
     info: &'a LoopInfo,
     exports: &'a [(RcLocal, RcLocal)],
-    /// Set to `false` on a body-side `break` when the loop has an
-    /// exhaustion-only adapter.  The adapter must not run for an explicit
-    /// break: doing so can overwrite a value selected by the break path.
     exhaustion_flag: Option<RcLocal>,
-    /// The loop's exhaustion adapter chain. A body `break` that lands in it
-    /// (a helper's own `break` before its tail, inlined beside a `return`
-    /// from the loop: `if x == nil then break end; if x == v then return i
-    /// end ... return 0`) runs a copy of it before leaving: both the copy and
-    /// the post-loop adapter run only on their own path, so it runs once.
     shared_adapters: &'a [NodeIndex],
-    /// The loop-scoped locals the adapter stores (`res_locals`, a numeric
-    /// counter): a shared adapter may store them but not read them, since a
-    /// read would see the iteration's value on a `break` and the export's
-    /// on exhaustion.
     results: &'a [RcLocal],
-    /// The entry of an adapter that runs after the loop under
-    /// `exhaustion_flag` ([`Builder::build_flagged_while_loop`]): a body exit
-    /// to it is a bare `break`, which leaves the flag set.
     adapter_entry: Option<NodeIndex>,
-    /// Multi-exit dispatch for `while` loops under `last_resort`: each
-    /// external non-return target before `info.join` is mapped to a positive
-    /// integer selector stored before `break`, then structured once after the
-    /// loop in an `if / elseif` chain.
     exit_dispatch: Option<(RcLocal, &'a [(NodeIndex, usize)])>,
 }
 
@@ -3382,9 +3021,6 @@ struct PathResult {
     next: Option<NodeIndex>,
 }
 
-/// A post-loop tail that deterministically either re-enters a loop
-/// preparation or terminates.  This narrow shape is how Luau represents a
-/// source `while true` wrapped around a generic iterator.
 struct ReentryTail {
     nodes: FxHashSet<NodeIndex>,
 }
@@ -3395,9 +3031,6 @@ struct ReentryTailResult {
     terminates: bool,
 }
 
-/// A branch checkpoint needs only the length of the insertion trail. Coverage
-/// queries never iterate the visited set, so restoring/merging arm-local deltas
-/// preserves the ownership proof without copying the already-emitted prefix.
 struct Visited {
     present: Vec<bool>,
     inserted: Vec<NodeIndex>,
@@ -3419,8 +3052,6 @@ enum VisitedBranch {
     Reference(FxHashSet<NodeIndex>),
 }
 
-/// A few duplicated guard blocks are cheaper than a synthetic selector.
-/// Beyond this many *shared* CFG nodes, try a second, bounded construction.
 const SHARED_ARM_BUDGET: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3516,9 +3147,6 @@ impl Visited {
         for node in nodes { self.insert(node); }
     }
 
-    /// The path walker tentatively owns a node, then delegates a just-found
-    /// loop to its loop builder. No visit/checkpoint occurs between that insert
-    /// and this undo; arbitrary removal is deliberately not exposed.
     fn undo_insert(&mut self, node: NodeIndex) {
         #[cfg(test)]
         if let Some(reference) = &mut self.reference {
@@ -3558,8 +3186,6 @@ impl Visited {
         }
     }
 
-    /// Save this arm and restore the shared branch entry. Empty and single-node
-    /// arms need no allocation, including each arm of a sequential diamond.
     fn take_branch(&mut self, checkpoint: &VisitCheckpoint) -> VisitedBranch {
         #[cfg(test)]
         if let Some(reference) = &mut self.reference {
@@ -3650,8 +3276,6 @@ mod visited_regressions {
         assert_eq!(ast::current_local_id(), reference_end, "visited state changed fresh-local allocation");
         match (&expected, &actual) {
             (StructureAttempt::Structured(expected), StructureAttempt::Structured(actual)) => {
-                // Several control AST nodes deliberately do not implement
-                // structural Eq. Formatting also checks deterministic output.
                 assert_eq!(actual.to_string(), expected.to_string());
             }
             (StructureAttempt::Unsupported, StructureAttempt::Unsupported) => {}
@@ -3737,7 +3361,6 @@ mod visited_regressions {
             panic!("expected a structured sequence")
         };
         let expected = original.to_string();
-        // Simulate nested paths that each emit the same continuation.
         let mut expanded = original;
         for _ in 0..2 {
             let branch = If::new(ast::Literal::Boolean(true).into(), expanded.clone(), expanded);
@@ -4065,8 +3688,6 @@ thread_local! {
     static REFERENCE_TERMINATOR_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// What stands for a block's statements (but its final `if`): a label, or a
-/// `goto` when they end in a return. Structured code holds neither otherwise.
 fn deferred(node: NodeIndex, statements: &[Statement]) -> Option<Statement> {
     let label = || ast::Label(node.index().to_string());
     match statements.last()? {
@@ -4075,7 +3696,6 @@ fn deferred(node: NodeIndex, statements: &[Statement]) -> Option<Statement> {
     }
 }
 
-/// The block `statement` defers.
 fn deferred_node(statement: &Statement) -> Option<NodeIndex> {
     match statement {
         Statement::Goto(ast::Goto(label)) | Statement::Label(label) => Some(NodeIndex::new(label.0.parse().unwrap())),
@@ -4083,8 +3703,6 @@ fn deferred_node(statement: &Statement) -> Option<NodeIndex> {
     }
 }
 
-/// Calls `visit` on each block of an `if` in `block`, at any depth, then on
-/// `block`.
 fn each_arm(block: &mut Block, visit: &mut impl FnMut(&mut Block)) {
     for statement in block.iter_mut() {
         if let Statement::If(branch) = statement {
@@ -4095,7 +3713,6 @@ fn each_arm(block: &mut Block, visit: &mut impl FnMut(&mut Block)) {
     visit(block);
 }
 
-/// Puts the statements of each deferred block, taken by `take`, in its place.
 fn fill_deferred(block: &mut Block, take: &mut impl FnMut(NodeIndex) -> Block) {
     let mut statements = |node| {
         let mut statements = take(node).0;
@@ -4116,9 +3733,6 @@ fn fill_deferred(block: &mut Block, take: &mut impl FnMut(NodeIndex) -> Block) {
     });
 }
 
-/// The `if` ending a block. Its builder copies the condition once, keeping
-/// nested block/closure identities shallow, as required by the normal AST
-/// Clone contract.
 fn if_terminator(statement: &Statement) -> Option<std::borrow::Cow<'_, If>> {
     #[cfg(test)]
     if REFERENCE_TERMINATOR_COPY.with(std::cell::Cell::get) {
@@ -4136,51 +3750,18 @@ struct Builder<'a> {
     rewrite: FxHashMap<RcLocal, RcLocal>,
     protected_locals: &'a FxHashSet<RcLocal>,
     unsafe_reason: Option<UnsafeStructureReason>,
-    /// Structure a tail shared by both arms of a conditional once, after the
-    /// `if`, instead of once per arm.  Disabled on the retry pass so the
-    /// readability optimization can never turn a structurable function into
-    /// an unsupported one.
     allow_shared_tail: bool,
-    /// Also build the plainer shapes kept for functions nothing else
-    /// structures: a `for` loop's exhaustion region
-    /// ([`Self::may_build_exhaustion_region`]), which may repeat code other
-    /// paths reach too, and arms that export one result each.
     last_resort: bool,
-    /// Build a conditional whose arms share code before their join as a loop
-    /// that runs once, its `break`s leading to the join.
     one_pass: bool,
-    /// Joins of the shared-tail conditionals being built, innermost last.
-    /// Such a join is emitted once after its `if`, so a nested conditional
-    /// may target it as a guard even when it is a small terminal.
     shared_joins: Vec<NodeIndex>,
-    /// The blocks each local occurs in (nested statements included), for
-    /// `copied_cell_renames`; built on first use.
     local_blocks: OnceCell<FxHashMap<RcLocal, FxHashSet<NodeIndex>>>,
-    /// Outside loops, stand [`Deferred`] blocks in for copies of their
-    /// statements. Nothing reads those statements there.
     defer: bool,
-    /// How many loops are being built.
     open_loops: usize,
-    /// Blocks this attempt may still walk. A conditional with no join walks
-    /// the code both arms reach once per arm, so a chain of them doubles its
-    /// walk at every link (#10); past the budget the attempt is refused.
     steps_left: usize,
-    /// Conditional roots where [`Self::build_topological_dag_diamond`] has
-    /// already run in this attempt, preventing redundant retries.
     dag_tried: FxHashSet<NodeIndex>,
-    /// Conditional roots that previously needed topological DAG linearization
-    /// in this attempt (`bool` = whether `split_all_multipred` was required),
-    /// letting rolled-back parents re-enter them without repeating backtracking.
     dag_hint: FxHashMap<NodeIndex, bool>,
-    /// Per-attempt conditional visit counter under `last_resort`; once a node
-    /// is re-entered repeatedly due to enclosing backtracking, switch straight
-    /// to topological DAG linearization instead of duplicating retries.
     cond_visits: FxHashMap<NodeIndex, u16>,
-    /// Remaining one-time fuel top-ups granted to the DAG fallback so nested
-    /// retries remain strictly bounded.
     dag_refills_left: usize,
-    /// Generation-stamped reachability scratch reused across `shared_tail_join`
-    /// queries to avoid per-candidate `FxHashSet` allocations.
     tail_scratch: std::cell::RefCell<SharedTailScratch>,
 }
 
@@ -4278,12 +3859,6 @@ impl<'a> Builder<'a> {
                 {
                     return Some(UnsafeStructureReason::ForInitSuffixOrder);
                 }
-                // A callable local on the iterator RHS may invoke any closure
-                // reachable from this function.  Without a value-flow summary,
-                // writes to a captured cell established before this preparation
-                // must remain fail-closed even when the RHS contains no inline
-                // closure node.  Captures created only after the loop are outside
-                // the iterator's observation window.
                 let pre_init_captures =
                     analysis.ref_captured_locals_before_init(function, info.init);
                 if suffix.clone().any(|statement| {
@@ -4383,16 +3958,6 @@ impl<'a> Builder<'a> {
         true
     }
 
-    /// Both arms of a conditional walked the nodes `then_visited` holds that
-    /// the else arm visited too: with no join, code both arms reach is
-    /// copied into each. A cell defined in that copied code and used nowhere
-    /// else is one variable per copy, as it is in a single copy. Sharing one
-    /// identity, the copies got one declaration hoisted above them all, out
-    /// of the loop each copy's cell was fresh in every iteration of: three
-    /// copies of `for k in pairs(t) do k = f(k); sink[#sink + 1] = function()
-    /// return k end end` printed one `local v2` before them, so every
-    /// closure shared the last value (fr-core F4). Returns fresh cells for
-    /// the else arm's copy (`rename_copied_cells`).
     fn copied_cell_renames(&self, then_visited: &VisitedBranch) -> FxHashMap<RcLocal, RcLocal> {
         let cells = &self.function.local_capture_bindings;
         if cells.is_empty() {
@@ -4439,7 +4004,6 @@ impl<'a> Builder<'a> {
         None
     }
 
-    /// Appends `statements`, all of `node`'s but a final `if`.
     fn copy_statements(&self, node: NodeIndex, statements: &[Statement], context: Option<&LoopContext<'_>>, output: &mut Block) {
         if self.defer && context.is_none() && self.open_loops == 0 && self.rewrite.is_empty() {
             output.extend(deferred(node, statements));
@@ -4469,16 +4033,6 @@ impl<'a> Builder<'a> {
         self.rewrite_rvalue_with(value, &self.rewrite)
     }
 
-    /// Reconcile rewrite maps after two conditional arms.  A nested loop may
-    /// introduce an export only on one arm; that mapping is branch-local unless
-    /// the continuation actually reads the exported SSA local.  The previous
-    /// implementation rejected every such difference, which sent otherwise
-    /// structured optimizer diamonds (including Pet's refresh path) to the
-    /// synthetic dispatcher.  Keep common mappings, retain the incoming map
-    /// for branch-local differences, and fail closed when a differing mapping
-    /// is live at the actual continuation.  `Analysis::liveness` is a complete
-    /// CFG fixed point, so enclosing-loop backedges are included even when the
-    /// corresponding block was already emitted by this recursive traversal.
     fn reconcile_rewrite(
         &mut self,
         base: &FxHashMap<RcLocal, RcLocal>,
@@ -4510,8 +4064,6 @@ impl<'a> Builder<'a> {
             if used_after {
                 return self.reject_unsafe(UnsafeStructureReason::LiveBranchRewrite);
             }
-            // No continuation observes this branch-local export.  Restore the
-            // incoming mapping (if any), never leaking a child-only rewrite.
             match base.get(&key) {
                 Some(value) => {
                     merged.insert(key, value.clone());
@@ -4524,14 +4076,6 @@ impl<'a> Builder<'a> {
         Some(merged)
     }
 
-    /// A loop that is conditionally entered can introduce an export mapping
-    /// on only one arm.  The loop arm initializes its fresh export to nil;
-    /// materialize the bypass arm's incoming SSA value before the common
-    /// continuation.  This preserves both the loop-result exhaustion value
-    /// and the pre-existing value when the loop is skipped, without requiring
-    /// the loop init block to dominate the join.  Existing mappings are
-    /// intentionally left fail-closed: copying an outer mapping into the
-    /// bypass arm would conflate two lexical loop-result cells.
     fn materialize_optional_export_gaps(
         &self,
         base: &FxHashMap<RcLocal, RcLocal>,
@@ -4554,13 +4098,6 @@ impl<'a> Builder<'a> {
             if then_value == else_value {
                 continue;
             }
-            // A single `PathResult` successor cannot represent a conditional
-            // whose arms leave through different ports (for example,
-            // `continue` versus `break`).  Never synthesize a copy into the
-            // non-reaching arm: doing so would publish a rewrite for a path
-            // that cannot execute the assignment, and could append it after a
-            // terminal statement.  The caller rejects this mixed-port rewrite
-            // before constructing the conditional.
             let used_after = self.analysis.liveness(self.function).live_in(join, &key);
             if !used_after {
                 continue;
@@ -4597,8 +4134,6 @@ impl<'a> Builder<'a> {
                     );
                     then_map.insert(key, export);
                 }
-                // A loop in each arm carries the result out in an export of
-                // its own: both store it back into the result they share.
                 (Some(then_export), Some(else_export)) if self.last_resort && !base.contains_key(&key) => {
                     for (block, export) in [(&mut *then_block, then_export), (&mut *else_block, else_export)] {
                         insert_before_terminal(
@@ -4615,11 +4150,6 @@ impl<'a> Builder<'a> {
         Some(())
     }
 
-    /// Whether the code from `normal_exit` to the join, which a `break` skips
-    /// (the rest of an inlined helper whose loop returned), may run under a
-    /// flag after the loop however it branches or loops. It must read no
-    /// iteration value it did not store itself: the VM's results are not
-    /// defined on exhaustion. The walk that builds it proves the rest.
     fn may_build_exhaustion_region(&self, info: &LoopInfo, results: &[RcLocal]) -> bool {
         self.last_resort
             && info.normal_exit != info.join
@@ -4628,10 +4158,6 @@ impl<'a> Builder<'a> {
             && !results.iter().any(|result| self.analysis.liveness(self.function).live_in(info.normal_exit, result))
     }
 
-    /// The code [`Self::may_build_exhaustion_region`] allowed, for the `if`
-    /// that runs it after the loop. A loop inside it may carry a result out in an
-    /// export of its own; the paths around the region store the result
-    /// itself, so it is stored back where the join reads it.
     fn build_exhaustion_region(&mut self, info: &LoopInfo, outer: Option<&LoopContext<'_>>) -> Option<Block> {
         self.build_exit_region_from(info.normal_exit, info, outer)
     }
@@ -4657,8 +4183,6 @@ impl<'a> Builder<'a> {
         }
         let base_rewrite = self.rewrite.clone();
         let region = self.build_path(start, Some(info.join), outer)?;
-        // A `return` of an inlined helper out of two loops meets the code
-        // after both; running out of the inner one goes on with the outer.
         let continues = outer.map(|outer| outer.info.header).filter(|&header| header != info.join && region.next == Some(header));
         let breaks_outer = outer.is_some_and(|outer| outer.info.join != info.join && region.next == Some(outer.info.join) && block_ends_terminal(&region.block));
         if region.next.is_some_and(|next| next != info.join && continues.is_none() && !breaks_outer) {
@@ -4692,8 +4216,6 @@ impl<'a> Builder<'a> {
         self.result_exports(info, &info.res_locals)
     }
 
-    /// The loop-scoped `results` read (or captured) outside the loop, each
-    /// paired with the fresh local that carries it past the loop.
     fn result_exports(&self, info: &LoopInfo, results: &[RcLocal]) -> Vec<(RcLocal, RcLocal)> {
         results
             .iter()
@@ -4712,7 +4234,6 @@ impl<'a> Builder<'a> {
             .collect()
     }
 
-    /// Whether a loop of `block`, or of an arm of its conditionals, starts `export` at nil.
     fn assigns_nil(block: &Block, export: &RcLocal) -> bool {
         block.iter().any(|statement| Self::is_nil_assignment(statement, export) || matches!(statement, Statement::If(nested)
             if Self::assigns_nil(&nested.then_block.lock(), export) || Self::assigns_nil(&nested.else_block.lock(), export)))
@@ -4729,12 +4250,6 @@ impl<'a> Builder<'a> {
         )
     }
 
-    /// Prove the value copied into a loop result on the exhaustion path is
-    /// nil.  Luau commonly lowers a loop-scoped result that is reused by an
-    /// outer register as `result = saved_nil` rather than an explicit literal
-    /// nil store.  Treating every local copy as nil would be unsound, so the
-    /// source local must have one explicit nil definition and no other writes
-    /// (including edge-local SSA transfers).
     fn is_proven_nil_copy(&self, info: &LoopInfo, statement: &Statement, result: &RcLocal) -> bool {
         let Statement::Assign(assign) = statement else {
             return false;
@@ -4754,16 +4269,10 @@ impl<'a> Builder<'a> {
         definitions.get(source) == Some(&Some(info.init))
     }
 
-    /// Whether `local` still holds nil when the loop is exhausted, the value
-    /// it had on entering it: it is no parameter, and no store into it (but
-    /// an exhaustion adapter's) and no closure capturing it can reach the
-    /// loop's start or loop around inside the body. A store a `break` made
-    /// reaches the start again only when an enclosing loop comes around.
     fn nil_on_loop_entry(&self, info: &LoopInfo, local: &RcLocal, adapters: &[NodeIndex]) -> bool {
         if self.function.parameters.contains(local) {
             return false;
         }
-        // The nodes from which `target` can be reached, staying `within`.
         let reaching = |target: NodeIndex, within: Option<&FxHashSet<NodeIndex>>| {
             let mut found = FxHashSet::default();
             let mut pending = vec![target];
@@ -4808,13 +4317,6 @@ impl<'a> Builder<'a> {
             if !seen.insert(current) || info.nodes.contains(&current) {
                 return None;
             }
-            // The exhaustion adapter is emitted exactly once after the source
-            // `for`.  Its only reachable entries must therefore be the
-            // FORGLOOP exhaustion edge, a body-side break, or the preceding
-            // adapter in this linear chain.  If an unrelated path shares the
-            // adapter, emitting it unconditionally after the loop would move
-            // its side effects across that path (and marking it visited would
-            // make the other path disappear from the source-like walk).
             let predecessors = self
                 .function
                 .predecessor_blocks(current)
@@ -4858,27 +4360,11 @@ impl<'a> Builder<'a> {
             if edges.len() != 1 || edges[0].weight().branch_type != BranchType::Unconditional {
                 return None;
             }
-            // This path represents the implicit exhaustion edge of the
-            // source-level `for`.  Its outgoing edge is currently consumed
-            // by the loop as a boundary, so there is no emitted statement
-            // slot for an SSA transfer before the post-loop join.  Dropping
-            // such a transfer would lose observable writes (for example
-            // `sink = 42` on exhaustion); reject until the exhaustion port
-            // models edge effects explicitly.
             if !edges[0].weight().arguments.is_empty() {
                 return None;
             }
             current = edges[0].target();
         }
-        // Every live result must receive the VM's exhaustion value before the
-        // post-loop join.  A direct exhaustion edge has no separate adapter
-        // block, so account for an explicit nil write in the normal-exit/join
-        // block because the traversal above stops at the join boundary.
-        // Otherwise a live result would be exported from the source-level
-        // loop's nil-initialized outer binding even though FORGLOOP may retain
-        // its last value.  Adapter paths are held to the same requirement;
-        // the VM does not guarantee that even the first result slot is cleared
-        // when iteration exhausts.
         let direct_exit_nil_writes = nodes.is_empty().then(|| {
             let mut writes = FxHashSet::default();
             if let Some(block) = self.function.block(info.normal_exit) {
@@ -4890,10 +4376,6 @@ impl<'a> Builder<'a> {
                         .iter()
                         .find(|local| Self::is_nil_assignment(statement, local))
                     else {
-                        // A later nil store cannot prove what an earlier read,
-                        // call, or other observable statement saw.  Require a
-                        // contiguous exhaustion-write prefix before exposing
-                        // the rewritten export to the rest of the join.
                         break;
                     };
                     writes.insert(local.clone());
@@ -4942,12 +4424,6 @@ impl<'a> Builder<'a> {
         }
         exports.iter().any(|(local, _)| {
             self.analysis.proof_nodes(self.function, [local.stable_id()], PROOF_WRITE).iter().any(|node| {
-                // A value written before the preparation is the incoming
-                // value that a bypass arm must preserve.  Writes after the
-                // loop (other than the proven nil exhaustion adapter) remain
-                // unsafe because they would alter the exported iteration
-                // result before the common continuation. A later loop's own
-                // result is one even where an enclosing back edge leads here.
                 if pre_init_nodes.contains(node)
                     && !(self.analysis.dominators.dominates(info.init, *node)
                         && (self.analysis.loops_by_header.contains_key(node)
@@ -4962,11 +4438,6 @@ impl<'a> Builder<'a> {
                         {
                             return false;
                         }
-                        // The header marker is the VM write that creates the
-                        // iterator result.  A normal-exhaustion adapter may
-                        // write nil, and a body break can share that adapter;
-                        // every other write would change the value observed
-                        // by the post-loop export and is therefore rejected.
                         (*node != info.header || !matches!(statement, Statement::GenericForNext(_)))
                             && !((adapters.contains(node)
                                 || (direct_normal_exit && *node == info.normal_exit))
@@ -5015,7 +4486,6 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Reference-capturing a generic-for result requires a per-iteration cell.
     fn has_ref_captured_result(&self, info: &LoopInfo) -> bool {
         self.analysis.proof_nodes(self.function, info.res_locals.iter().map(RcLocal::stable_id), PROOF_REF_CAPTURE)
             .iter().filter(|node| info.nodes.contains(node)).any(|node| {
@@ -5032,13 +4502,6 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// A generic-for result captured by reference is exact as a plain source
-    /// `for` body capture when the result local stays owned by the loop: it
-    /// is declared by the emitted `for`, is not renamed or exported, and no
-    /// statement or transfer outside the loop's own nodes reads, writes, or
-    /// captures it. SSA must also carry a close-path certificate for every
-    /// capture of this exact binding: loop ownership alone says nothing about
-    /// whether custom bytecode closes its cell before the next iteration.
     fn captured_result_is_loop_owned(
         &self,
         info: &LoopInfo,
@@ -5066,8 +4529,6 @@ impl<'a> Builder<'a> {
             {
                 return false;
             }
-            // A ref-captured result is itself an upvalue cell, so it is always
-            // in the protected set; that is expected here and is not an escape.
             if self.rewrite.contains_key(result) || exports.iter().any(|(local, _)| local == result)
             {
                 return false;
@@ -5098,12 +4559,8 @@ impl<'a> Builder<'a> {
         self.analysis.captured_in(self.function, &info.res_locals, true, |node| !info.nodes.contains(&node))
     }
 
-    /// Whether each iteration of the `outer` loop has its own results: no
-    /// value or cell of one outlives it, so a closure that copied a result
-    /// after this loop keeps the copy when the next iteration runs it again.
     fn results_start_anew(&self, info: &LoopInfo, outer: &LoopContext<'_>) -> bool {
         let results = &info.res_locals;
-        // `proof_nodes` gives candidates; each is checked here.
         self.analysis.proof_nodes(self.function, results.iter().map(RcLocal::stable_id), PROOF_READ | PROOF_WRITE | PROOF_CAPTURE)
             .iter().all(|node| {
                 let inside = outer.info.nodes.contains(node);
@@ -5134,9 +4591,6 @@ impl<'a> Builder<'a> {
             info.res_locals.iter().map(RcLocal::stable_id), PROOF_WRITE | PROOF_CAPTURE);
         let pre_nodes = OnceCell::new();
         let unsafe_capture = candidates.iter().filter(|node| **node == info.init || !info.nodes.contains(node)).any(|node| {
-            // Preserve reachability-before-deep-capture order: a future
-            // dynamic closure must not incur a new descendant-body traversal.
-            // Init itself is always in the original reverse set.
             if *node != info.init {
                 let reachable = pre_nodes.get_or_init(|| {
                     let mut pre_init_nodes = FxHashSet::default();
@@ -5159,10 +4613,6 @@ impl<'a> Builder<'a> {
                 if !reachable.contains(node) { return false; }
             }
             let aliases = (|| {
-                // Reverse reachability from an inner init can pass through an
-                // enclosing loop's back edge and revisit the normal-exhaustion
-                // adapter.  Those nodes are validated separately above; their
-                // intentional nil writes are not pre-entry aliases.
                 if adapters.contains(node)
                     || (*node == info.normal_exit
                         && info.normal_exit == info.join
@@ -5222,10 +4672,6 @@ impl<'a> Builder<'a> {
             }
         }
         pre_init_nodes.iter().any(|node| {
-            // Reverse reachability from an inner init can pass through an
-            // enclosing loop's back edge and revisit the normal-exhaustion
-            // adapter.  Those nodes are validated separately above; their
-            // intentional nil writes are not pre-entry aliases.
             if adapters.contains(node)
                 || (*node == info.normal_exit
                     && info.normal_exit == info.join
@@ -5260,13 +4706,7 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Leave the enclosing loop from its body: publish its exports, record
-    /// that this is an explicit break (the normal-exhaustion adapter must not
-    /// run), then `break`.
     fn push_body_break(&self, block: &mut Block, context: &LoopContext<'_>) {
-        // A break that stored the result last (a copied exhaustion adapter's
-        // `i = 0`) publishes that value directly: `v = 0` for `i = 0; v = i`.
-        // An exported result is never captured, and it is dead after `break`.
         if let [(result, export)] = context.exports
             && let Some(Statement::Assign(store)) = block.last_mut()
             && !store.prefix
@@ -5317,10 +4757,6 @@ impl<'a> Builder<'a> {
         block.push(assignment.into());
     }
 
-    /// Materialize an SSA phi transfer on the selected CFG edge.  Luau
-    /// evaluates every right-hand side before assigning any destination, so a
-    /// single `parallel` assignment preserves swaps and cycles without
-    /// inventing an ordering between the copies.
     fn edge_transfer(
         &self,
         edge: &cfg::block::BlockEdge,
@@ -5329,12 +4765,6 @@ impl<'a> Builder<'a> {
         if edge.arguments.is_empty() {
             return Some(Block::default());
         }
-        // Rewriting a closure's upvalue vector does not rewrite references in
-        // its child function body (the traversal intentionally stops at the
-        // closure boundary).  Emitting such an edge transfer would therefore
-        // make the closure's metadata and body refer to different cells.
-        // Reject the edge until closure-body rewriting has a scope-aware
-        // implementation.
         if edge.arguments.iter().any(|(_, value)| {
             let mut captures = FxHashSet::default();
             collect_rvalue_captures(value, &mut captures);
@@ -5380,11 +4810,6 @@ impl<'a> Builder<'a> {
         value
     }
 
-    /// Materialize one proven numeric-for region.  The marker pair already
-    /// contains the VM's converted operands; unlike generic-for there is no
-    /// hidden iterator state or exhaustion result to export.  We therefore
-    /// reuse the typed exit handling while keeping the proof deliberately
-    /// narrow (one init edge, one reducible body, and no post-prep suffix).
     fn build_numeric_loop(&mut self, info: &LoopInfo, outer: Option<&LoopContext<'_>>) -> Option<PathResult> {
         let numeric = info.numeric.as_ref()?;
         if !self.visited.insert(info.init) {
@@ -5409,11 +4834,6 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
-        // FORNPREP has no source-level slot between preparation and the first
-        // iteration.  Even a total local-only statement can observe one of
-        // the hidden limit/step destinations, or a value changed while the
-        // bounds are evaluated.  Until numeric tuple staging carries exact
-        // ordering/provenance, a non-trivia suffix is therefore unsafe.
         let numeric_suffix = init_block
             .iter()
             .skip(init_index + 1)
@@ -5436,9 +4856,6 @@ impl<'a> Builder<'a> {
                 self.rewrite.contains_key(*counter) || self.protected_locals.contains(*counter)
             })
         {
-            // A numeric-for counter is a fresh loop binding.  Reusing a
-            // function parameter, upvalue, or an already-exported SSA cell
-            // would alter lexical scope/capture identity.
             return None;
         }
         if self
@@ -5446,10 +4863,6 @@ impl<'a> Builder<'a> {
             .ref_captured_locals_before_init(self.function, info.init)
             .contains(&numeric.counter)
         {
-            // A `for` counter introduces a fresh lexical binding.  Reusing a
-            // register whose pre-loop cell is already captured by reference
-            // would make closures observe the shadowing loop variable instead
-            // of the original cell after source-level lowering.
             return None;
         }
         let header = self.function.block(info.header)?;
@@ -5477,15 +4890,8 @@ impl<'a> Builder<'a> {
             .edges(info.header)
             .any(|edge| !edge.weight().arguments.is_empty())
         {
-            // There is no transfer slot on a numeric loop's body/exhaustion
-            // ports in the source syntax.  Preserve edge values via the
-            // certified fallback instead of dropping them.
             return None;
         }
-        // `build_path` stops at the numeric FORNLOOP header while constructing
-        // the body.  Mark the marker block consumed here, mirroring the
-        // generic-for builder, so the final reachability check cannot mistake
-        // the protocol header for an unstructured residual node.
         if !self.visited.insert(info.header) {
             return None;
         }
@@ -5502,17 +4908,7 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
-        // FORNPREP copies limit/step into hidden numeric-loop registers.  A
-        // source `for` evaluates those expressions once and keeps the hidden
-        // copies independent from the body.  If the CFG body touches either
-        // marker register directly, emitting a NumericFor would instead make
-        // those reads/writes observe the source-level outer locals.  Keep the
-        // candidate fail-closed until register aliasing is modelled explicitly.
         let hidden_operands = [limit_local.clone(), step_local.clone()];
-        // A total local copy independent of the numeric protocol can run at
-        // the start of each body and once on normal exhaustion.  The numeric
-        // test itself cannot observe it.  Counter/limit/step accesses cannot
-        // cross that test because they would see a different step value.
         if header_prefix.iter().any(|statement| {
             statement.values().into_iter().any(|local| {
                 local == &numeric.counter
@@ -5522,10 +4918,6 @@ impl<'a> Builder<'a> {
         }) {
             return None;
         }
-        // The body may neither read nor write the hidden copies, nor may code
-        // around the loop read them (only crafted bytecode reads a register
-        // the loop has freed): the source has no name for them. Outside the
-        // loop a write is the initialization that stores them.
         let touches_hidden = |statement: &Statement, in_body: bool| {
             statement.any_local_read(&mut |local| hidden_operands.contains(local))
                 || (in_body && statement.any_local_write(&mut |local| hidden_operands.contains(local)))
@@ -5543,21 +4935,9 @@ impl<'a> Builder<'a> {
                 .cloned()
                 .map(|statement| self.rewrite_statement(statement)),
         );
-        // Luau inlines `return i` from inside a numeric `for` as a copy of
-        // the counter into the call's result register and a jump past the
-        // rest of the helper; the destructor coalesces that register with
-        // the counter, which the post-loop join then reads (`r = i; break`
-        // on one path, `r = nil` on exhaustion). A source `for` scopes its
-        // counter to the body, so a counter read after the loop is exported
-        // as the generic-for builder exports its results: a fresh local,
-        // `nil` before the loop, written by every body `break`.
         let counter = numeric.counter.clone();
         let results = std::slice::from_ref(&counter);
         let mut exports = self.result_exports(info, results);
-        // The exhaustion path (FORNLOOP's exit, and FORNPREP's when the loop
-        // never runs) may carry the rest of an inlined helper before the
-        // join (`r = nil`, `print("miss"); r = -1`). It runs after the source
-        // `for` only when no body `break` was taken, under a flag.
         let plain = self.normal_adapter_nodes(info, results, &exports)
             .filter(|adapters| exports.is_empty() || self.numeric_export_is_exact(info, &counter, adapters))
             .and_then(|adapters| Some((self.exhaustion_adapter_output(&adapters, results, &exports)?, adapters)));
@@ -5570,16 +4950,10 @@ impl<'a> Builder<'a> {
             return None;
         }
         let (adapter_output, normal_adapters) = plain.unwrap_or_default();
-        // An exhaustion region may store the counter's register itself, so a
-        // `break` publishes a private counter to it.
         let private_counter = (exhaustion_region && !exports.is_empty()).then(RcLocal::default);
         if private_counter.is_some() {
             exports = vec![(counter.clone(), counter.clone())];
         }
-        // Iterator operands are evaluated before entering the body.  Capture
-        // their incoming rewrite environment now; a nested loop may publish
-        // an export mapping while the body is structured, but that mapping
-        // must not retroactively rewrite the outer loop's bounds.
         let initial = self.rewrite_rvalue(numeric.initial.clone());
         let limit = self.rewrite_rvalue(numeric.limit.clone());
         let step = self.rewrite_rvalue(numeric.step.clone());
@@ -5591,9 +4965,6 @@ impl<'a> Builder<'a> {
         for (_, export) in exports.iter().filter(|_| !exhaustion_region) {
             output.push(Assign::new(vec![LValue::Local(export.clone())], vec![RValue::Literal(Literal::Nil)]).into());
         }
-        // An adapter of trivia alone needs no guard; one with statements gets
-        // the flag even where they all vanish (`r = nil` into an export), as
-        // the generic-for builder does, so both loops give one shape.
         let adapter_statements = normal_adapters.iter().any(|node| {
             self.function.block(*node).is_some_and(|block| block.iter().any(|statement| !is_ignorable(statement)))
         });
@@ -5613,7 +4984,6 @@ impl<'a> Builder<'a> {
             exhaustion_flag: exhaustion_flag.clone(),
             shared_adapters: &normal_adapters,
             results,
-            // A bare `break` would run the header copies the region starts with.
             adapter_entry: (exhaustion_region && header_output.is_empty()).then_some(info.normal_exit),
             exit_dispatch: None,
         };
@@ -5649,8 +5019,6 @@ impl<'a> Builder<'a> {
                 output.push(If::new(RValue::Local(flag), exhausted, Block::default()).into());
             }
         }
-        // A body break may share the exhaustion adapter; the break path has
-        // then emitted it already (see the generic-for builder).
         self.visited.extend(normal_adapters);
         for (local, export) in exports.into_iter().filter(|_| !exhaustion_region) {
             self.rewrite.insert(local, export);
@@ -5661,11 +5029,8 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Whether no closure in the loop captures `counter` and no edge there
-    /// carries it, so a private counter can stand for it in the loop body.
     fn counter_can_be_private(&self, info: &LoopInfo, counter: &RcLocal) -> bool {
         let one = std::slice::from_ref(counter);
-        // `proof_nodes` gives candidates; each is checked here.
         self.analysis.proof_nodes(self.function, [counter.stable_id()], PROOF_READ | PROOF_WRITE | PROOF_CAPTURE).iter().filter(|node| {
             **node == info.init || info.nodes.contains(node)
         }).all(|node| {
@@ -5680,20 +5045,11 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// A numeric counter exported past its loop holds, at the join, the
-    /// value of the iteration a `break` left, or what the exhaustion adapter
-    /// stored: never the VM's hidden post-exhaustion counter, which no source
-    /// can name. So the counter is written only by the loop markers and the
-    /// adapter (each adapter write a whole store whose value does not read
-    /// it), read in the adapter only after such a store, captured nowhere,
-    /// and the adapter is a separate block (a direct exit would share the
-    /// join with the breaks, where a store is path-sensitive).
     fn numeric_export_is_exact(&self, info: &LoopInfo, counter: &RcLocal, adapters: &[NodeIndex]) -> bool {
         if adapters.is_empty() {
             return false;
         }
         let one = std::slice::from_ref(counter);
-        // `proof_nodes` gives candidates; each is checked here.
         let candidates = self.analysis.proof_nodes(self.function, [counter.stable_id()], PROOF_READ | PROOF_WRITE | PROOF_CAPTURE);
         let markers_and_adapters = |node: &NodeIndex| {
             *node == info.init || *node == info.header || info.nodes.contains(node) || adapters.contains(node)
@@ -5736,12 +5092,6 @@ impl<'a> Builder<'a> {
         accesses_ok && adapter_ok && stored
     }
 
-    /// The statements of the exhaustion adapter nodes as they run after the
-    /// source loop: a store of `nil` into an exported result is the value the
-    /// export already holds and is dropped, every other access to a result
-    /// goes to its export, and a store into a result read nowhere after the
-    /// loop (so not exported) is dead. `None` when a result is read there
-    /// without an export.
     fn exhaustion_adapter_output(
         &self,
         adapters: &[NodeIndex],
@@ -5774,7 +5124,6 @@ impl<'a> Builder<'a> {
                             continue;
                         }
                     } else if matches!(assign.right[0], RValue::Literal(_) | RValue::Local(_)) {
-                        // Dead: nothing after the loop reads the result.
                         continue;
                     } else {
                         return None;
@@ -5799,7 +5148,6 @@ impl<'a> Builder<'a> {
         Some(output)
     }
 
-    /// `outer`: the loop this one is nested in, which owns the code after it.
     fn build_while_loop(&mut self, info: &LoopInfo, outer: Option<&LoopContext<'_>>) -> Option<PathResult> {
         if info.whole_header {
             let attempt_visited = self.visited.checkpoint();
@@ -5852,11 +5200,6 @@ impl<'a> Builder<'a> {
             });
         }
         let condition = info.while_condition.clone()?;
-        // The condition is evaluated at the loop header, before any nested
-        // loop in the body can publish an export rewrite.  Capture its
-        // incoming binding now; rewriting it after building the body would
-        // let a nested generic-for result alias the header register and turn
-        // `while tail do` into a test of an uninitialised post-loop export.
         let rewritten_condition = self.rewrite_rvalue(condition.clone());
         if !self.visited.insert(info.header) {
             return None;
@@ -5931,13 +5274,6 @@ impl<'a> Builder<'a> {
         }
         let mut body = body_result.block;
         let mut loop_condition = rewritten_condition;
-        // A nested generic-for may reuse the enclosing while condition's SSA
-        // register for its result tuple.  In bytecode the FORGLOOP result is
-        // visible on a break-to-header edge, but a source-level `for` binds
-        // its result locals only inside the loop body.  Materialize the
-        // carried value explicitly: keep a fresh `carry` cell for the while
-        // test, copy it to a stable `current` cell before resetting it, and
-        // feed the nested iterator from `current`.
         if let RValue::Local(condition_local) = &condition {
             let has_aliasing_generic = body.iter().any(|statement| {
                 matches!(statement, Statement::GenericFor(for_loop)
@@ -5945,16 +5281,9 @@ impl<'a> Builder<'a> {
             });
             if has_aliasing_generic {
                 if has_prefix {
-                    // The prefix needs a separate carried-cell proof before
-                    // it can share this specialized nested-result rewrite.
                     return None;
                 }
                 let Some(carry) = self.rewrite.get(condition_local).cloned() else {
-                    // Without an export mapping there is no distinct
-                    // carry-cell to bridge the nested loop's result binding
-                    // back to the enclosing while condition.  The formatter
-                    // would otherwise shadow the shared SSA local and drop
-                    // the loop-carried update (the Shenron tail-chain CFG).
                     return None;
                 };
                 if carry != *condition_local {
@@ -5981,10 +5310,6 @@ impl<'a> Builder<'a> {
         }
         strip_trailing_continues(&mut body);
         if has_prefix || !normal_adapter.block.is_empty() {
-            // Header effects execute before every test, including the final
-            // false test. Put them inside a while-true body and guard the
-            // original body; moving them to the preheader executes them only
-            // once, and placing them after the body loses the final test.
             let mut guarded = prefix;
             let mut exit_block = normal_adapter.block;
             exit_block.push(Statement::Break(ast::Break {}));
@@ -6014,11 +5339,6 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// The value `return` a `while true` loop's exits all lead straight to,
-    /// reached from nowhere else: each exit may return there (`if found then
-    /// return i end`) rather than `break` before a `return` after the loop.
-    /// A bare `return`, the end of the function, stays a `break`; a return
-    /// other code shares stays the join it is.
     fn join_return(&mut self, join: NodeIndex, info: &LoopInfo) -> Option<Statement> {
         if info.nodes.contains(&join)
             || !is_return_block(self.function, join)
@@ -6032,10 +5352,6 @@ impl<'a> Builder<'a> {
         Some(self.rewrite_statement(statement))
     }
 
-    /// The false header edge may run an adapter before the shared join. Put
-    /// it on that exact edge inside the loop; a body-side break must bypass
-    /// it or run its own linear copy. Snapshot coverage because a different
-    /// break edge can legitimately reach the same adapter and needs its copy.
     fn while_body_with_exit_adapter(&mut self, context: &LoopContext<'_>) -> Option<(PathResult, PathResult)> {
         let info = context.info;
         let base_visited = self.visited.checkpoint();
@@ -6047,18 +5363,6 @@ impl<'a> Builder<'a> {
         Some((normal_adapter, body_result))
     }
 
-    /// A `while` whose exits part ways before its join: the false test and
-    /// some body `break`s run the code from `normal_exit` on (the adapter),
-    /// other exits skip it, as a helper's `return` from inside its loop,
-    /// inlined, jumps past the rest of the helper. When no `break` can carry
-    /// a linear copy of that adapter, it runs once after the loop, under a
-    /// flag the skipping exits clear, and may branch like any other code:
-    ///
-    /// ```text
-    /// local flag = true
-    /// while condition do ... flag = false break ... break ... end
-    /// if flag then <adapter> end
-    /// ```
     fn build_flagged_while_loop(
         &mut self,
         info: &LoopInfo,
@@ -6083,8 +5387,6 @@ impl<'a> Builder<'a> {
         if body_result.next.is_some_and(|next| next != info.header && next != info.join) {
             return None;
         }
-        // A nested generic-for reusing the condition's register needs the
-        // carried-cell rewrite of the unflagged lowering.
         if let RValue::Local(condition_local) = &condition
             && body_result.block.iter().any(|statement| matches!(statement, Statement::GenericFor(for_loop)
                 if for_loop.res_locals.contains(condition_local)))
@@ -6099,7 +5401,6 @@ impl<'a> Builder<'a> {
         ]);
         let mut loop_condition = condition;
         if prefix.iter().any(|statement| !is_ignorable(statement)) {
-            // Header effects run before every test (see `build_while_loop`).
             let mut guarded = prefix;
             guarded.push(If::new(
                 Unary::new(loop_condition, UnaryOperation::Not).reduce_condition(),
@@ -6120,11 +5421,6 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Generalize [`Self::build_flagged_while_loop`] to loops (including
-    /// `whole_header` loops) with multiple non-linear exit targets before
-    /// `info.join`. Each exiting edge records its target's selector before
-    /// `break`, keeping iteration-local reference captures inside the native
-    /// `while` body without falling back to a state-machine dispatcher.
     fn is_outer_dispatch_target(target: NodeIndex, outer: Option<&LoopContext<'_>>) -> bool {
         outer.is_some_and(|o| {
             target == o.info.header
@@ -6193,11 +5489,6 @@ impl<'a> Builder<'a> {
         if raw_targets.is_empty() || raw_targets.len() > MAX_DISPATCH_TARGETS {
             return None;
         }
-        // If `info.join` itself flows into one of the sibling exit targets
-        // (for instance when `loop_continuation` fell back to `normal_exit`
-        // across multi-block terminal exits), promote that downstream target
-        // to the post-loop join so `info.join` is structured up to it once
-        // instead of emitting the downstream target twice.
         let mut effective_join = info.join;
         let can_reach_outside = |from: NodeIndex, goal: NodeIndex, limit: Option<NodeIndex>| {
             let mut seen = FxHashSet::default();
@@ -6245,11 +5536,6 @@ impl<'a> Builder<'a> {
                                 && !self.visited.contains(&l.header)))
                 })
         };
-        // Promote any outermost loop header outside `info` that multiple sibling
-        // exit targets can reach before `effective_join` into its own dispatch
-        // arm so neither arm swallows or duplicates the shared post-loop cycle.
-        // Skip nested loop headers (owned by an enclosing external loop), which
-        // would otherwise split the enclosing loop across two dispatch arms.
         let shared_headers = self
             .analysis
             .while_loops_by_header
@@ -6272,10 +5558,6 @@ impl<'a> Builder<'a> {
             }
             raw_targets.push(h);
         }
-        // Similarly promote any nearest shared merge node (outside inner loop
-        // interiors) reachable from at least two sibling exit targets before
-        // `effective_join`, so sibling dispatch arms forward to it instead of
-        // colliding on `revisited-node`.
         while raw_targets.len() < MAX_DISPATCH_TARGETS {
             let bfs_out = |start: NodeIndex| {
                 let mut dist = FxHashMap::<NodeIndex, usize>::default();
@@ -6360,10 +5642,6 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
-        // Order sibling exit targets upstream-first so that when one exit
-        // flows into another before `effective_join`, the upstream region
-        // stops at the downstream target and forwards `selector` instead of
-        // duplicating or revisiting it.
         let mut ordered_targets = Vec::with_capacity(targets.len());
         let mut remaining = targets.clone();
         while !remaining.is_empty() {
@@ -6390,11 +5668,6 @@ impl<'a> Builder<'a> {
             let arm_ckpt = self.visited.checkpoint();
             let arm_rw = self.rewrite.clone();
             let mut built = None;
-            // When an exit region branches toward multiple later dispatch
-            // targets (e.g. a guard chain routing into both an upstream tail
-            // loop and its downstream join), wrap just that region in a single-
-            // shot `repeat ... until true` that forwards `selector` and breaks
-            // at each downstream target so downstream loops are emitted once.
             let sentinel = NodeIndex::end();
             let mut fwd_dispatch = reachable_downstream.clone();
             let mut outer_forwards: Vec<(usize, Block)> = Vec::new();
@@ -6608,10 +5881,6 @@ impl<'a> Builder<'a> {
         info: &LoopInfo,
         context: Option<&LoopContext<'_>>,
     ) -> Option<PathResult> {
-        // A post-loop re-entry tail can only be lowered as a top-level
-        // `while true` wrapper.  Inside an enclosing loop, returning `next =
-        // None` would escape the nested path and alter the parent's control
-        // flow, so keep the conservative generic-for lowering there.
         self.open_loops += 1;
         let result = self.build_loop_inner_with_reentry(info, context.is_none(), context);
         self.open_loops -= 1;
@@ -6621,11 +5890,6 @@ impl<'a> Builder<'a> {
         result
     }
 
-    /// Prove a post-loop tail that either terminates or re-enters this
-    /// generic-for's preparation block.  Luau emits this shape when a source
-    /// `while true` wraps a `for`: an iteration can break to the tail,
-    /// exhaustion reaches the same tail, and the tail prepares the next
-    /// iterator.  Every node/edge is checked before AST construction.
     fn reentry_tail(&self, info: &LoopInfo) -> Option<ReentryTail> {
         if info.while_condition.is_some() {
             return None;
@@ -6658,14 +5922,6 @@ impl<'a> Builder<'a> {
                 return None;
             }
             let block = self.function.block(current)?;
-            // A re-entry tail that reads one of the generic-for result
-            // registers needs the value that was live before the first
-            // iteration (for example `tail = FindFirstChild(...); while
-            // tail do ...`).  The generic-for builder deliberately exports
-            // those registers into fresh locals initialized to `nil`; this
-            // wrapper has no transfer slot to seed them from the preheader.
-            // Reject the shape until that seed assignment is represented,
-            // rather than silently turning a non-empty loop into `while nil`.
             if block.iter().any(|statement| {
                 statement
                     .any_local_read(&mut |read| scoped_locals.iter().any(|local| local == read))
@@ -6688,11 +5944,6 @@ impl<'a> Builder<'a> {
             let edges = self.function.edges(current).collect_vec();
             match successors.as_slice() {
                 [] => {
-                    // A terminal tail without an explicit return is merely
-                    // function fallthrough.  Wrapping it in `while true`
-                    // would turn that fallthrough into an infinite loop.
-                    // Require a real return and keep any preceding prefix
-                    // linear so the wrapper owns exactly the proven tail.
                     if !matches!(block.last(), Some(Statement::Return(_)))
                         || block
                             .iter()
@@ -6746,10 +5997,6 @@ impl<'a> Builder<'a> {
         if !reenters {
             return None;
         }
-        // The join may be entered from the generic body and its exhaustion
-        // adapter only.  Every later tail node must have all predecessors in
-        // the tail; otherwise a sibling branch could execute it without
-        // passing through this loop's enclosing iteration.
         for node in &nodes {
             if self
                 .function
@@ -6771,10 +6018,6 @@ impl<'a> Builder<'a> {
         Some(ReentryTail { nodes })
     }
 
-    /// Prove that a linear block immediately before the re-entry tail is the
-    /// unique adapter for an explicit body-side break.  Such a block is not
-    /// part of the loop's FORGLOOP body region, but it is still semantically
-    /// owned by the loop and must be allowed as a predecessor of its join.
     fn is_body_exit_adapter(&self, info: &LoopInfo, node: NodeIndex, target: NodeIndex) -> bool {
         if info.nodes.contains(&node) || node == info.normal_exit {
             return false;
@@ -6809,9 +6052,6 @@ impl<'a> Builder<'a> {
                 .all(|predecessor| info.nodes.contains(predecessor))
     }
 
-    /// Build a previously proven re-entry tail.  Branch rewrites must agree
-    /// exactly; a path-sensitive export would need a richer result than this
-    /// wrapper can carry and remains unsupported.
     fn build_reentry_tail(
         &mut self,
         current: NodeIndex,
@@ -6920,17 +6160,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Move the exhaustion-only boolean write that the compiler places after
-    /// a generic-for before the loop itself when lowering a re-entry wrapper.
-    ///
-    /// A FORGLOOP body can break directly to the shared join, bypassing the
-    /// normal-exhaustion adapter.  Emitting that adapter's `flag = true`
-    /// unconditionally after the source-level `for` would therefore erase a
-    /// body-side `flag = false` and make the tail take the wrong branch.  The
-    /// write is safe to move only for the narrow sentinel shape below: one
-    /// trailing `local = true`, the tail's first condition reads that exact
-    /// local, no pre-loop/body code reads or captures it, and body writes are
-    /// exclusively `local = false`.  Any other adapter remains fail-closed.
     fn move_reentry_reset_before_for(&self, generic: &mut Block, tail: &Block) -> Option<()> {
         fn block_reads_or_captures(block: &Block, local: &RcLocal) -> bool {
             block.iter().any(|statement| {
@@ -7067,12 +6296,6 @@ impl<'a> Builder<'a> {
             })
         }
 
-        /// Remove the compiler's private exhaustion sentinel write when it is
-        /// immediately before a break.  In the re-entry shape the source
-        /// value write (`result = false`) is followed by this private write
-        /// (`exhausted = false`) and only then by `break`; accepting the
-        /// sentinel as part of the proof lets us move the real result reset
-        /// before the `for` without changing the break path.
         fn remove_guard_false_before_break(block: &mut Block, guard: &RcLocal) -> usize {
             let mut removed = 0;
             let mut index = 0;
@@ -7119,9 +6342,6 @@ impl<'a> Builder<'a> {
                             count_bool_assignments(&node.then_block.lock(), local, value)
                                 + count_bool_assignments(&node.else_block.lock(), local, value)
                         }
-                        // A private exhaustion sentinel captured by a nested
-                        // loop is not owned by this generic-for; reject such
-                        // a shape instead of moving its write across scope.
                         Statement::While(node) => {
                             count_bool_assignments(&node.block.lock(), local, value)
                         }
@@ -7168,19 +6388,9 @@ impl<'a> Builder<'a> {
             .0
             .iter()
             .position(|statement| matches!(statement, Statement::GenericFor(_)))?;
-        // Most wrappers have no exhaustion adapter to reposition.  Their
-        // proven tail already follows the loop on every exit path.
         if generic.0.len() == for_index + 1 {
             return Some(());
         }
-        // The generic builder protects normal-exhaustion adapters with its
-        // own `exhausted` flag.  A re-entry sentinel is the one narrow case
-        // where that adapter is intentionally moved before the loop; unwrap
-        // the guard after proving it contains exactly the sentinel write.
-        // CutsceneUtil has one extra compiler write to that private flag on
-        // the body-side break (`result=false; exhausted=false; break`).  Keep
-        // the distinction between the semantic result local and that private
-        // guard so only the proven sentinel writes are removed below.
         let mut wrapped_guard: Option<RcLocal> = None;
         if generic.0.len() == for_index + 2 {
             let guarded_reset = match generic.0.get(for_index + 1) {
@@ -7198,10 +6408,6 @@ impl<'a> Builder<'a> {
                         if is_bool_assignment(&statement, guard, true) {
                             None
                         } else if matches!(statement, Statement::Assign(_)) {
-                            // A guarded result reset is valid only when the
-                            // branch consists of one literal-true local
-                            // assignment.  Return it below after recording
-                            // the separate exhausted flag.
                             let valid = matches!(
                                 &statement,
                                 Statement::Assign(assign)
@@ -7234,9 +6440,6 @@ impl<'a> Builder<'a> {
                 generic.0.push(reset);
             }
         }
-        // The adapter must consist of exactly one sentinel write.  Moving a
-        // call or any additional assignment would change observable order on
-        // body-side breaks.
         if generic.0.len() != for_index + 2 {
             return None;
         }
@@ -7273,11 +6476,6 @@ impl<'a> Builder<'a> {
             return None;
         }
         if let Some(guard) = wrapped_guard.clone() {
-            // The private guard must be initialized exactly once before the
-            // loop and must never be read/captured by the iterator or body.
-            // Its only body write is the false assignment immediately before
-            // this loop's break; otherwise moving it would alter a visible
-            // cell or a nested-loop protocol.
             let guard_shape_valid = {
                 let Statement::GenericFor(for_loop) = &generic.0[for_index] else {
                     return None;
@@ -7303,9 +6501,6 @@ impl<'a> Builder<'a> {
             if !guard_shape_valid {
                 return None;
             }
-            // Drop the guard's pre-loop initialization and body-side write;
-            // both are compiler protocol, not source-visible state.  The
-            // suffix guarded reset was already normalized to `local=true`.
             let init_index = generic
                 .0
                 .iter()
@@ -7318,12 +6513,7 @@ impl<'a> Builder<'a> {
             if remove_guard_false_before_break(&mut for_loop.block.lock(), &guard) != 1 {
                 return None;
             }
-            // `for_loop` was only borrowed to strip the guard.  Continue with
-            // the existing semantic-result checks below using the adjusted
-            // index and block.
         }
-        // The iterator RHS and body must not observe the reset value.  The
-        // body may only clear it to false on a break path.
         let Statement::GenericFor(for_loop) = &generic.0[for_index] else {
             return None;
         };
@@ -7368,8 +6558,6 @@ impl<'a> Builder<'a> {
             return None;
         }
         let mut generic = generic.block;
-        // Numeric lowering already requires an empty exhaustion adapter and
-        // ends in its source loop.  Only generic sentinel adapters move.
         if info.numeric.is_none()
             && self
                 .move_reentry_reset_before_for(&mut generic, &tail_result.block)
@@ -7385,10 +6573,6 @@ impl<'a> Builder<'a> {
             ]),
             next: None,
         })
-    }
-
-    fn build_loop_inner(&mut self, info: &LoopInfo) -> Option<PathResult> {
-        self.build_loop_inner_with_reentry(info, true, None)
     }
 
     fn build_loop_inner_with_reentry(
@@ -7433,11 +6617,6 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
-        // The two FORGLOOP exits are consumed by the source-level `for`
-        // node itself.  Their edge-local phi copies would have to be placed
-        // before either the body entry or the exhaustion adapter; emitting
-        // them in the surrounding path would be too late.  Reject this shape
-        // until those two protocol ports have explicit transfer slots.
         if self
             .function
             .edges(info.header)
@@ -7445,24 +6624,12 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
-        // Optimized Luau may leave a small, pure setup suffix in the same
-        // FORGPREP block after the marker (for example `local seen = {}`).
-        // The source `for` evaluates its iterator expression before this
-        // suffix in the bytecode, so moving the suffix before the emitted
-        // `for` is only legal when it is total/pure and independent of the
-        // iterator RHS. Calls, metamethod-sensitive expressions, dynamic
-        // table keys, and data dependencies remain fail-closed.
         let init_suffix = init_block
             .iter()
             .skip(init_index + 1)
             .filter(|statement| !is_ignorable(statement))
             .cloned()
             .collect_vec();
-        // A suffix is emitted before the source-level `for`, so accept it only
-        // after the explicit purity/dependency/cell checks below prove that
-        // this tuple-staging commute cannot change an observable event.  The
-        // checks reject calls, reads, protocol/result aliases, protected or
-        // captured writes, and every non-local assignment.
         if init_suffix
             .iter()
             .any(|statement| !is_reorderable_for_init_suffix(statement))
@@ -7493,23 +6660,12 @@ impl<'a> Builder<'a> {
             .right
             .iter()
             .fold(FxHashSet::default(), |mut captures, value| {
-                // Only reference captures retain a mutable cell identity.
-                // `Upvalue::Copy` snapshots the value at closure construction,
-                // so rebinding that local in the init suffix cannot be
-                // observed through the iterator RHS.
                 collect_rvalue_ref_captures(value, &mut captures);
                 captures
             });
         let pre_init_captures = self
             .analysis
             .ref_captured_locals_before_init(self.function, info.init);
-        // A total/pure suffix expression may read an ordinary local when the
-        // iterator RHS cannot observe or mutate that local.  The previous
-        // read-free restriction rejected common optimizer output such as
-        // `local count = flag and 2 or 1`, even though the value-flow proof
-        // below establishes that `flag` is independent of the iterator tuple.
-        // Captured locals remain fail-closed because an indirect callable RHS
-        // has no effect summary precise enough to prove their stability.
         if init_suffix.iter().any(|statement| {
             statement
                 .any_local_read(&mut |read| pre_init_captures.contains(read) || right_captures.contains(read))
@@ -7527,19 +6683,8 @@ impl<'a> Builder<'a> {
             statement
                 .any_local_write(&mut |written| right_captures.contains(written))
         }) {
-            // A closure in the iterator RHS may observe this cell while the
-            // iterator is prepared.  Moving the suffix write before that call
-            // would change the captured value.  Captures that occur only in
-            // the loop body are safe: the suffix already executes before the
-            // first FORGLOOP iteration, so moving it before the source-level
-            // `for` preserves the value seen when those closures are created.
             return self.reject_unsafe(UnsafeStructureReason::CapturedCellReorder);
         }
-        // The RHS can call through an existing local closure.  Since this
-        // structurer cannot summarize indirect callable effects precisely,
-        // keep any write to a closure-captured cell established before this
-        // preparation fail-closed.  Closures created only in the loop body or
-        // after it cannot observe the iterator call and are safe to ignore.
         if init_suffix.iter().any(|statement| {
             statement
                 .any_local_write(&mut |written| pre_init_captures.contains(written))
@@ -7569,12 +6714,6 @@ impl<'a> Builder<'a> {
         if self.has_ref_captured_result(info) && !loop_owned_cells {
             return self.reject_unsafe(UnsafeStructureReason::CapturedLoopResultRef);
         }
-        // Keep a source-visible outer cell when it is a parameter, is used by
-        // later closures, or receives writes on a bypass/continuation path.
-        // The VM result is emitted as a private for-binding; explicit exit
-        // copies publish it to the original cell. This avoids rewriting any
-        // closure body or making sibling paths share a branch-local export.
-        // An exhaustion region stores the original binding too.
         let preserve_export_bindings = exhaustion_region
             || self.has_unsafe_export_write(info, &exports, &adapters)
             || self.has_unsafe_captured_result_escape(info)
@@ -7673,16 +6812,6 @@ impl<'a> Builder<'a> {
             init_locals[1].clone(),
             init_locals[2].clone(),
         ];
-        // Edge-local SSA transfers are ordinary source assignments only when
-        // their values are visible to the source-level construct.  A
-        // FORGLOOP updates the hidden control register as part of the VM
-        // iterator protocol; materialising an edge argument that reads or
-        // writes any protocol local would turn that hidden update into a
-        // visible assignment (or feed a stale visible value back into the
-        // next iterator call).  In particular, a body -> header backedge can
-        // carry a phi copy into `control`; there is no source `for` transfer
-        // slot at that point, so reject the candidate until the protocol edge
-        // effects are modelled explicitly.
         let edge_touches_protocol = |edge: &BlockEdge| {
             edge.arguments.iter().any(|(destination, value)| {
                 protocol_locals
@@ -7693,12 +6822,6 @@ impl<'a> Builder<'a> {
                     || rvalue_captures_any(value, &protocol_locals)
             })
         };
-        // The init marker evaluates the iterator RHS in its block.  An
-        // init -> header phi copy executes only after that evaluation, but a
-        // source-shaped `for` has no pre-loop transfer slot: emitting it in
-        // the surrounding path would run it before the RHS, while emitting it
-        // in the body would run it once per iteration.  Reject every such
-        // transfer until tuple staging gives it an exact placement.
         if !init_edges[0].weight().arguments.is_empty() {
             return self.reject_unsafe(UnsafeStructureReason::ForInitEdgeTransferOrder);
         }
@@ -7723,12 +6846,6 @@ impl<'a> Builder<'a> {
         }) {
             return None;
         }
-        // Export rewrites are intentionally persistent after a loop so later
-        // straight-line code observes the live-out binding.  A subsequent
-        // loop must nevertheless never reuse one of those SSA identities:
-        // doing so would rewrite its own iterator/result references to the
-        // previous loop's export and silently merge two distinct lexical
-        // cells (especially visible through a closure in the second body).
         if protocol_locals
             .iter()
             .chain(info.res_locals.iter())
@@ -7736,12 +6853,6 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
-        // Function parameters and existing upvalue cells must retain their
-        // scope. A source `for` introduces fresh loop
-        // bindings for its result tuple and hides the VM protocol locals;
-        // accepting an SSA register that aliases one of those protected
-        // cells would turn a parameter/upvalue mutation into a shadowed local
-        // and change what callers or closures observe after the loop.
         if protocol_locals
             .iter()
             .chain(info.res_locals.iter())
@@ -7763,11 +6874,6 @@ impl<'a> Builder<'a> {
             self.trace_unsupported("generic-protected-binding", info.header, Some(info.join));
             return None;
         }
-        // Result registers are distinct VM slots from the iterator protocol
-        // tuple.  If malformed SSA/local rewriting aliases one of them, a
-        // source `for` would introduce a child-scoped binding that shadows a
-        // live generator/state/control value; rejecting the candidate is the
-        // only semantics-preserving choice.
         if next.res_locals.iter().any(|lvalue| {
             lvalue
                 .as_local()
@@ -7780,12 +6886,6 @@ impl<'a> Builder<'a> {
         }) {
             return None;
         }
-        // `GenericFor` intentionally hides the VM iterator protocol.  The
-        // FORGLOOP instruction nevertheless updates its hidden control
-        // register on every iteration, so a read/capture of generator/state/
-        // control anywhere outside the two marker statements cannot be
-        // represented by ordinary source syntax without changing its value.
-        // Reject the whole shape instead of silently emitting a stale local.
         let touches_protocol = |statement: &Statement| {
             statement
                 .values_read()
@@ -7826,25 +6926,11 @@ impl<'a> Builder<'a> {
         }) {
             return None;
         }
-        // A result register must not be captured by a closure before loop
-        // entry: a post-loop rewrite would then change which cell that closure
-        // observes.  Ordinary writes before init are allowed when the loop is
-        // conditionally bypassed; the bypass arm copies that incoming value to
-        // the fresh export.  Writes in the init suffix remain rejected by the
-        // suffix protocol checks below.
-        // Walk backwards from the init rather than relying only on dominance:
-        // a closure created on one branch of a preheader need not dominate the
-        // init, but it is still able to retain the old register.
         if self.has_unsafe_pre_init_result_capture(info, &adapters, init_index)
             && !(preserve_export_bindings && outer.is_some_and(|outer| self.results_start_anew(info, outer)))
         {
             return None;
         }
-        // An exhaustion adapter is a post-loop CFG path.  Source-level
-        // `break` exits the loop before that path, so retain a small,
-        // source-readable sentinel to guard the adapter when the body has an
-        // explicit break.  The flag is local to this lowered loop and is
-        // never used as a dispatcher/state-machine program counter.
         let exhaustion_flag = (exhaustion_region || !adapters.is_empty()).then(RcLocal::default);
         if let Some(flag) = &exhaustion_flag {
             output.push(
@@ -7864,21 +6950,12 @@ impl<'a> Builder<'a> {
             adapter_entry: exhaustion_region.then_some(info.normal_exit),
             exit_dispatch: None,
         };
-        // The iterator RHS is evaluated before the loop body.  Capture its
-        // rewrite environment now; nested loops in the body may introduce
-        // exports for locals that happen to share an SSA identity, but those
-        // exports must not retroactively rewrite the outer iterator setup.
         let mut right: Vec<RValue> = info
             .right
             .iter()
             .cloned()
             .map(|value| self.rewrite_rvalue(value))
             .collect();
-        // Generalized iteration (`for k, v in table do`) is lowered as a
-        // three-value iterator tuple with two synthetic nil operands.  Those
-        // operands are VM protocol details, not source expressions; retaining
-        // them would print `in table, nil, nil`, which is legal-looking but
-        // not source-like and invokes the wrong iterator protocol at runtime.
         if matches!(
             info.origin.map(|origin| origin.prep_kind),
             Some(ast::ForPrepKind::Generic)
@@ -7896,10 +6973,6 @@ impl<'a> Builder<'a> {
         }
         self.rewrite.extend(iteration_bindings.clone());
         let body_result = if info.body_entry == info.normal_exit {
-            // The compiler's unconditional-break shape aliases the body and
-            // follow targets.  Do not walk the follow block into the loop;
-            // materialise the source-level break and let the outer path visit
-            // that block after the loop.
             PathResult {
                 block: {
                     let mut block = Block::default();
@@ -7923,24 +6996,12 @@ impl<'a> Builder<'a> {
                 None => return None,
             }
         };
-        // A terminal body path (e.g. `return value`) has no successor.  It is
-        // still a valid source-level loop body; the outer path resumes at the
-        // exhaustion join for any remaining CFG path.
         if body_result.next != Some(info.header)
             && body_result.next != Some(info.join)
             && body_result.next.is_some()
         {
             return None;
         }
-        // A direct normal-exit block is also the join when the FORGLOOP
-        // exhaustion edge has no separate adapter node.  If a body-side
-        // `break` can reach that same block, any result-register write there
-        // is path-sensitive: the exhaustion path may need a nil/phi value,
-        // while the break path must retain the value selected in the body.
-        // There is no source-level slot to condition that write in this
-        // direct shape, so reject it rather than emitting an unconditional
-        // copy that erases the break result (the Forge/GameModifiers/
-        // Disassembly nil-phi CFGs).
         let direct_normal_exit = adapters.is_empty() && info.normal_exit == info.join;
         if direct_normal_exit
             && block_has_owned_break(&body_result.block)
@@ -7974,21 +7035,10 @@ impl<'a> Builder<'a> {
             output.push(If::new(RValue::Local(exhaustion_flag?), region, Block::default()).into());
             return Some(PathResult { block: output, next: Some(info.join) });
         }
-        // Exhaustion adapters run after the VM FORGLOOP marker and may copy a
-        // live result register (for example, the lower interpolation
-        // candidate) into the value consumed by the post-loop join.  Apply
-        // the fresh export mapping while materialising those adapter writes;
-        // otherwise the copy lands in the hidden loop binding and the
-        // source-like join still observes the export's initial nil.
         let mut adapter_rewrite = self.rewrite.clone();
         for (local, export) in &exports {
             adapter_rewrite.insert(local.clone(), export.clone());
         }
-        // A result is nil after exhaustion without a store when it is the
-        // loop's own binding (dead after it) or a fresh export, nil until a
-        // `break` writes it. An outer cell the loop only publishes to
-        // (`iteration_bindings`) holds its value from before the loop, which
-        // is nil only when nothing else ever stores into it.
         let implicit_nil = info
             .res_locals
             .iter()
@@ -7996,10 +7046,6 @@ impl<'a> Builder<'a> {
             .collect_vec();
         let mut adapter_output = Block::default();
         for node in adapters {
-            // Preserve source-visible linear statements on an exhaustion
-            // adapter (for example, clearing a sentinel used by an enclosing
-            // while condition), except nil stores to results that are nil
-            // there anyway (`implicit_nil`).
             if let Some(block) = self.function.block(node) {
                 adapter_output.extend(
                     block
@@ -8024,14 +7070,6 @@ impl<'a> Builder<'a> {
                         }),
                 );
             }
-            // A body-side break may legally share the normal-exhaustion
-            // adapter (for example, a compiler-generated `result = nil`
-            // block can be the target of both the header's Else edge and a
-            // nested condition).  The break path has already consumed that
-            // node and emitted its statements; consuming it a second time
-            // would reject a semantically valid CFG.  Any other duplicate is
-            // still rejected by build_path/build_exit_adapter before this
-            // point.
             self.visited.insert(node);
         }
         if !adapter_output.0.is_empty() {
@@ -8063,8 +7101,6 @@ impl<'a> Builder<'a> {
         result
     }
 
-    /// Keep failed proof locations visible without changing the public routing
-    /// result or enabling the much larger full-CFG dump.
     fn trace_unsupported(&self, reason: &str, node: NodeIndex, stop: Option<NodeIndex>) {
         if ast::env_flag!("MEDAL_DEBUG_RESTRUCTURE") {
             eprintln!(
@@ -8143,9 +7179,6 @@ impl<'a> Builder<'a> {
                 self.trace_unsupported("unowned-loop-header", current, stop);
                 return None;
             }
-            // A shared return can be reached by sequential loops as well as
-            // sibling branches. It has no continuation or declarations to
-            // claim twice, so each incoming path may emit its own return.
             if !self.visited.insert(current)
                 && (self.analysis.while_loops_by_header.contains_key(&current)
                     || !is_return_block(self.function, current)
@@ -8194,11 +7227,6 @@ impl<'a> Builder<'a> {
                         info.join = s;
                     }
                 }
-                // A nested loop whose exit is the enclosing loop's own exit is
-                // the source `inner loop; break`: Luau threads the jump of the
-                // `break` after the inner loop, so every inner exit targets the
-                // parent's exit directly. Each exit leaves the inner loop and
-                // the following `break` leaves the parent.
                 let breaks_enclosing = context.is_some_and(|ctx| {
                     info.join == ctx.info.join && !ctx.info.nodes.contains(&info.join)
                 });
@@ -8231,10 +7259,6 @@ impl<'a> Builder<'a> {
                 };
                 output.extend(nested.block.0);
                 let Some(next) = nested.next else {
-                    // A terminal structured loop (currently the proven
-                    // generic-for re-entry wrapper) owns the remainder of
-                    // this path.  Preserve its terminal result instead of
-                    // rejecting it via `?` on `next`.
                     return Some(PathResult {
                         block: output,
                         next: None,
@@ -8290,21 +7314,11 @@ impl<'a> Builder<'a> {
                             && !(index + 1 == block.len()
                                 && matches!(statement, Statement::Return(_)))
                     }) {
-                        // A structured statement here owns mutable nested
-                        // blocks, but this path has no CFG branch metadata with
-                        // which to rebuild those blocks.  In particular,
-                        // `If::values_read/values_written` intentionally only
-                        // expose the condition, so copying it would make loop
-                        // export/liveness analysis unsound.  Let the existing
-                        // semantics-preserving structurer handle the shape.
                         self.trace_unsupported("nonlinear-terminal", current, stop);
                         return None;
                     }
                     self.copy_statements(current, block, context, &mut output);
                     if context.is_some() && !block_ends_terminal(&output) {
-                        // CFG fallthrough terminates the function. Inside a
-                        // source loop it needs an explicit return, otherwise
-                        // falling out of the body would start another step.
                         output.push(ast::Return::default().into());
                     }
                     return Some(PathResult {
@@ -8318,10 +7332,6 @@ impl<'a> Builder<'a> {
                         || edges[0].target() != *target
                         || edges[0].weight().branch_type != BranchType::Unconditional
                     {
-                        // A one-successor block is only a straight-line
-                        // region when its edge is explicitly unconditional;
-                        // accepting a malformed Then/Else edge would erase
-                        // branch semantics while still looking readable.
                         self.trace_unsupported("invalid-linear-edge", current, stop);
                         return None;
                     }
@@ -8329,28 +7339,13 @@ impl<'a> Builder<'a> {
                         .iter()
                         .any(|statement| !is_linear_statement(statement))
                     {
-                        // Do not pass through a pre-structured If/loop when
-                        // the CFG has only one successor.  Its nested body is
-                        // not represented by this edge and cannot safely be
-                        // rewritten under a loop-result export map.
                         self.trace_unsupported("nonlinear-single-successor", current, stop);
                         return None;
                     }
                     self.copy_statements(current, block, context, &mut output);
                     output.extend(self.edge_transfer(edges[0].weight(), &self.rewrite)?.0);
                     if let Some(ctx) = context {
-                        // A legitimate inner `break` may first land in a
-                        // linear adapter block that belongs to an enclosing
-                        // loop.  Ownership is proven by `build_exit_adapter`
-                        // below (single successor, no unsafe statements, and
-                        // the exact inner join); rejecting every node inside
-                        // an ancestor would reject the Pet-shaped CFG.
                         if *target == ctx.info.header {
-                            // A straight-line backedge is ordinary loop
-                            // fall-through, not an explicit source-level
-                            // `continue`.  Conditional transfer arms still
-                            // materialize `Continue` below, where it carries
-                            // real branch-control information.
                             return Some(PathResult {
                                 block: output,
                                 next: Some(*target),
@@ -8359,11 +7354,6 @@ impl<'a> Builder<'a> {
                         if !ctx.info.nodes.contains(target)
                             && self.external_region_reaches_header(*target, ctx)
                         {
-                            // Proven continuation region whose PC envelope
-                            // was widened away by an optimizer-generated
-                            // shared tail.  It has no path to the loop join,
-                            // so it is an ordinary source-level fallthrough
-                            // to the next iteration rather than a break.
                             current = *target;
                             continue;
                         }
@@ -8393,11 +7383,6 @@ impl<'a> Builder<'a> {
                                 output.extend(terminal.block.0);
                                 return Some(PathResult { block: output, next: None });
                             }
-                            // This edge originates in the loop body, not in
-                            // the FORGLOOP header. Even when it happens to
-                            // target the header's normal-exhaustion adapter,
-                            // that adapter is part of the body break path and
-                            // must execute before the break.
                             let adapter = match self.build_exit_adapter(
                                 *target,
                                 ctx.info.join,
@@ -8411,13 +7396,6 @@ impl<'a> Builder<'a> {
                                 }
                             };
                             output.extend(adapter.block.0);
-                            // A one-successor break path bypasses
-                            // `build_transfer_arm_inner`, so it marks the
-                            // explicit break itself.  Without the flag write
-                            // the normal-exhaustion adapter is emitted
-                            // unconditionally and can overwrite a
-                            // body-selected result (the Lerp/GameModifiers
-                            // phi shapes).
                             self.push_body_break(&mut output, ctx);
                             return Some(PathResult {
                                 block: output,
@@ -8429,17 +7407,12 @@ impl<'a> Builder<'a> {
                 }
                 [_, _] => {
                     let if_statement = if_terminator(block.last()?)?;
-                    // The CFG owns the branch bodies.  A pre-populated AST
-                    // body here would be discarded when we rebuild the If,
-                    // so let the existing structurer handle that shape.
                     if !if_statement.then_block.lock().is_empty()
                         || !if_statement.else_block.lock().is_empty()
                     {
                         self.trace_unsupported("populated-conditional", current, stop);
                         return None;
                     }
-                    // Branch order in a StableDiGraph is not semantic.  Always
-                    // use the explicit Then/Else tags from the CFG edge.
                     let (then_edge, else_edge) = self.function.conditional_edges(current)?;
                     let then_target = then_edge.target();
                     let else_target = else_edge.target();
@@ -8461,13 +7434,6 @@ impl<'a> Builder<'a> {
                         stop,
                     )?;
                     output.extend(conditional.block.0);
-                    // A conditional consumes both arms up to their common
-                    // post-dominator.  Continue at that join so a normal
-                    // top-level diamond can be followed by its tail, and so a
-                    // nested conditional can be followed by the rest of its
-                    // enclosing loop body.  The loop/header stop check at the
-                    // top of this loop turns the next boundary into the
-                    // appropriate `PathResult` for the caller.
                     let Some(next) = conditional.next else {
                         return Some(PathResult {
                             block: output,
@@ -8481,11 +7447,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Prove that every path from an owner-external target returns to the
-    /// enclosing loop header before reaching its join or a terminal.  This
-    /// is deliberately a small acyclic proof: cycles are rejected unless the
-    /// cycle closes at the enclosing header, and nested loop headers are
-    /// handled by their own typed region before this predicate is consulted.
     fn external_region_reaches_header(&self, start: NodeIndex, context: &LoopContext<'_>) -> bool {
         fn visit(
             builder: &Builder<'_>,
@@ -8563,11 +7524,6 @@ impl<'a> Builder<'a> {
             });
             let linear_tail = unique_entry
                 && block.iter().all(is_linear_statement)
-                // A declaration in an adapter would be scoped to the
-                // enclosing loop body when cloned behind `break`, while the
-                // original CFG exposes it at the post-loop join.  Keep the
-                // adapter fail-closed rather than producing an out-of-scope
-                // or accidentally-global read after the loop.
                 && !block.iter().any(|statement| {
                     matches!(statement, Statement::Assign(assign) if assign.prefix)
                 })
@@ -8643,9 +7599,6 @@ impl<'a> Builder<'a> {
         result
     }
 
-    /// A long `elseif` chain whose tests hold an inlined call (`elseif c == "="
-    /// and peek() == "="`): each test's parts lead to the next test, which
-    /// nested conditionals can only copy into every one of them.
     fn build_one_pass_region(
         &mut self,
         source: NodeIndex,
@@ -8655,7 +7608,6 @@ impl<'a> Builder<'a> {
         outer: Option<&LoopContext<'_>>,
         stop: Option<NodeIndex>,
     ) -> Option<PathResult> {
-        // In a loop nothing leaves, the next iteration is the join.
         let (join, nodes) = common_postdominator(&[then_target, else_target], &self.analysis.post_dominators)
             .into_iter().chain(stop).chain(outer.map(|outer| outer.info.header)).find_map(|join| {
                 let arm = |start: NodeIndex| {
@@ -8681,7 +7633,6 @@ impl<'a> Builder<'a> {
                         && self.function.predecessor_blocks(*node).all(|previous| previous == source || nodes.contains(&previous)));
                 owned.then_some((join, nodes))
             })?;
-        // No path leads back to its start.
         let header = NodeIndex::end();
         let info = LoopInfo {
             header,
@@ -8730,11 +7681,6 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// When both arms of a post-dominated diamond inside a loop can jump into
-    /// the same inner `while` loop before `join` (such as a long `if/elseif`
-    /// chain feeding one shared tail loop), factor that loop out after a
-    /// single-shot `repeat ... until true` so it is structured once instead of
-    /// once per branch.
     fn build_shared_loop_diamond(
         &mut self,
         source: NodeIndex,
@@ -8966,12 +7912,6 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Linearize an acyclic loop-contracted conditional DAG inside `outer` in
-    /// one topological pass using a forward-only selector variable and a
-    /// single-shot `repeat ... until true` per segment. Every inner natural
-    /// loop remains intact as its own native structured loop inside its
-    /// segment, avoiding exponential backtracking and preserving iteration-
-    /// local reference captures without falling back to a dispatcher loop.
     fn build_topological_dag_diamond(
         &mut self,
         source: NodeIndex,
@@ -9004,8 +7944,6 @@ impl<'a> Builder<'a> {
             self.dag_hint.insert(source, false);
             return Some(res);
         }
-        // With copying bounded, an internal join can have several owners
-        // even with steps left. Give each such join its own segment.
         if self.steps_left == 0
             || (self.last_resort && self.one_pass && self.arm_copies == ArmCopies::Bounded)
         {
@@ -9063,7 +8001,6 @@ impl<'a> Builder<'a> {
         if region.is_empty() {
             return None;
         }
-        // Contract each outermost unvisited inner loop inside `region` to its entry node.
         let inner_loops: Vec<&LoopInfo> = self
             .analysis
             .while_loops_by_header
@@ -9198,12 +8135,6 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        // Minimal owner-cut: assign every node in topological order the single
-        // segment owner that can reach it; promote a node to `shared_ordered`
-        // only when edges from at least two distinct owners meet there (or it
-        // breaks a cycle inside an irreducible subregion). This guarantees
-        // pairwise-disjoint segments (no cross-segment revisits) while keeping
-        // every single-owner diamond intact as structured `if`.
         let (shared_ordered, shared_set) = if split_all_multipred {
             let ordered: Vec<NodeIndex> = topo
                 .into_iter()
@@ -9331,8 +8262,6 @@ impl<'a> Builder<'a> {
         };
         let base_ckpt = self.visited.checkpoint();
         let base_rw = self.rewrite.clone();
-        // Prior backtracking in `build_transfer_arm` may have drained
-        // `steps_left` right before this single-pass topological fallback.
         let is_loop_root = outer.info.header != sentinel && source == outer.info.header;
         let min_dag_steps = region.len().saturating_mul(256).max(32768);
         if self.steps_left < min_dag_steps
@@ -9551,9 +8480,6 @@ impl<'a> Builder<'a> {
             }
         }
         if is_cyclic && !cyclic_arms.is_empty() {
-            // Only wrap the minimal slice containing cyclic back-edges in a
-            // `while` loop so leading and trailing acyclic dispatch segments
-            // stay outside loop scope during local coalescing.
             let n_int = shared_ordered.len();
             let mut in_cycle_band = vec![false; n_int];
             for (i, &u) in shared_ordered.iter().enumerate() {
@@ -9671,9 +8597,6 @@ impl<'a> Builder<'a> {
         false
     }
 
-    /// `stop` is the node at which the enclosing path walk ends.  When one arm
-    /// targets it directly, the conditional is a guard (`if c then ... end`)
-    /// followed by the stop node rather than a diamond.
     fn build_conditional_inner(
         &mut self,
         source: NodeIndex,
@@ -9705,20 +8628,6 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            // A common compiler diamond can expose a shared tail through one
-            // arm of a nested conditional:
-            //
-            //     if outer then if inner then T else C end else T end
-            //
-            // The post-dominator of the outer arms is the enclosing loop
-            // header (not `T`), so the ordinary path walk would consume `T`
-            // once and then reject the second entry as already visited.  The
-            // boolean equivalent `if outer and not inner then C else T end`
-            // evaluates the same conditions (with short-circuiting) and lets
-            // us consume each CFG region exactly once.  Apply this only when
-            // the nested node is a pure conditional terminator and all four
-            // edges carry no phi transfers; edge-sensitive variants remain
-            // on the certified fallback path.
             if let Some((inner, common_target, alternate_target, inner_then_is_common)) =
                 self.shared_tail_shape(source, then_target, else_target, ctx)
             {
@@ -9744,9 +8653,6 @@ impl<'a> Builder<'a> {
             let inside_join =
                 common_postdominator(&[then_target, else_target], &self.analysis.post_dominators)
                     .filter(|join| *join != ctx.info.header && ctx.info.nodes.contains(join))
-                    // Exit-based post-dominance can reach a candidate only
-                    // in a later iteration. That is not a join of the current
-                    // arms; prefer their actual shared continuation instead.
                     .filter(|join| {
                         self.reaches_in_iteration(then_target, *join, ctx.info)
                             && self.reaches_in_iteration(else_target, *join, ctx.info)
@@ -9793,13 +8699,6 @@ impl<'a> Builder<'a> {
                 }
                 return None;
             }
-            // No post-dominator join exists when an arm terminates (`return`,
-            // `break`, `continue`).  If the arms still share a tail inside the
-            // loop, structure it once after the `if` instead of once per arm.
-            // Candidate joins, earliest first: the shared node both arms flow
-            // into, then the enclosing walk's own stop (an arm that does not
-            // reach it must terminate).  Each attempt is rolled back on
-            // failure.
             let stop_join = stop.filter(|join| {
                 self.allow_shared_tail
                     && *join != ctx.info.header
@@ -9841,9 +8740,6 @@ impl<'a> Builder<'a> {
                         && (is_return_block(self.function, join)
                             || is_copyable_block(self.function, join)));
                 if let Some(result) = result
-                    // The continuation must still be able to walk from the
-                    // join without colliding with non-copyable nodes that a
-                    // bypassing arm just consumed.
                     && can_reenter_join
                     && !self.continuation_hits_branch(join, Some(ctx), stop, &base_visited)
                 {
@@ -9936,15 +8832,6 @@ impl<'a> Builder<'a> {
             let both_reach_continuation = continuation.is_some_and(|join| {
                 then_result.next == Some(join) && else_result.next == Some(join)
             });
-            // `PathResult` carries one successor, while a loop conditional can
-            // in reality have multiple terminal ports (for example,
-            // `continue` on one arm and `break` on the other).  A rewrite
-            // created by only one such arm cannot be published globally: the
-            // non-reaching arm has no continuation environment to receive the
-            // export, and the post-loop path is distinct from the header.
-            // Reject a mixed-port rewrite some port reads before optional-gap
-            // materialization so no assignment can be appended after a
-            // terminal statement.
             if !both_reach_continuation && then_rewrite.keys().chain(else_rewrite.keys()).any(|key| {
                 then_rewrite.get(key) != else_rewrite.get(key)
                     && [ctx.info.header, ctx.info.normal_exit, ctx.info.join].into_iter()
@@ -9980,12 +8867,6 @@ impl<'a> Builder<'a> {
             let join =
                 common_postdominator(&[then_target, else_target], &self.analysis.post_dominators);
             if join.is_none() {
-                // A returning arm has no common post-dominator with its
-                // sibling.  When both arms still flow into one tail (or one
-                // arm flows into the enclosing walk's stop while the other
-                // terminates), build the arms up to that node and emit the
-                // tail once after the `if`.  Each attempt is rolled back on
-                // failure.
                 let stop_join =
                     stop.filter(|join| self.allow_shared_tail && self.may_guard_to(*join));
                 let candidates = [
@@ -10091,12 +8972,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// One arm of a conditional whose arms meet at `join` inside the loop.
-    /// An arm leaving the loop (to its exit port, or through an adapter to
-    /// it) is a `break`: walked as a path it would put the code after the
-    /// loop into the body, where the walk after the loop meets it again.
-    /// When no break path is proven, the arm is walked as before (a terminal
-    /// block only this arm enters).
     fn build_inside_arm(
         &mut self,
         source: NodeIndex,
@@ -10116,9 +8991,6 @@ impl<'a> Builder<'a> {
         self.build_path(target, Some(join), Some(ctx))
     }
 
-    /// Conditional inside a loop whose arms meet at `join` (a node owned by the
-    /// loop).  With `shared_tail`, `join` was inferred from reachability rather
-    /// than post-dominance, so an arm may terminate instead of reaching it.
     fn build_inside_join_conditional(
         &mut self,
         source: NodeIndex,
@@ -10129,9 +9001,6 @@ impl<'a> Builder<'a> {
         shared_tail: bool,
         ctx: &LoopContext<'_>,
     ) -> Option<PathResult> {
-        // Rewrites created by a nested loop are path-sensitive.  Do
-        // not let a loop that is only present in one arm leak its
-        // export mapping into the other arm (or into the join).
         let base_rewrite = self.rewrite.clone();
         let base_visited = self.visited.checkpoint();
         let then_transfer = self.edge_transfer(
@@ -10159,11 +9028,6 @@ impl<'a> Builder<'a> {
             &base_rewrite,
         )?;
         let else_result = self.build_inside_arm(source, else_target, join, ctx)?;
-        // A terminal arm has no path to the inside join.  Do not let
-        // optional-export materialization mutate that arm before we
-        // reject the mixed-port conditional: doing so would either
-        // append a copy after `break`/`return` or make an unreachable
-        // arm look as if it contributed to the join environment.
         let mut then_result = then_result;
         let mut else_result = else_result;
         if shared_tail {
@@ -10176,8 +9040,6 @@ impl<'a> Builder<'a> {
         let both_reach = then_result.next == Some(join) && else_result.next == Some(join);
         let mut else_rewrite = self.rewrite.clone();
         if !both_reach && then_rewrite != else_rewrite {
-            // A terminal arm has no join environment to publish a rewrite
-            // into; leave this shape to the ordinary arm builder.
             return None;
         }
         if !self.allow_arm_copy(&then_visited, &base_visited) {
@@ -10213,9 +9075,6 @@ impl<'a> Builder<'a> {
         });
     }
 
-    /// Conditional outside any loop.  `join` is the structured join (or `None`
-    /// when every arm terminates); with `shared_tail` an arm may terminate
-    /// while the other reaches `join`.
     fn build_plain_conditional(
         &mut self,
         source: NodeIndex,
@@ -10293,11 +9152,6 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Earliest node reachable from both arms of a conditional such that the
-    /// arms consume disjoint node sets before it.  Nodes already consumed are
-    /// ignored; inside a loop the search stays within the loop's own nodes and
-    /// never crosses the header.  Returns `None` when the arms share nothing
-    /// (or when the shared region has no single entry).
     fn shared_tail_join(
         &self,
         then_target: NodeIndex,
@@ -10317,8 +9171,6 @@ impl<'a> Builder<'a> {
         sc.ensure_len(self.function.graph().node_bound());
         let g_all = sc.next_all();
 
-        // Forward reachability into a generation-stamped array, recording
-        // visited nodes (excluding `candidate`) into `out` when provided.
         let reach_into = |start: NodeIndex,
                           candidate: Option<NodeIndex>,
                           stamp: &mut [u32],
@@ -10364,7 +9216,6 @@ impl<'a> Builder<'a> {
                 ..
             } = &mut *sc;
             reach_into(then_target, None, then_all, g_all, work, None);
-            // Collect `else_all` and `common = then_all ∩ else_all` in one pass.
             #[cfg(test)]
             SHARED_TAIL_REACH_CALLS.with(|count| count.set(count.get() + 1));
             common.clear();
@@ -10393,9 +9244,6 @@ impl<'a> Builder<'a> {
         }
         sc.common.sort_by_key(|node| node.index());
         if sc.common.len() > 256 {
-            // Too many to try each: the join leads into the rest of the shared
-            // code, so it is entered from outside of it.
-            // shortcut: the first 256 entries, until a search linear in the tail replaces it.
             let SharedTailScratch {
                 then_all,
                 else_all,
@@ -10422,9 +9270,6 @@ impl<'a> Builder<'a> {
             if prune && g_viable.is_some_and(|gv| sc.viable[candidate.index()] != gv) {
                 continue;
             }
-            // The continuation walk must be able to start at the join: a
-            // loop header (generic/numeric/while) is only enterable through
-            // its own init/region machinery.
             if self.analysis.loops_by_header.contains_key(&candidate)
                 || self.analysis.numeric_loops_by_header.contains_key(&candidate)
                 || self.analysis.while_loops_by_header.contains_key(&candidate)
@@ -10489,11 +9334,6 @@ impl<'a> Builder<'a> {
             if best.is_none_or(|(best_size, _)| size < best_size) {
                 best = Some((size, candidate));
             }
-            // Once c passes the proof, any other valid join must occur in at
-            // least one arm's pre-c set. Otherwise both arms have a path to c
-            // avoiding that other join, so their prefixes still overlap at c.
-            // Keep the original node order and proof for every viable join;
-            // cycles may expose several valid candidates with different sizes.
             let gv = sc.next_viable();
             {
                 let SharedTailScratch {
@@ -10540,14 +9380,6 @@ impl<'a> Builder<'a> {
         false
     }
 
-    /// Whether a conditional may use the enclosing walk's stop `join` as its
-    /// guard target.  A one-statement terminal stop (`return x`) is not:
-    /// duplicating it keeps every inlined copy of a body in the same shape for
-    /// the de-inline pass.  The exception is the join of an enclosing
-    /// shared-tail conditional, which is emitted once whatever its size -
-    /// unless it returns a value its predecessors assign (`v = true` ...
-    /// `return v`, an out-of-SSA phi): each arm would then assign `v` only for
-    /// the return to be pushed back into the arm.
     fn may_guard_to(&self, join: NodeIndex) -> bool {
         !self.block_is_small_terminal(join)
             || (self.shared_joins.contains(&join) && !self.returns_path_value(join))
@@ -10571,8 +9403,6 @@ impl<'a> Builder<'a> {
             })
     }
 
-    /// A block with no successor whose only real statement is a `return` or
-    /// `break`.
     fn block_is_small_terminal(&self, node: NodeIndex) -> bool {
         if self.function.successor_blocks(node).next().is_some() {
             return false;
@@ -10587,8 +9417,6 @@ impl<'a> Builder<'a> {
         )
     }
 
-    /// An arm that flows straight back to the loop header (no `stop` hit) is
-    /// an explicit `continue` once a tail is emitted after the `if`.
     fn seal_shared_tail_arm(result: &mut PathResult, join: NodeIndex, header: NodeIndex) {
         if result.next == Some(header) && join != header && !block_ends_terminal(&result.block) {
             result.block.push(Statement::Continue(ast::Continue {}));
@@ -10596,10 +9424,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Whether two conditional arms meet the structured join.  Without a
-    /// shared tail both arms must reach `join`.  With a shared tail an arm may
-    /// instead terminate (its block ends in `return`/`break`/`continue`) while
-    /// the other reaches the join, so the tail is emitted exactly once.
     fn conditional_arms_join(
         join: Option<NodeIndex>,
         shared_tail: bool,
@@ -10646,11 +9470,6 @@ impl<'a> Builder<'a> {
         if self.external_region_reaches_header(target, context) {
             return self.build_path(target, Some(context.info.header), Some(context));
         }
-        // Do not reject an ancestor-owned adapter solely by set membership:
-        // `build_exit_adapter` proves that it is the unique path from this
-        // arm to the current loop join.  A direct ancestor escape cannot pass
-        // that proof because its header has already been visited (and any
-        // cycle/ambiguous path is rejected there).
         if let Some((selector, targets)) = &context.exit_dispatch
             && let Some(&(_, code)) = targets.iter().find(|&&(t, _)| t == target)
         {
@@ -10672,9 +9491,6 @@ impl<'a> Builder<'a> {
             });
         }
         let mut block = Block::default();
-        // This is a transfer from inside the loop body. A target equal to
-        // `normal_exit` is still a body-side break and must run that adapter;
-        // only the header's Else edge represents implicit exhaustion.
         let adapter = self.build_exit_adapter(target, context.info.join, context, Some(source))?;
         block.extend(adapter.block.0);
         self.push_body_break(&mut block, context);
@@ -10684,10 +9500,6 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Return the nested conditional shape described in
-    /// [`build_conditional`].  The returned boolean records whether the
-    /// nested Then edge reaches the shared outer-Else target; in that case
-    /// the alternate branch is selected by `outer and not inner`.
     fn shared_tail_shape(
         &self,
         source: NodeIndex,
@@ -10698,9 +9510,6 @@ impl<'a> Builder<'a> {
         if inner_target == common_target || !context.info.nodes.contains(&inner_target) {
             return None;
         }
-        // The rewrite consumes the nested conditional node, so `source` must be
-        // its only entry. A nested loop header is also entered by its back
-        // edge; folding its test into `outer and inner` would drop the loop.
         if self
             .function
             .predecessor_blocks(inner_target)
@@ -10783,10 +9592,6 @@ impl<'a> Builder<'a> {
             return None;
         }
 
-        // Build the alternate arm first, then the shared arm from the common
-        // outer-Else target.  Both paths are required to reach this loop's
-        // header; otherwise the one-successor PathResult cannot encode their
-        // distinct terminal ports.
         let alternate_result = self.build_transfer_arm(source, alternate_target, context)?;
         let alternate_rewrite = self.rewrite.clone();
         self.rewrite = base_rewrite.clone();
@@ -10814,10 +9619,6 @@ impl<'a> Builder<'a> {
         self.rewrite =
             self.reconcile_rewrite(&base_rewrite, &alternate_map, &common_map, continuation)?;
 
-        // The nested conditional node is consumed by this factoring rewrite,
-        // not emitted as a statement.  Its block has no executable prefix by
-        // construction; marking it visited prevents a later shared-tail walk
-        // from trying to consume it again.
         self.visited.insert(inner_target);
         let outer_condition = self.rewrite_rvalue_with(statement.condition.clone(), &base_rewrite);
         let mut inner_condition = self.rewrite_rvalue_with(inner.condition.clone(), &base_rewrite);
@@ -10857,10 +9658,6 @@ fn is_linear_statement(statement: &Statement) -> bool {
     )
 }
 
-/// Detect a break owned by the current loop body.  Breaks nested inside an
-/// already-structured loop target that inner loop, so recurse only through
-/// conditionals here; descending into another loop would over-reject safe
-/// adapter paths while still missing the path-sensitive direct break case.
 fn block_has_owned_break(block: &Block) -> bool {
     block.iter().any(|statement| match statement {
         Statement::Break(_) => true,
@@ -10872,10 +9669,6 @@ fn block_has_owned_break(block: &Block) -> bool {
     })
 }
 
-/// Rewrite the outer references of a while body whose condition register is
-/// reused as a nested generic-for result.  Generic-for bodies have their own
-/// result bindings and must not be rewritten; only the iterator RHS (which is
-/// evaluated in the enclosing scope) observes the carried `current` value.
 fn rewrite_while_carried_alias(
     block: &mut Block,
     condition_local: &RcLocal,
@@ -10946,12 +9739,6 @@ fn rewrite_while_carried_alias(
                     && (assign.left[0].as_local() == Some(condition_local)
                         || assign.left[0].as_local() == Some(carry_local)) =>
             {
-                // Keep ordinary post-loop assignments intact.  Their source
-                // AST shape is indistinguishable from a compiler-generated
-                // exhaustion adapter, and a historical `= nil` seed is not
-                // provenance (nor is it killed reliably by the old helper).
-                // Exact exhaustion-only copies are handled by the CFG-backed
-                // builder before this rewrite runs.
                 for local in assign.values_read_mut() {
                     if local == condition_local {
                         *local = current_local.clone();
@@ -10979,11 +9766,6 @@ fn rewrite_while_carried_alias(
     }
 }
 
-/// Positive allow-list for statements that may be commuted across a generic
-/// iterator preparation marker.  In particular, `Close` is intentionally not
-/// included: it changes upvalue lifetime even though its `LocalRw` summary is
-/// empty.  Calls, metamethod-sensitive writes, and indexed/global stores are
-/// likewise rejected until iterator provenance/effects are available.
 fn is_reorderable_for_init_suffix(statement: &Statement) -> bool {
     let Statement::Assign(assign) = statement else {
         return false;
@@ -10997,9 +9779,6 @@ fn is_reorderable_for_init_suffix(statement: &Statement) -> bool {
         && assign.right.iter().all(ast::is_total_pure)
 }
 
-/// Whether control cannot fall out of the end of `block`: its last real
-/// statement is `return`/`break`/`continue`, or an `if` whose two arms both
-/// end that way.
 fn contains_loop_exit_or_goto(block: &Block, in_nested_loop: bool) -> bool {
     block.0.iter().any(|statement| match statement {
         Statement::Break(_) => !in_nested_loop,
@@ -11021,9 +9800,7 @@ fn block_ends_terminal(block: &Block) -> bool {
         return false;
     };
     match last {
-        // A `goto` defers a block ending in a return.
         Statement::Return(_) | Statement::Break(_) | Statement::Continue(_) | Statement::Goto(_) => true,
-        // An unconditional loop with no `break` targeting it (or deferred `goto`) never falls through.
         Statement::While(while_statement) => {
             matches!(while_statement.condition, RValue::Literal(Literal::Boolean(true)))
                 && !contains_loop_exit_or_goto(&while_statement.block.lock(), false)
@@ -11044,16 +9821,12 @@ fn block_ends_terminal(block: &Block) -> bool {
     }
 }
 
-/// A body ending `if c then break end`: the test of a `repeat ... until c`,
-/// which reads better than returning from inside the loop.
 fn ends_with_break_test(block: &Block) -> bool {
     matches!(block.0.iter().rev().find(|statement| !is_ignorable(statement)), Some(Statement::If(branch))
         if branch.else_block.lock().is_empty()
             && matches!(branch.then_block.lock().0.as_slice(), [Statement::Break(_)]))
 }
 
-/// Replace the `break`s of the loop `block` is the body of, outside loops
-/// nested in it, with `ret`.
 fn breaks_as(block: &mut Block, ret: &Statement) {
     for statement in &mut block.0 {
         match statement {
@@ -11067,9 +9840,6 @@ fn breaks_as(block: &mut Block, ret: &Statement) {
     }
 }
 
-/// Remove `continue` statements that end a loop body, including those that
-/// end the arms of a trailing `if`: control would reach the next iteration
-/// anyway, so they carry no information.
 fn strip_trailing_continues(block: &mut Block) {
     let Some(index) = block
         .0
@@ -11103,10 +9873,6 @@ fn strip_terminal_continue(block: &mut Block) {
     }
 }
 
-/// Place an edge-value copy before an explicit transfer.  `break`, `continue`
-/// and `return` terminate a Luau block, so appending a copy after one would
-/// either produce invalid source or rely on cleanup to delete a write that the
-/// value-flow analysis already considered observable.
 fn insert_before_terminal(block: &mut Block, statement: Statement) {
     let index = block
         .0
@@ -11143,24 +9909,10 @@ fn call_is_named(value: &RValue, name: &str) -> bool {
     matches!(call.value.as_ref(), RValue::Global(global) if global_is_named(global, name))
 }
 
-/// Prove that a specialized prep opcode has the source expression whose VM
-/// fast path it assumes.  `FORGPREP_NEXT` is emitted for `pairs(...)` (or the
-/// explicit `next, table` tuple), while `FORGPREP_INEXT` assumes `ipairs(...)`.
-/// Arbitrary RHS values with those opcodes are malformed/custom bytecode and
-/// must remain on the certified fallback path.
 fn source_proves_for_prep_kind(init: &ast::GenericForInit, origin: ast::ForOrigin) -> bool {
     source_proves_for_prep_kind_with_alias(init, origin, None)
 }
 
-/// Resolve the small same-block value-flow pattern emitted by Luau's optimizer
-/// for specialized iterator loops.  The compiler may first copy the builtin
-/// `ipairs`/`pairs` function into a local and then call that local in the
-/// `GenericForInit` marker (`local iter = ipairs; ... in iter(t)`).  The
-/// source-like printer preserves the local call expression, so it is safe to
-/// accept this only when the latest write to that local in the same pre-marker
-/// block is the direct builtin global assignment.  An incoming upvalue or an
-/// otherwise unwritten local proves stability, not builtin identity, and stays
-/// on the certified fallback path.
 fn source_proves_for_prep_kind_with_alias(
     init: &ast::GenericForInit,
     origin: ast::ForOrigin,
@@ -11175,21 +9927,6 @@ fn source_proves_for_prep_kind_with_alias(
     )
 }
 
-/// Like [`source_proves_for_prep_kind_with_alias`], additionally accepting a
-/// callee that `is_stable_upvalue`: an incoming upvalue of this function that
-/// no statement or edge transfer in the function ever writes.
-///
-/// Luau's compiler emits `FORGPREP_NEXT`/`FORGPREP_INEXT` only after proving,
-/// on the source side, that the callee is a never-written alias chain ending
-/// in the builtin (`local ipairs = ipairs` at module scope is the canonical
-/// example).  The specialized opcode is therefore itself the compiler's proof
-/// that such an alias is the builtin, and printing the alias call preserves the
-/// exact source form; recompiling the emitted source selects the same prep.
-///
-/// `is_dominating_global` holds for a local of this function whose only write
-/// is `local = <the named global>` in a block that strictly dominates the
-/// marker's block (`local pairs = pairs` before an earlier loop): the same
-/// never-written alias, defined outside the marker's own block.
 fn source_proves_for_prep_kind_with_alias_and_upvalues(
     init: &ast::GenericForInit,
     origin: ast::ForOrigin,
@@ -11203,9 +9940,6 @@ fn source_proves_for_prep_kind_with_alias_and_upvalues(
         return false;
     }
 
-    // A local is a proven alias of the builtin `name` when it is a stable
-    // incoming upvalue (see above) or when the latest write to it in the same
-    // pre-marker block is the direct builtin global assignment.
     let local_is_builtin_alias = |callee: &RcLocal, name: &str| {
         if is_stable_upvalue(callee) {
             return true;
@@ -11213,8 +9947,6 @@ fn source_proves_for_prep_kind_with_alias_and_upvalues(
         let Some((block, marker)) = alias_context else {
             return false;
         };
-        // Find the latest local write before the marker, not merely a direct
-        // assignment.  A later non-global write must invalidate the alias.
         let definition = block.iter().take(marker).rev().find(|statement| {
             statement
                 .any_local_write(&mut |written| written == callee)
@@ -11251,10 +9983,6 @@ fn source_proves_for_prep_kind_with_alias_and_upvalues(
     };
 
     match origin.prep_kind {
-        // The high AUX bit selects the ipairs-style FORGLOOP write/exit
-        // behavior.  A generic prep with that bit set is not equivalent to an
-        // ordinary source iterator, so keep malformed/custom metadata out of
-        // the source-shaped path.
         ast::ForPrepKind::Generic => !ipairs_aux,
         ast::ForPrepKind::Next => {
             !ipairs_aux
@@ -11277,10 +10005,6 @@ fn source_proves_for_prep_kind_with_alias_and_upvalues(
     }
 }
 
-/// Validate the identity-bearing half of the generic-for protocol before any
-/// region discovery mutates or consumes the CFG.  Production output always
-/// carries provenance; a reachable marker without it is an explicit unsafe
-/// metadata-loss condition rather than a request to guess the VM protocol.
 fn validate_for_origins(
     function: &Function,
     protected_locals: &FxHashSet<RcLocal>,
@@ -11293,18 +10017,12 @@ fn validate_for_origins(
     {
         return Ok(());
     }
-    // Incoming upvalues that this function never writes (through a statement
-    // or an edge transfer) and that are not parameters.  See
-    // `source_proves_for_prep_kind_with_alias_and_upvalues`.
     let is_stable_upvalue = |local: &RcLocal| {
         protected_locals.contains(local)
             && !function.parameters.contains(local)
             && !function.blocks().any(|(_, block)| block.iter().any(|statement| statement.any_local_write(&mut |written| written == local)))
             && !function.graph().edge_weights().any(|edge| edge.arguments.iter().any(|(param, _)| param == local))
     };
-    // Whether a local's only write in this function is `local = <global>` in
-    // another block dominating the marker's: no parameter, capture group or
-    // edge transfer, which could hold another value.
     let dominators = OnceCell::new();
     let is_dominating_global = |marker_block: NodeIndex, local: &RcLocal, name: &str| {
         if protected_locals.contains(local)
@@ -11437,9 +10155,6 @@ pub fn lift_attempt_with_ignored_locals(
     lift_attempt_borrowed_with_ignored_locals(&function, protected_locals)
 }
 
-/// A terminal, linear CFG needs no region discovery. Only accept complete
-/// proofs here: every refusal returns to the unchanged typed validation path,
-/// retaining its Unsafe/Unsupported precedence and retry behavior.
 fn clone_terminal_single_block(function: &Function) -> Option<Block> {
     terminal_single_block(function).map(|entry| function.block(entry).unwrap().clone())
 }
@@ -11472,9 +10187,6 @@ fn terminal_single_block(function: &Function) -> Option<petgraph::stable_graph::
     }) {
         return None;
     }
-    // This shape has no reachable generic-for marker, so validate_for_origins
-    // can only return Ok. Capture obligations are independent of marker
-    // presence and must still be satisfied before bypassing region discovery.
     if function.iteration_capture_obligations.iter().any(|(local, required)| {
         required.iter().any(|id| !function.iteration_capture_proofs.get(local)
             .is_some_and(|proven| proven.contains(id)))
@@ -11483,10 +10195,6 @@ fn terminal_single_block(function: &Function) -> Option<petgraph::stable_graph::
     {
         return None;
     }
-    // The legacy zero-successor path clones these statements once, then runs
-    // rewrite_statement with an empty map. It neither normalizes expressions
-    // nor enters closure bodies. Keep that ordinary clone policy (including
-    // origin.cloned), source owners and closure-function identities intact.
     ast::telemetry::count("restructure_terminal_single_block_admitted", 1);
     ast::telemetry::count("restructure_terminal_single_block_statements", block.len() as u64);
     #[cfg(test)]
@@ -11549,10 +10257,6 @@ fn lift_attempt(
         }
     }
 
-    // Loop live-out proofs may temporarily mint export locals.  Roll the
-    // thread-local allocator back on every rejected path (including unwinding)
-    // so a speculative pretty-print attempt cannot perturb later fallback
-    // identities or direct callers of this API.
     let mut local_ids = LocalIdTransaction {
         base: ast::current_local_id(),
         committed: false,
@@ -11567,9 +10271,6 @@ fn lift_attempt(
     if let Err(reason) = validate_for_origins(function, protected_locals) {
         return StructureAttempt::Unsafe(reason);
     }
-    // A body write can split the marker result and its captured SSA version.
-    // Check original-register obligations before region discovery, so that
-    // split cannot hide an unclosed cell from the source-region proof.
     if function
         .iteration_capture_obligations
         .iter()
@@ -11601,9 +10302,6 @@ fn lift_attempt(
         );
     }
     if allow_shared_tail && matches!(attempt, StructureAttempt::Unsupported) {
-        // The shared-tail optimization is speculative: it commits to a join
-        // before the rest of the enclosing region is proven.  Never let it
-        // cost a function its structured output.
         ast::set_local_id_base(local_ids.base);
         attempt = structure_once(function, &analysis, protected_locals, false, false, false, defer);
         if ast::env_flag!("MEDAL_DEBUG_RESTRUCTURE") {
@@ -11634,8 +10332,6 @@ fn lift_attempt(
             }
         }
     }
-    // Try acyclic arms sharing a continuation before the more permissive
-    // loop/DAG machinery. The enclosing function may itself contain loops.
     if matches!(attempt, StructureAttempt::Unsupported) && allow_shared_tail {
         ast::set_local_id_base(local_ids.base);
         attempt = structure_once(function, &analysis, protected_locals, true, false, true, defer);
@@ -11656,9 +10352,6 @@ fn lift_attempt(
             }
         }
     }
-    // Even without a large overlap in a single branch, nested loops can
-    // visit the same continuation many times. Try a single-pass traversal
-    // with bounded copies only for oversized output.
     if allow_shared_tail && analysis.nodes.len() > 4 * SHARED_ARM_BUDGET {
         let strategies = std::iter::once(&analysis)
             .chain(&fallback)
@@ -11674,8 +10367,6 @@ fn lift_attempt(
     attempt
 }
 
-/// Accept a traversal only if it accounts for the whole reachable graph
-/// and has not lost a required close or capture.
 fn build_complete_region(builder: &mut Builder<'_>) -> StructureAttempt {
     let Some(entry) = builder.function.entry().as_ref().copied() else {
         return StructureAttempt::Unsupported;
@@ -11719,8 +10410,6 @@ fn structure_once(
     )
 }
 
-/// Count the statements a moving traversal will put back at each marker.
-/// The condition of a final if is already present in the structured tree.
 fn region_size(function: &Function, block: &Block, defer: bool) -> Option<u64> {
     let size = if defer {
         ast::telemetry::count_nodes_expanded(block, false, |statement| {
@@ -11749,9 +10438,6 @@ fn try_compact_region<'a>(
     let Some(size) = region_size(function, block, defer).filter(|&n| n >= 2_048) else {
         return original;
     };
-    // A long function made of disjoint arms can be large without having
-    // grown. Do not pay for extra walks unless the output has expanded
-    // enough to justify a selector. Ignore unreachable input blocks.
     let mut strategies = strategies.into_iter().peekable();
     let Some((analysis, _, _)) = strategies.peek() else {
         return original;
@@ -11784,7 +10470,6 @@ fn try_compact_region<'a>(
             if ast::env_flag!("MEDAL_DEBUG_RESTRUCTURE") {
                 eprintln!("source-like bounded retry id={} nodes={size} -> {other}", function.id);
             }
-            // A selector has a cost. Keep the usual shape on modest wins.
             if other * 5 < size * 3 {
                 return StructureAttempt::Structured(candidate);
             }
@@ -12026,11 +10711,6 @@ mod tests {
         );
     }
 
-    // Hand-built CFG fixtures predate provenance-bearing marker constructors.
-    // Attach deterministic, source-proven test origins at the test boundary so
-    // those fixtures exercise the same proof path as real lifter output. Tests
-    // that specifically validate metadata loss call the production entry point
-    // through `super::` and therefore bypass this compatibility helper.
     fn attach_test_origins(function: &mut Function) {
         let nodes = function.blocks().map(|(node, _)| node).collect::<Vec<_>>();
         let init_nodes = nodes
@@ -12115,8 +10795,6 @@ mod tests {
         }
     }
 
-    // Every production-entry fixture compares the full-snapshot backend too,
-    // including tests that intentionally bypass test-origin attachment.
     fn production_lift(function: Function) -> Option<Block> {
         let protected = function.parameters.iter().cloned().collect();
         match super::visited_regressions::compare(&function, &protected) {
@@ -12290,9 +10968,6 @@ mod tests {
             vec![(exit, BlockEdge::new(BranchType::Unconditional))],
         );
 
-        // The one-edge CFG does not describe the nested If body.  Treating it
-        // as a flat statement would lose the branch and make rewrites of its
-        // locals incomplete, so the source-like pass must fail closed.
         assert!(lift(function).is_none());
     }
 
@@ -12394,8 +11069,6 @@ mod tests {
             explicit_nil_args: false,
         };
         let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
-        // The lifter normally replaces these internal iterator registers with
-        // the original iterator expression during SSA cleanup.
         for_init.0.right = vec![RValue::Global(Global::from("items"))];
         for_init.1 = Some(origin);
         function.block_mut(init).unwrap().push(for_init.into());
@@ -12416,8 +11089,6 @@ mod tests {
             init,
             vec![(header, BlockEdge::new(BranchType::Unconditional))],
         );
-        // Deliberately insert Else first: graph insertion order is not branch
-        // semantics, so the structurer must honor the edge tags.
         function.set_edges(header, vec![
             (exit, BlockEdge::new(BranchType::Else)),
             (body, BlockEdge::new(BranchType::Then)),
@@ -12667,8 +11338,6 @@ mod tests {
 
     #[test]
     fn accepts_stable_upvalue_ipairs_alias_for_inext() {
-        // `local ipairs = ipairs` at module scope, called through an incoming
-        // upvalue that the function never writes (the BoatTween/Lerps shape).
         let generator = RcLocal::new(Local::new(Some("generator".into())));
         let state = RcLocal::new(Local::new(Some("state".into())));
         let control = RcLocal::new(Local::new(Some("control".into())));
@@ -12699,7 +11368,6 @@ mod tests {
             &|local| stable.contains(local),
             &|_, _| false,
         ));
-        // The same callee without the upvalue proof stays rejected.
         assert!(!super::source_proves_for_prep_kind_with_alias(&init, origin, None));
         assert!(!super::source_proves_for_prep_kind_with_alias_and_upvalues(
             &init,
@@ -12712,8 +11380,6 @@ mod tests {
 
     #[test]
     fn accepts_single_write_alias_from_a_dominating_block() {
-        // `local pairs = pairs` in the function's first block, called by a
-        // later loop's prep in another block (the RbxCharacterSounds shape).
         let generator = RcLocal::new(Local::new(Some("generator".into())));
         let state = RcLocal::new(Local::new(Some("state".into())));
         let control = RcLocal::new(Local::new(Some("control".into())));
@@ -12748,7 +11414,6 @@ mod tests {
         };
         assert!(prove("pairs"));
         assert!(!prove("next"));
-        // Without the dominating single write the alias is not proven.
         assert!(!super::source_proves_for_prep_kind_with_alias(
             &init,
             origin,
@@ -12799,7 +11464,6 @@ mod tests {
             ));
             assert!(!super::source_proves_for_prep_kind_with_alias(&init, origin, None));
         }
-        // Same-block latest-write alias of `next` is also accepted in tuple form.
         let mut init = GenericForInit::new(generator, state, control);
         init.0.right = vec![
             RValue::Local(next_alias.clone()),
@@ -12822,9 +11486,6 @@ mod tests {
 
     #[test]
     fn accepts_loop_owned_ref_captured_result() {
-        // `for _, v in items do v = v * 2; fns[1] = function() return v end end`
-        // The closure keeps the iteration cell; nothing outside the loop
-        // touches the result, so the plain source `for` is exact.
         let mut function = Function::new(0);
         let init = function.new_block();
         let header = function.new_block();
@@ -12901,8 +11562,6 @@ mod tests {
             production_lift_attempt(function.clone(), &protected),
             StructureAttempt::Unsafe(UnsafeStructureReason::CapturedLoopResultRef)
         ));
-        // Model the certificate produced by cfg::ssa::close_provenance. Its
-        // original-close and SSA-renaming behavior is tested in the cfg crate.
         let origin = function
             .block(header)
             .unwrap()
@@ -13176,8 +11835,6 @@ mod tests {
             )],
         );
 
-        // The edge is a post-loop read just like a statement read.  Without
-        // an exhaustion-value proof the result cannot be exported safely.
         assert!(lift(function).is_none());
     }
 
@@ -13252,9 +11909,6 @@ mod tests {
             )],
         );
 
-        // The closure retains the loop result cell.  A post-loop edge write
-        // to that SSA identity cannot be represented by a source-level loop
-        // binding without changing which cell the closure observes.
         assert!(lift(function).is_none());
     }
 
@@ -13323,17 +11977,10 @@ mod tests {
             vec![(header, BlockEdge::new(BranchType::Unconditional))],
         );
 
-        // Even an explicit nil write on direct exhaustion targets the shared
-        // VM result cell. A source-level `for` binding would instead leave the
-        // closure observing its last loop-local value.
         assert!(lift(function).is_none());
     }
 
     #[test]
-    /// A loop result captured by reference inside the loop body, with no use
-    /// of that result outside the loop, is exactly a source `for` whose body
-    /// creates the closure: each iteration binds a fresh cell.  This is the
-    /// GameUpgrade.lua:p2 corpus shape.
     fn structures_loop_owned_ref_capture_of_loop_result() {
         let mut function = Function::new(0);
         let init = function.new_block();
@@ -13395,8 +12042,6 @@ mod tests {
             production_lift_attempt(function.clone(), &protected),
             StructureAttempt::Unsafe(UnsafeStructureReason::CapturedLoopResultRef)
         ));
-        // Model the certificate produced by cfg::ssa::close_provenance. Its
-        // original-close and SSA-renaming behavior is tested in the cfg crate.
         let origin = function
             .block(header)
             .unwrap()
@@ -13425,9 +12070,6 @@ mod tests {
     }
 
     #[test]
-    /// A body write to the captured result before the closure is created is
-    /// ordinary source (`v = v; collect(function() return v end)`); the
-    /// closure still observes its own iteration's final value.
     fn structures_loop_owned_ref_capture_with_body_write() {
         let mut function = Function::new(0);
         let init = function.new_block();
@@ -13493,8 +12135,6 @@ mod tests {
             production_lift_attempt(function.clone(), &protected),
             StructureAttempt::Unsafe(UnsafeStructureReason::CapturedLoopResultRef)
         ));
-        // Model the certificate produced by cfg::ssa::close_provenance. Its
-        // original-close and SSA-renaming behavior is tested in the cfg crate.
         let origin = function
             .block(header)
             .unwrap()
@@ -13907,8 +12547,6 @@ mod tests {
             vec![(tail, BlockEdge::new(BranchType::Unconditional))],
         );
 
-        // The inner closure captures the hidden control register through an
-        // outer closure, so a source-level loop would expose a stale cell.
         assert!(lift(function).is_none());
     }
 
@@ -14036,9 +12674,6 @@ mod tests {
                 (body, BlockEdge::new(BranchType::Then)),
             ],
         );
-        // This is a phi copy on the backedge into the hidden FORGLOOP control
-        // register.  Emitting it as a visible assignment in a source `for`
-        // body would not affect the VM's hidden iterator state.
         function.set_edges(
             body,
             vec![(
@@ -14185,9 +12820,6 @@ mod tests {
         let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
         for_init.0.right = vec![RValue::Global(Global::from("items"))];
         function.block_mut(init).unwrap().push(for_init.into());
-        // An effectful suffix cannot be moved across iterator evaluation.  A
-        // pure, read-free local assignment is accepted only after the explicit
-        // tuple-staging proof in `build_loop`; this call remains fail-closed.
         function
             .block_mut(init)
             .unwrap()
@@ -14246,9 +12878,6 @@ mod tests {
             upvalues: vec![Upvalue::Ref(captured.clone())],
         };
         let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
-        // The iterator call can observe `captured` through the closure.  The
-        // suffix write must therefore stay after this call, not move before
-        // the emitted source-level `for`.
         for_init.0.right = vec![RValue::Call(Call::new(
             RValue::Closure(closure),
             Vec::new(),
@@ -14310,8 +12939,6 @@ mod tests {
         let closure = Closure {
             node_origin: Default::default(),
             function: ByAddress(Arc::new(Mutex::new(ast::Function::default()))),
-            // A value capture is a snapshot at closure construction. Rebinding
-            // the local after iterator preparation cannot affect that snapshot.
             upvalues: vec![Upvalue::Copy(captured.clone())],
         };
         let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
@@ -14352,9 +12979,6 @@ mod tests {
             .push(Statement::Return(Default::default()).into());
 
         let attempt = lift_attempt_with_ignored_locals(function, &FxHashSet::default());
-        // This minimal fixture may remain unsupported for another structural
-        // reason, but a value capture must never be reported as a mutable-cell
-        // reorder.
         assert!(!matches!(
             attempt,
             StructureAttempt::Unsafe(UnsafeStructureReason::CapturedCellReorder)
@@ -14386,9 +13010,6 @@ mod tests {
             }))),
             upvalues: vec![Upvalue::Ref(captured.clone())],
         };
-        // The RHS invokes a pre-existing local closure.  Its capture is not
-        // represented inline in the call expression, so direct RHS capture
-        // collection alone would miss this reorder hazard.
         function.block_mut(init).unwrap().push(
             Assign::new(
                 vec![LValue::Local(iterator_factory.clone())],
@@ -14460,9 +13081,6 @@ mod tests {
         let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
         for_init.0.right = vec![RValue::Global(Global::from("items"))];
         function.block_mut(init).unwrap().push(for_init.into());
-        // `Close` has an intentionally empty LocalRw summary, so a generic
-        // `is_linear_statement` gate would incorrectly commute it before the
-        // iterator preparation.  The suffix allow-list must reject it.
         function.block_mut(init).unwrap().push(
             Close {
                 locals: vec![captured],
@@ -14727,8 +13345,6 @@ mod tests {
             ast::Return::new(vec![RValue::Local(callback)]).into(),
         ]);
 
-        // The outer CFG has no protocol marker of its own, but formatting the
-        // returned closure would still expose its hidden child markers.
         assert!(matches!(
             lift_attempt_with_ignored_locals(function, &FxHashSet::default()),
             StructureAttempt::Unsafe(UnsafeStructureReason::UnmodeledControl)
@@ -14779,8 +13395,6 @@ mod tests {
         });
 
         let mut for_init = GenericForInit::new(generator.clone(), state.clone(), control.clone());
-        // The outer protocol marker is consumed by this pass, but its RHS
-        // closure must still be scanned for hidden child markers.
         for_init.0.right = vec![hidden_protocol];
         function.block_mut(init).unwrap().push(for_init.into());
         function
@@ -15073,8 +13687,6 @@ mod tests {
             vec![(header, BlockEdge::new(BranchType::Unconditional))],
         );
 
-        // Reusing a function parameter as a source `for` result would create
-        // a fresh loop-local binding and lose the parameter cell's identity.
         assert!(lift(function).is_none());
     }
 
@@ -15097,10 +13709,6 @@ mod tests {
         let second_generator = RcLocal::new(Local::new(Some("second_generator".into())));
         let second_state = RcLocal::new(Local::new(Some("second_state".into())));
         let second_control = RcLocal::new(Local::new(Some("second_control".into())));
-        // Deliberately reuse the same SSA identity for both loop results.  The
-        // first loop exports it because the second loop body reads it; the
-        // second loop must then be rejected rather than rewritten to that
-        // earlier export cell.
         let reused_result = RcLocal::new(Local::new(Some("reused_result".into())));
         let sink = RcLocal::new(Local::new(Some("sink".into())));
 
@@ -15218,8 +13826,6 @@ mod tests {
             init,
             vec![(header, BlockEdge::new(BranchType::Unconditional))],
         );
-        // An empty loop body is a legal compiler shape: FORGLOOP's Then edge
-        // points back to its own header and Else leaves the loop.
         function.set_edges(
             header,
             vec![
@@ -15252,8 +13858,6 @@ mod tests {
         let origin = ForOrigin {
             prep_pc: 10,
             step_pc: 11,
-            // Luau emits an empty body target that aliases the FORGLOOP PC;
-            // the CFG still keeps a distinct empty block for the body edge.
             body_pc: 11,
             follow_pc: 12,
             prep_kind: ForPrepKind::Generic,
@@ -15336,8 +13940,6 @@ mod tests {
                 (body, BlockEdge::new(BranchType::Then)),
             ],
         );
-        // Source `break` is patched directly to the follow block; there is no
-        // body-to-header dominance backedge to seed a natural loop.
         function.set_edges(
             body,
             vec![(exit, BlockEdge::new(BranchType::Unconditional))],
@@ -15366,8 +13968,6 @@ mod tests {
         let origin = ForOrigin {
             prep_pc: 1,
             step_pc: 2,
-            // An unconditional compiler `break` can make FORGLOOP's body
-            // target equal the follow target (no separate body block).
             body_pc: 3,
             follow_pc: 3,
             prep_kind: ForPrepKind::Generic,
@@ -15394,8 +13994,6 @@ mod tests {
             init,
             vec![(header, BlockEdge::new(BranchType::Unconditional))],
         );
-        // Both FORGLOOP arms target the follow block.  The Then arm is the
-        // source-level unconditional break; the Else arm is exhaustion.
         function.set_edges(
             header,
             vec![
@@ -15451,7 +14049,6 @@ mod tests {
                 (body, BlockEdge::new(BranchType::Then)),
             ],
         );
-        // A return terminates the body and likewise leaves no natural latch.
         function.set_edges(body, Vec::new());
 
         let output = lift(function)
@@ -15735,9 +14332,6 @@ mod tests {
             .block_mut(exit)
             .unwrap()
             .push(Statement::Return(Default::default()).into());
-        // A single Then edge is malformed CFG metadata, not a straight-line
-        // transfer.  The region pass must reject it instead of discarding the
-        // tag and silently changing control flow.
         function.set_edges(entry, vec![(exit, BlockEdge::new(BranchType::Then))]);
         assert!(lift(function).is_none());
     }
@@ -15776,8 +14370,6 @@ mod tests {
         let analysis = Analysis::new(&function).expect("analysis itself should be total");
         assert_eq!(analysis.post_dominators.0[infinite.index()].depth, 0);
         assert_eq!(analysis.post_dominators.0[entry.index()].depth, 0);
-        // A terminal natural cycle has a direct source representation even
-        // though it cannot supply a post-dominator for the returning arm.
         let output = lift(function)
             .expect("terminal cycle in an if arm")
             .to_string();
@@ -15890,7 +14482,6 @@ mod tests {
             body,
             vec![(header, BlockEdge::new(BranchType::Unconditional))],
         );
-        // The adapter has one outgoing edge, but it is malformed metadata.
         function.set_edges(normal_exit, vec![(join, BlockEdge::new(BranchType::Then))]);
 
         assert!(lift(function).is_none());
@@ -16015,9 +14606,6 @@ mod tests {
             vec![(header, BlockEdge::new(BranchType::Unconditional))],
         );
 
-        // FORGLOOP does not necessarily clear its first result on exhaustion;
-        // exporting that live register as an outer source variable would
-        // incorrectly force it to the pre-loop nil initialization.
         assert!(lift(function).is_none());
     }
 
@@ -16041,9 +14629,6 @@ mod tests {
         function.block_mut(header).unwrap().push(
             GenericForNext::new(vec![result.clone()], generator.into(), state, control).into(),
         );
-        // The result is observed before the later nil write.  On exhaustion,
-        // FORGLOOP may retain its last value, so that later write cannot prove
-        // that the earlier read saw nil.
         function.block_mut(join).unwrap().extend([
             Assign::new(
                 vec![LValue::Local(sink)],
@@ -16108,8 +14693,6 @@ mod tests {
             )])
             .into(),
         );
-        // A later write targets the original outer binding, while only the
-        // generic-for body uses a new iteration binding.
         function.block_mut(join).unwrap().extend(
             vec![
                 Assign::new(vec![LValue::Local(result.clone())], vec![RValue::Literal(
@@ -16158,8 +14741,6 @@ mod tests {
             .block_mut(exit)
             .unwrap()
             .push(Statement::Return(Default::default()).into());
-        // This malformed edge forces a fail-closed result.  The public region
-        // API must be transactional even when called outside luau-lifter.
         function.set_edges(entry, vec![(exit, BlockEdge::new(BranchType::Then))]);
         let before = ast::current_local_id();
         assert!(lift(function).is_none());
@@ -16193,9 +14774,6 @@ mod tests {
             )
             .into(),
         );
-        // The hidden control register is read in the loop body and after the
-        // loop.  A source `for` cannot expose the updated VM value, so this
-        // must use the semantics-preserving fallback.
         function.block_mut(body).unwrap().push(
             Assign::new(
                 vec![LValue::Local(sink.clone())],
@@ -16263,8 +14841,6 @@ mod tests {
             outer_state.clone(),
             outer_control.clone(),
         );
-        // Deliberately alias the outer iterator RHS with the inner result.  A
-        // body-created export must not rewrite this pre-body expression.
         outer_for_init.0.right = vec![RValue::Local(inner_value.clone())];
         function
             .block_mut(outer_init)
@@ -16362,8 +14938,6 @@ mod tests {
             after_inner,
             vec![(outer_header, BlockEdge::new(BranchType::Unconditional))],
         );
-        // The assignment is after the nested loop and must be rewritten to its
-        // explicit live-out export rather than referencing a loop-local value.
         let output = lift(function).expect("nested generic-for should be source-shaped");
         let output = output.to_string();
         assert!(output.matches("for ").count() >= 2, "{output}");
@@ -16454,9 +15028,6 @@ mod tests {
                 vec![LValue::Local(pet.clone())],
                 vec![RValue::Literal(Literal::Nil)],
             );
-            // SSA destruction may leave a one-value parallel copy here.  It
-            // is semantically the same nil write and must not prevent the
-            // source-shaped loop from recognizing the exhaustion adapter.
             exhaustion_nil.parallel = true;
             exhaustion_nil.into()
         });
@@ -16639,8 +15210,6 @@ mod tests {
                 (inner_if, BlockEdge::new(BranchType::Then)),
             ],
         );
-        // This branch skips the enclosing loop's body tail and exits the
-        // parent directly: a `break` of each loop, unless the inner one ran out.
         function.set_edges(
             inner_if,
             vec![
@@ -16752,8 +15321,6 @@ mod tests {
             body,
             vec![(first_if, BlockEdge::new(BranchType::Unconditional))],
         );
-        // The first Then arm breaks through the same adapter used by normal
-        // exhaustion.  Skipping this adapter would leak the previous result.
         function.set_edges(
             first_if,
             vec![
@@ -16789,7 +15356,6 @@ mod tests {
             .expect("a body break through normal exit must remain source-shaped")
             .to_string();
         assert!(output.contains("if first then"), "{output}");
-        // The break stores the adapter's `nil` into the export directly.
         let stored = output.split("if first then").nth(1).and_then(|arm| arm.lines().nth(1));
         assert!(stored.is_some_and(|line| line.trim_end().ends_with("= nil")), "{output}");
         assert!(output.contains("break"), "{output}");
@@ -16943,16 +15509,8 @@ mod tests {
         }
     }
 
-    /// A value returned from inside a numeric `for`, inlined: the result
-    /// register coalesces with the counter, a body exit jumps to the join,
-    /// and the exhaustion adapter stores the helper's tail value before it.
-    /// The counter is exported (`nil`, then `export = i` on `break`) and the
-    /// adapter runs under the exhaustion flag; a helper `break` landing in
-    /// the adapter runs a copy of it, publishing the stored value directly.
     #[test]
     fn numeric_counter_read_after_the_loop_is_exported_past_its_adapter() {
-        // mode 0: `i = nil`; 1: `miss(); i = -1`; 2: as 1, with a body break
-        // into the adapter; 3: the adapter reads the counter first (refused).
         for mode in 0..4 {
             let mut function = Function::new(0);
             let init = function.new_block();
@@ -16992,7 +15550,6 @@ mod tests {
                 (body, BlockEdge::new(BranchType::Then)),
                 (adapter, BlockEdge::new(BranchType::Else)),
             ]);
-            // `stop`: the helper's own `break` (mode 2), else on to `hit`.
             function.set_edges(body, vec![
                 (if mode == 2 { adapter } else { check }, BlockEdge::new(BranchType::Then)),
                 (check, BlockEdge::new(BranchType::Else)),
@@ -17018,7 +15575,6 @@ mod tests {
             assert!(output.contains(&format!("{export} = i")), "{output}");
             assert!(output.contains(&format!("return {export}")), "{output}");
             match mode {
-                // The flag guards nothing: `i = nil` is the export's own value.
                 0 => assert!(!output.lines().any(|line| line.starts_with("if ")), "{output}"),
                 _ => {
                     assert!(output.contains(&format!("miss()\n\t{export} = -1")), "{output}");
@@ -17117,9 +15673,6 @@ mod tests {
             .to_string();
         assert!(output.contains("while true do"), "{output}");
         assert_eq!(output.matches("finish()").count(), 1, "{output}");
-        // The exit is the loop's own exit port: `break`, then `finish()` as
-        // the function's last statement. Inside the body it would need a
-        // `return` after it.
         let after_finish = output.split("finish()").nth(1).unwrap_or_default();
         assert!(
             output.contains("return") || after_finish.trim().is_empty(),
@@ -17341,8 +15894,6 @@ mod tests {
         marker.step.1 = Literal::Number(1.0).into();
         function.block_mut(init).unwrap().extend([
             marker.into(),
-            // This read would observe a different value if moved before
-            // FORNPREP's hidden bound conversion.
             Assign::new(
                 vec![LValue::Local(observed)],
                 vec![RValue::Local(limit.clone())],
@@ -17569,10 +16120,6 @@ mod tests {
 
     #[test]
     fn nested_if_joining_noncopyable_tail_falls_through_to_inside_join() {
-        // Inside a loop: `if a then if b then sink = 1 end end; if c then sink = 2 end`
-        // `shared_tail_shape` matches `a -> b -> {body, join}` and `a -> join`, where `body`
-        // also flows into `join` (`if c ...`). Failing `build_shared_tail_conditional` must
-        // roll back visited/rewrite state and fall through to `inside_join` instead of failing.
         let mut function = Function::new(0);
         let header = function.new_block();
         let outer = function.new_block();

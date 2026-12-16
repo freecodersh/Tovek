@@ -1,9 +1,3 @@
-//! Keep an actual builtin call actual when recompiling the plain spelling at the
-//! input's optimization level would not: Luau folds a builtin call whose
-//! arguments are all constants, and turns a plain call it recognizes into a
-//! FASTCALL. Either bypasses a builtin the environment replaced, so such a
-//! call prints with a parenthesized callee (`(math.abs)(-17)`), which Luau
-//! neither folds nor fast-calls. Every other call keeps its source spelling.
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{deinline_safety::CaptureSafety, Block, Call, LValue, Literal, RValue, Select, Statement, Traverse};
@@ -17,8 +11,6 @@ pub fn preserve_builtin_calls(block: &mut Block, census: &Census) -> usize {
     let state = |safety| State { safety, aliases: FxHashMap::default(), constants: FxHashSet::default(),
         parameters: FxHashMap::default(), visited: FxHashSet::default(), changed: 0,
         input_fastcalls: census.input_fastcalls, census };
-    // Writes only ever take an alias or a constant away: where no call would
-    // be grouped without any, none is.
     let mut unwritten = state(None);
     unwritten.block(block);
     if unwritten.changed == 0 { return 0; }
@@ -28,34 +20,19 @@ pub fn preserve_builtin_calls(block: &mut Block, census: &Census) -> usize {
     state.changed
 }
 
-/// What the whole chunk shows before any call is judged, and to the passes
-/// right after this one.
 #[derive(Default)]
 pub struct Census {
-    /// Callee paths some call reaches through a FASTCALL: builtins of the
-    /// input's compiler, including a configured vector constructor (`Vector3.new`).
-    /// Whether the compiler folds it: only its vector constructor (builtin 54).
     fast_paths: FxHashMap<String, bool>,
-    /// `local function f`, by local, and per function which parameters some
-    /// call passes a literal: Luau -O2 inlines such a call and folds a builtin
-    /// call of that parameter (`math.abs(p)`) the input's copy still made.
-    /// Each with whether only de-inlined calls pass one ([`State::parameters`]).
     functions: FxHashMap<u64, usize>,
     calls: Vec<(u64, usize, bool)>,
     literal_parameters: FxHashMap<usize, Vec<(usize, bool)>>,
-    /// The functions of `functions`: only those Luau inlines, compiling the
-    /// calls of their nested functions in the copy.
     declared: FxHashSet<usize>,
     input_fastcalls: bool,
-    /// What [`State`] could hold where nothing is written, and the calls it
-    /// could group: most chunks have none, which [`Census::finish`] tells.
     aliases: FxHashSet<u64>,
     constants: FxHashMap<u64, Dependencies>,
     parameters: FxHashMap<u64, (usize, usize)>,
     groups: bool,
     folds: Vec<Dependencies>,
-    /// The last names of the callees grouped where `fast_paths` has them, and
-    /// of `fast_paths`, hashed; `None` for one not spelled as a name.
     callees: FxHashSet<Option<u64>>,
     fast_names: FxHashSet<Option<u64>>,
     /// Some value list ends as `untruncate_arguments` may rewrite.
@@ -66,8 +43,6 @@ pub struct Census {
     reserving: bool,
 }
 
-/// The parameters (function and index) that make a value constant where each
-/// is passed a literal.
 type Dependencies = Vec<(usize, usize)>;
 
 impl Census {
@@ -81,7 +56,6 @@ impl Census {
         census
     }
 
-    /// A list of values that spreads its last.
     fn list(&mut self, values: &[RValue]) {
         self.truncates |= matches!(values.last(), Some(RValue::Select(Select::Call(call)))
             if matches!(&*call.value, RValue::Local(_)) || call.builtin_fastcall.is_some());
@@ -114,7 +88,6 @@ impl Census {
         self.judge(call);
     }
 
-    /// Whether [`State::call`] could group `call`, as far as is known here.
     fn judge(&mut self, call: &Call) {
         if call.group_callee || matches!(call.builtin_fastcall, Some((54, _))) { return; }
         let gains = gains_fastcall(call, self.input_fastcalls);
@@ -135,7 +108,6 @@ impl Census {
         }
     }
 
-    /// As [`State::builtin`] on what may be a library.
     fn library(&self, value: &RValue) -> bool {
         match value {
             RValue::Global(global) => LIBRARIES.contains(&global.0.as_slice()),
@@ -145,7 +117,6 @@ impl Census {
         }
     }
 
-    /// As [`State::constant`].
     fn constant(&self, value: &RValue, dependencies: &mut Dependencies) -> bool {
         match value {
             RValue::Literal(_) => true,
@@ -239,8 +210,6 @@ impl Census {
         }
     }
 
-    /// Index, per function identity, the parameters some call passes a literal,
-    /// and tell whether some call may be grouped.
     fn finish(&mut self) -> bool {
         let mut literal: FxHashMap<(usize, usize), bool> = FxHashMap::default();
         for (callee, index, inferred) in std::mem::take(&mut self.calls) {
@@ -263,16 +232,12 @@ impl Census {
     }
 }
 
-/// The plain call would become a FASTCALL its input was not.
 fn gains_fastcall(call: &Call, input_fastcalls: bool) -> bool {
-    // Luau fast-calls `select` only as `select(n, ...)`.
     let fast_select = !matches!(&*call.value, RValue::Global(global) if global.0 == b"select")
         || matches!(call.arguments.as_slice(), [_, RValue::VarArg(_) | RValue::Select(Select::VarArg(_))]);
     input_fastcalls && call.builtin_fastcall.is_none() && fast_select
 }
 
-/// The name a path ends in, hashed: equal paths end in equal names. `None`
-/// for another value, and for one not spelled as a name.
 fn last_name(value: &RValue) -> Option<u64> {
     use std::hash::Hasher;
     let hash = |name: &[u8]| crate::formatter::Formatter::<String>::is_valid_name(name).then(|| {
@@ -291,12 +256,10 @@ fn last_name(value: &RValue) -> Option<u64> {
     }
 }
 
-/// A key some library has a builtin under.
 fn fast_name(key: &RValue) -> bool {
     matches!(key, RValue::Literal(Literal::String(name)) if LIBRARIES.iter().any(|library| fast_builtin(Some(library), name)))
 }
 
-/// A global or a constant-key field chain (`Vector3.new`), as a FASTCALL fallback loads.
 fn fast_builtin_shape(value: &RValue) -> bool {
     match value {
         RValue::Global(_) => true,
@@ -305,8 +268,6 @@ fn fast_builtin_shape(value: &RValue) -> bool {
     }
 }
 
-/// Builtins the pinned compiler (Luau c2ec0d4, `Compiler/src/Builtins.cpp`)
-/// fast-calls and may constant-fold.
 fn fast_builtin(library: Option<&[u8]>, name: &[u8]) -> bool {
     match library {
         None => matches!(name, b"assert" | b"type" | b"typeof" | b"rawset" | b"rawget" | b"rawequal" | b"rawlen"
@@ -338,7 +299,6 @@ pub(crate) fn fast_builtin_path(value: &RValue) -> bool {
     }
 }
 
-/// Builtins the pinned compiler constant-folds (`Compiler/src/BuiltinFolding.cpp`).
 fn foldable_builtin(library: Option<&[u8]>, name: &[u8]) -> bool {
     match library {
         None => matches!(name, b"type" | b"typeof"),
@@ -351,7 +311,6 @@ fn foldable_builtin(library: Option<&[u8]>, name: &[u8]) -> bool {
 
 const LIBRARIES: [&[u8]; 6] = [b"math", b"bit32", b"string", b"table", b"buffer", b"vector"];
 
-/// Where a constant of an inlined copy comes from, strongest first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Source { Literal, Parameter, Inferred }
 
@@ -359,20 +318,9 @@ enum Source { Literal, Parameter, Inferred }
 enum Builtin { Library(&'static [u8]), Function { foldable: bool } }
 
 struct State<'a> {
-    /// `None`: as if nothing were written after its declaration, marking no call.
     safety: Option<&'a CaptureSafety>,
-    /// Locals bound once to a builtin or library (`local max = math.max`), which
-    /// Luau resolves like the global path.
     aliases: FxHashMap<u64, Builtin>,
-    /// Locals declared with a constant and never assigned again, which Luau
-    /// propagates into a call it then folds.
     constants: FxHashSet<u64>,
-    /// Parameters some call passes a literal ([`Census::literal_parameters`]),
-    /// constants of the copy Luau inlines for it, and whether only de-inlined
-    /// calls pass one. Such a call's copy kept every builtin call of the
-    /// constant the de-inliner's specialization does not fold (`math.abs(p)`
-    /// matched as `math.abs(-3)`), and folded those it does
-    /// (`math.pow(10, p)` matched as `100`), which recompiling folds alike.
     parameters: FxHashMap<u64, bool>,
     visited: FxHashSet<usize>,
     changed: usize,
@@ -401,15 +349,12 @@ impl State<'_> {
                     if fast_builtin(Some(library), name) => Some(Builtin::Function { foldable: foldable_builtin(Some(library), name) }),
                 _ => None,
             },
-            // Luau also resolves `local math = math or replacement` as the library.
             RValue::Binary(binary) if binary.operation == crate::BinaryOperation::Or
                 && matches!(self.builtin(&binary.left), Some(Builtin::Library(_))) => self.builtin(&binary.left),
             _ => None,
         }
     }
 
-    /// Whether `value` is constant in an inlined copy, and from what: the
-    /// weakest source among the locals it reads.
     fn constant(&self, value: &RValue) -> Option<Source> {
         match value {
             RValue::Literal(_) => Some(Source::Literal),
@@ -424,7 +369,6 @@ impl State<'_> {
     }
 
     fn call(&mut self, call: &mut Call) {
-        // The configured vector constructor keeps its own spelling policy.
         if call.group_callee || matches!(call.builtin_fastcall, Some((54, _))) { return; }
         let foldable = match self.builtin(&call.value) {
             Some(Builtin::Function { foldable }) => foldable,
@@ -447,9 +391,6 @@ impl State<'_> {
         if let RValue::Closure(closure) = value {
             let identity = (&*closure.function.0 as *const _) as usize;
             if self.visited.insert(identity) {
-                // A function Luau never inlines is compiled once, before any
-                // copy: it reads an enclosing parameter as an upvalue, which
-                // no constant argument reaches.
                 let enclosing = (!self.census.declared.contains(&identity)).then(|| std::mem::take(&mut self.parameters));
                 let mut function = closure.function.lock();
                 for &(index, inferred_only) in self.census.literal_parameters.get(&identity).into_iter().flatten() {
@@ -475,12 +416,10 @@ impl State<'_> {
             if let Statement::Assign(assign) = &*statement {
                 for (left, right) in assign.left.iter().zip(&assign.right) {
                     let LValue::Local(local) = left else { continue };
-                    // An unproven census (exhausted budget) counts as constant: grouping is always exact.
                     let unchanged = self.unwritten(local);
                     if let Some(builtin) = self.builtin(right) && unchanged {
                         self.aliases.insert(local.stable_id(), builtin);
                     }
-                    // A constant computed from a parameter is that parameter's.
                     match self.constant(right).filter(|_| assign.prefix && unchanged) {
                         Some(Source::Literal) => { self.constants.insert(local.stable_id()); }
                         Some(source) => { self.parameters.insert(local.stable_id(), source == Source::Inferred); }
@@ -601,13 +540,9 @@ mod tests {
         let returns = |call: Call| -> Vec<Statement> { vec![Return::new(vec![call.into()]).into()] };
         let anonymous = helper(returns(fast(Call::new(member("math", "abs"), vec![r.clone().into()]))), &local("unused"));
         let mut body = Block(vec![
-            // A copy matched with `math.abs(-3)` kept the call: grouped.
             declaration(&abs, helper(returns(fast(Call::new(member("math", "abs"), vec![p.clone().into()]))), &p)),
-            // A copy matched with `100` folded it, as recompiling does.
             declaration(&pow, helper(returns(fast(Call::new(member("math", "pow"), vec![number(10.0), q.clone().into()]))), &q)),
-            // A function expression is compiled once: `r` stays an upvalue.
             declaration(&nested, helper(vec![Call::new(Global::from("pcall").into(), vec![anonymous]).into()], &r)),
-            // A plain call passing a literal groups even a power.
             declaration(&written, helper(returns(fast(Call::new(member("math", "pow"), vec![number(10.0), s.clone().into()]))), &s)),
             Return::new(vec![
                 Call::new(abs.into(), vec![number(-3.0)]).reconstructed(Kind::StatementDeinline).into(),

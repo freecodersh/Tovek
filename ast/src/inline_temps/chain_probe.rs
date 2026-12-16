@@ -1,8 +1,3 @@
-//! Deterministic copy/transfer counts and independent source/guard oracles.
-//! The hooks are compiled out outside tests and disabled for other test threads.
-//! `copied_rvalue_nodes` counts the RValue occurrences in each committed Clone,
-//! not bytes, heap allocations, closure-body nodes, or every analysis traversal.
-
 use std::cell::RefCell;
 use crate::{Assign, Block, Literal, Local, MethodCall, RValue, RcLocal, Return, Select, Table, Traverse};
 
@@ -23,8 +18,6 @@ thread_local! {
     static ACTIVE: RefCell<Option<Counts>> = const { RefCell::new(None) };
 }
 
-// No AST/local owners are retained. Traverse deliberately stops at Closure:
-// Clone shares the function Arc instead of recursively copying its body.
 fn shape(value: &RValue) -> (usize, usize) {
     let mut nodes = 1;
     let mut depth = 1;
@@ -68,7 +61,6 @@ pub(super) fn record_copy(value: &RValue) {
 pub(super) fn record_transfer(value: &RValue) {
     ACTIVE.with(|active| {
         if let Some(counts) = active.borrow_mut().as_mut() {
-            // Sizing is an observer walk in tests, not work done by the move.
             let (nodes, depth) = shape(value);
             counts.transfer_sizes.push(nodes);
             counts.largest_transfer_depth = counts.largest_transfer_depth.max(depth);
@@ -110,8 +102,6 @@ fn fixture(kind: Chain, locals: &[RcLocal], receiver: &RcLocal) -> Block {
             Chain::Constructor => Table::new(vec![(None, if index == 0 {
                 Literal::Number(-0.0).into()
             } else { locals[index - 1].clone().into() })]).into(),
-            // Select preserves the scalar initializer contract. A raw method
-            // call returned in multret position has different eligibility.
             Chain::ScalarMethod => RValue::Select(Select::MethodCall(MethodCall::new(
                 if index == 0 { receiver.clone().into() } else { locals[index - 1].clone().into() },
                 "Step".to_owned(), vec![Literal::Number(index as f64).into()],
@@ -144,8 +134,6 @@ struct Snapshot { source: String, origins: Vec<Option<OriginSnapshot>>, number_b
 fn snapshot(block: &Block) -> Snapshot {
     use crate::LocalRw;
     fn origin(origin: &crate::node_origins::Origin) -> Option<OriginSnapshot> {
-        // Origin equality intentionally ignores this channel; compare every
-        // field explicitly without Clone (which would mark copied ancestry).
         origin.0.as_ref().map(|data| OriginSnapshot {
             inputs: data.inputs.iter().map(|input| (**input).clone()).collect(),
             inlined: data.inlined, cloned: data.cloned,
@@ -173,9 +161,6 @@ fn assert_chain_lifecycle(actual: &Snapshot, legacy: &Snapshot) {
     assert_eq!(actual.local_ids, legacy.local_ids);
     assert_eq!(actual.origins.len(), legacy.origins.len());
     for (actual, legacy) in actual.origins.iter().zip(&legacy.origins) {
-        // These fixtures start with cloned=false everywhere. Every moved
-        // constructor/method root was independently marked inlined; the
-        // legacy path additionally copied exactly those occurrences.
         let actual = actual.as_ref().unwrap();
         let legacy = legacy.as_ref().unwrap();
         assert!(!actual.cloned, "a move fabricated copy history");
@@ -201,16 +186,12 @@ fn count_growing_initializer_chains() {
             let final_nodes: usize = observed.0.iter().flat_map(Traverse::rvalues).map(|value| shape(value).0).sum();
             drop(observed);
 
-            // Rebuild fresh occurrences with the same identities, never Clone
-            // the initial AST: that would pre-mark all metadata as copied.
             let mut unobserved = fixture(kind, &locals, &receiver);
             super::rebuild_ui_expression_trees(&mut unobserved);
             assert_eq!(snapshot(&unobserved), observed_snapshot, "observer changed {kind:?}/{length}");
             assert_eq!(locals.iter().chain([&receiver]).map(|local| triomphe::Arc::strong_count(&local.0.0)).collect::<Vec<_>>(), owners);
             drop(unobserved);
 
-            // Independent old restart-from-zero scheduler, same eligibility,
-            // budgets and commit code. No table stores exist in these fixtures.
             let mut reference = fixture(kind, &locals, &receiver);
             let facts = super::collect_motion_facts(&reference, true);
             while super::inline_once_full_rescan(&mut reference, &facts) {}
@@ -219,9 +200,6 @@ fn count_growing_initializer_chains() {
             assert_eq!(locals.iter().chain([&receiver]).map(|local| triomphe::Arc::strong_count(&local.0.0)).collect::<Vec<_>>(), owners);
             drop(reference);
 
-            // Same production schedule with a separately retained old walker
-            // and clone commit: origin-history differences are checked against
-            // the explicit fixture lifecycle, not normalized indiscriminately.
             let mut legacy = fixture(kind, &locals, &receiver);
             let legacy_counts = counted(|| super::legacy_clone::run(|| {
                 super::rebuild_ui_expression_trees(&mut legacy);
@@ -237,8 +215,6 @@ fn count_growing_initializer_chains() {
 
             assert_eq!(installed_sizes.len() + remaining, length);
             assert!(counts.attempts >= installed_sizes.len());
-            // Pin the exact quadratic copy sequence in the admitted region.
-            // At 128/256 keep all existing refusal/budget behavior and report it.
             if length <= 64 {
                 let expected: Vec<_> = (1..=length).map(|k| match kind {
                     Chain::Constructor => k + 1,

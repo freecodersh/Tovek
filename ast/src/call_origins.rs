@@ -1,5 +1,3 @@
-//! Bounded producer events for reconstructed calls. Diagnostic only: IDs do not
-//! participate in AST equality, naming, ownership, matching or semantic proofs.
 use std::{cell::RefCell, collections::BTreeMap, marker::PhantomData, rc::Rc};
 use serde::Serialize;
 

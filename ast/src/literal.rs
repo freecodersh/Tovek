@@ -13,19 +13,12 @@ pub enum Literal {
     Nil,
     Boolean(bool),
     Number(f64),
-    /// Preserve Luau's signed integer type and all 64 bits (the `i` suffix).
     Integer(i64),
     String(Vec<u8>),
     Vector(f32, f32, f32),
-    /// A Luau vector constant whose components were encoded as doubles.
-    ///
-    /// Keep this distinct from [`Vector`] so legacy f32 constants retain their
-    /// compact formatting while v13+ constants are never narrowed.
     VectorD(f64, f64, f64),
 }
 
-/// The same literal, numbers compared bit for bit: an expression equal to
-/// another may stand for it, and `1 / x` tells `-0` from `0`.
 impl PartialEq for Literal {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -45,9 +38,6 @@ impl PartialEq for Literal {
     }
 }
 
-// Keep the default derived implementation intact. The attribution build uses
-// the same field copies (including all floating-point bits) and Vec::clone;
-// only string clone counts and byte lengths are recorded, never contents.
 #[cfg(feature = "byte-storage-trace")]
 impl Clone for Literal {
     fn clone(&self) -> Self {
@@ -113,10 +103,6 @@ impl SideEffects for Literal {}
 impl Traverse for Literal {}
 
 impl Literal {
-    /// Long brackets normalize CR/LF and discard the first newline. Emit one
-    /// framing LF (which the lexer discards), then the exact payload. Decline
-    /// CR, control bytes and invalid UTF-8 rather than changing constant bytes,
-    /// and text that does not read as prose.
     fn long_string(value: &[u8]) -> Option<(&str, usize)> {
         if !value.contains(&b'\n') {
             return None;
@@ -125,10 +111,6 @@ impl Literal {
         if !Self::reads_as_prose(text) || text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
             return None;
         }
-        // A delimiter ]=...=] is unavailable when it occurs in the payload,
-        // or when its prefix ]=...= ends the payload: the appended closing ]
-        // would finish an earlier delimiter across that boundary. Record all
-        // 17 permitted widths in one scan, without copying the payload per try.
         let mut forbidden = 0u32;
         let mut index = 0;
         while index < value.len() {
@@ -140,17 +122,11 @@ impl Literal {
             if count <= 16 && (index == value.len() || value[index] == b']') {
                 forbidden |= 1 << count;
             }
-            // A closing ] can also begin the next collision (for example ]]]).
         }
         let count = (!forbidden & ((1 << 17) - 1)).trailing_zeros() as usize;
         (count <= 16).then_some((text, count))
     }
 
-    /// Text that reads best between long brackets: three lines or more, two of
-    /// them at least 8 characters long, no newline at either end. A Lua
-    /// pattern or format string (a leading `^`, `%` before a letter, `(.-)`)
-    /// reads best quoted, its newlines escaped, like a message with a blank
-    /// line at an end (`"\nPromise created at:\n\n"`).
     fn reads_as_prose(text: &str) -> bool {
         if text.starts_with(['\n', '^']) || text.ends_with('\n') || text.contains("(.-)") {
             return false;
@@ -185,20 +161,14 @@ impl Literal {
 
 }
 
-/// Display adapters keep temporary numeric text on the stack. The owned
-/// format_number API uses the same spelling when a caller needs a String.
 struct NumberText(f64);
 impl fmt::Display for NumberText {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if self.0.is_infinite() {
             f.write_str(if self.0.is_sign_positive() { "1e999" } else { "-1e999" })
         } else if self.0.is_nan() {
-            // `0 / 0` folds to the default NaN, whose sign bit is set on
-            // x86; negating it gives the other sign, which `buffer.writef64`
-            // and friends can observe. No NaN arithmetic makes another payload.
             f.write_str(if self.0.is_sign_negative() { "(0 / 0)" } else { "-(0 / 0)" })
         } else {
-            // Constants cannot depend on a shadowed global (including math.pi).
             let mut buffer = ryu::Buffer::new();
             let printed = buffer.format_finite(self.0);
             f.write_str(printed.strip_suffix(".0").unwrap_or(printed))
@@ -214,7 +184,6 @@ impl fmt::Display for VectorComponentText {
         } else if self.0.is_nan() {
             f.write_str(if self.0.is_sign_negative() { "(0 / 0)" } else { "-(0 / 0)" })
         } else {
-            // Keep standard f32 spelling; widening to f64 expands e.g. 0.1.
             write!(f, "{}", self.0)
         }
     }
@@ -226,8 +195,6 @@ impl fmt::Display for Literal {
             Literal::Nil => write!(f, "nil"),
             Literal::Boolean(value) => write!(f, "{}", value),
             &Literal::Number(value) => write!(f, "{}", NumberText(value)),
-            // Decimal tokens are parsed as positive i64 before unary minus;
-            // MIN's magnitude overflows. Hex tokens preserve all 64 bits.
             Literal::Integer(i64::MIN) => write!(f, "0x8000000000000000i"),
             Literal::Integer(value) => write!(f, "{value}i"),
             Literal::String(value) => {
@@ -267,13 +234,9 @@ impl fmt::Display for Literal {
 mod tests {
     use super::Literal;
 
-
     use std::{borrow::Cow, fmt::{self, Write}, iter};
     use crate::formatter::{Formatter, IndentationMode, format_with_emission_map};
 
-    // The original allocating delimiter and escaping implementation is kept
-    // independently: neither production streaming helper participates here.
-    // Only the choice of long brackets (prose) is shared.
     struct LegacyString;
     impl LegacyString {
         fn long_string(value: &[u8]) -> Option<String> {
@@ -284,8 +247,6 @@ mod tests {
             for count in 0..=16 {
                 let equals = "=".repeat(count);
                 let close = format!("]{equals}]");
-                // Include the closing delimiter in the search: a payload ending in
-                // `]` would otherwise terminate `[[...]]]` one byte too early.
                 if format!("{text}{close}").find(&close) == Some(text.len()) {
                     return Some(format!("[{equals}[\n{text}{close}"));
                 }
@@ -293,9 +254,6 @@ mod tests {
             None
         }
         fn is_printable_string_char(c: char) -> bool {
-            // A bare `'` is left unescaped: the string delimiter is always `"`, so an
-            // apostrophe is the same byte whether written `'` or `\'` and re-lexes to
-            // the same constant. Source never escapes it inside `"..."`.
             !c.is_control() && c != '\\' && c != '"'
         }
 
@@ -427,8 +385,6 @@ mod tests {
             let expected = reference64(number);
             assert_eq!(Literal::format_number(number), expected, "owned f64 {bits64:x}");
             assert_eq!(Literal::Number(number).to_string(), expected, "f64 {bits64:x}");
-            // Negation, signed zero and both vector precision families retain
-            // exactly the prior token grouping and non-finite expression form.
             let values64 = [number, -number, -0.0];
             let values32 = [component, -component, -0.0];
             assert_eq!(Literal::VectorD(values64[0], values64[1], values64[2]).to_string(),
@@ -472,8 +428,6 @@ mod tests {
             let chosen = Literal::long_string(collisions.as_bytes()).map(|(_, count)| count);
             assert_eq!(chosen, (count < 17).then_some(count));
             assert_eq!(Literal::String(collisions.as_bytes().to_vec()).to_string(), reference_string(collisions.as_bytes()));
-            // A suffix can collide with the delimiter that would otherwise be
-            // selected, even though it has no closing ] inside the payload.
             let suffix = format!("{collisions}]{}", "=".repeat(count));
             assert_eq!(Literal::String(suffix.as_bytes().to_vec()).to_string(), reference_string(suffix.as_bytes()));
             collisions.push_str(&format!("]{}]x", "=".repeat(count)));
@@ -550,7 +504,6 @@ mod tests {
         for length in [64, 256, 1024, 16384] {
             for multiline in [false, true] {
                 let mut bytes = vec![b'a'; length];
-                // Prose: three lines, two of them 8 characters or more.
                 if multiline { bytes[9] = b'\n'; bytes[20] = b'\n'; }
                 let value = Literal::String(bytes);
                 let Literal::String(payload) = &value else { unreachable!() };
@@ -649,8 +602,6 @@ mod tests {
             "[=[\nfirst line\nsecond line\nc]]=]");
     }
 
-    /// Long brackets are for prose: patterns, format strings, short lines and
-    /// a newline at either end print quoted with escapes.
     #[test]
     fn long_strings_hold_prose_only() {
         let message = "Something went wrong.\nPlease try again later,\nor contact support.";
@@ -690,7 +641,6 @@ mod tests {
         let printed = Literal::format_number(near);
         assert_ne!(printed, "math.pi");
         assert_ne!(printed, "-math.pi");
-        // A value distinct from PI must keep a decimal representation.
         assert!(
             printed.contains('.'),
             "expected a decimal, got {:?}",
@@ -700,16 +650,13 @@ mod tests {
 
     #[test]
     fn negative_pi_bit_pattern_round_trips() {
-        // The compiler emits this exact bit pattern for `-math.pi`.
         let neg_pi = -std::f64::consts::PI;
         assert_eq!(neg_pi.to_bits(), (-std::f64::consts::PI).to_bits());
-        // And it is genuinely distinct from +PI.
         assert_ne!(neg_pi.to_bits(), std::f64::consts::PI.to_bits());
     }
 
     #[test]
     fn negative_zero_is_not_pi() {
-        // to_bits comparison must not be fooled by `-0.0` or NaN.
         assert_ne!(Literal::format_number(-0.0), "math.pi");
         assert_ne!(Literal::format_number(-0.0), "-math.pi");
     }
@@ -726,7 +673,6 @@ mod tests {
             huge.to_string(),
             "vector.create(1e300, 1e999, -(0 / 0))"
         );
-        // `0 / 0` is the NaN with the sign bit set; the other sign negates it.
         assert_eq!(Literal::Number(-f64::NAN).to_string(), "(0 / 0)");
         assert_eq!(Literal::Number(f64::NAN).to_string(), "-(0 / 0)");
     }

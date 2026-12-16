@@ -1,14 +1,3 @@
-//! Parallel folder decompiler — the native replacement for `decompile_folder.sh`.
-//!
-//! Walks SRC for `*.lua` files (each a UniversalSynSaveInstance text wrapper:
-//! `--` comment header lines, then a base64 Luau-bytecode blob), decodes them
-//! exactly like the bash pipeline `grep -v '^--' | tr -d ' \t\r\n' | base64 -d`,
-//! decompiles in parallel with rayon, and mirrors the tree into OUT with every
-//! `.lua` renamed to `.luau`.
-//!
-//! The decode/decompile/write logic lives in [`crate::decompile_core`] so it is
-//! shared byte-for-byte with the `validate-folder` driver.
-
 use crate::decompile_core::{
     AnalysisManifestEntry, AnalysisUnavailable, ExportManifestInventory, GeneratedSourceRecord,
     Outcome, acquire_output_generation_lock, atomic_write_contained,
@@ -22,7 +11,6 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Uncached entry used by existing folder regression tests.
 #[cfg(test)]
 pub fn run(
     src: &Path,
@@ -92,9 +80,6 @@ pub fn run_with_cache(
     };
     let locked_out_root = generation_lock.output_root();
     let _held_directories = crate::decompile_core::HeldDirectories::new(locked_out_root);
-    // Every check that can refuse the run (the cache, the output directories)
-    // comes before the previous generation's manifest is invalidated: a
-    // refused run leaves it intact.
     let cache = match cache_dir {
         Some(_) if crate::decompile_cache::diagnostic_environment() => {
             eprintln!("cache bypassed: diagnostic environment requires fresh execution");
@@ -136,8 +121,6 @@ pub fn run_with_cache(
 
     size_pool(threads);
 
-    // Decompile in parallel. map_init gives each worker a reusable base64 scratch
-    // buffer so we don't reallocate it per file.
     type Row = (
         Outcome,
         Option<AnalysisManifestEntry>,
@@ -162,22 +145,8 @@ pub fn run_with_cache(
     let process = |w: &crate::decompile_core::Work, b64: &mut Vec<u8>, writer: Option<&crate::decompile_core::OutputWriter>| {
         process_text(w, std::fs::read(&w.input), b64, None, writer)
     };
-    // A cache that already holds artifacts mostly answers by file: keep that
-    // I/O parallel per file, without a grouping pass reading and hashing
-    // every input first (measured ~3% slower on a warm corpus).
     let grouped = !luau_lifter::requires_fresh_decompilation() && cache.as_ref().is_none_or(|cache| cache.is_empty());
     let run = |writer: Option<&crate::decompile_core::OutputWriter>| -> Vec<Row> { if grouped {
-        // Schedule each distinct payload/naming context independently, with
-        // no cache or a cold one. Grouping by module hint alone serializes an
-        // entire dump of unrelated ModuleScript.lua files. The per-group memo
-        // verifies exact decoded bytes before reusing an artifact, including
-        // when an input changes between the grouping and processing reads.
-        // Options, decode key, analysis mode and executable are fixed for this
-        // invocation; kind and module hint supply the remaining context.
-        // No lock is held during computation, which can itself enter Rayon.
-        // Grouping reads every input once, but keeps its bytes only within
-        // `PRELOAD_BUDGET`: the rest is read again where its group runs, so
-        // memory does not grow with the folder.
         let preloaded = std::sync::atomic::AtomicUsize::new(0);
         let (texts, payloads): (Vec<_>, Vec<_>) = work.par_iter().map_init(Vec::new, |scratch, item| {
             let text = std::fs::read(&item.input);
@@ -194,7 +163,6 @@ pub fn run_with_cache(
             let group = &groups[at];
             let mut b64 = Vec::new();
             let memo = crate::decompile_core::DuplicateMemo::default();
-            // Stats count each input: a shared artifact would carry none.
             let memo = (group.len() > 1 && !luau_lifter::stats::enabled()).then_some(&memo);
             group.iter().map(|&index| {
                 let text = texts[index].lock().unwrap().take()
@@ -219,16 +187,12 @@ pub fn run_with_cache(
         }
     }
 
-    // Hash the bytes actually consumed by each worker, without a second read
-    // or a race between hashing an input and later decompiling a changed file.
     let corpus_sha256 = hash_corpus_inputs(&work, outcomes.iter().map(|row| row.4.as_ref()));
 
     if let Some(cache) = &cache {
         eprintln!("TOVEK_CACHE {}", cache.report());
     }
 
-    // Tally on the main thread (collect() preserves input order, so the FAIL
-    // list is deterministic).
     let (mut ok, mut skipped, mut fail) = (0usize, 0usize, inventory.failed_scripts + discovery_failures.len());
     let mut entries = Vec::new();
     let mut diagnostics: Vec<FolderDiagnostic> = inventory
@@ -376,18 +340,10 @@ struct FolderDiagnostic {
     evidence: Option<Vec<DecompileDiagnostic>>,
 }
 
-/// Input bytes kept from the grouping read for the decompile pass.
 const PRELOAD_BUDGET: usize = 64 << 20;
 
-/// A scheduling fingerprint, never an equality proof. Hash the compact wrapper
-/// in one write so comments, whitespace and line boundaries do not split equal
-/// computations. STANDARD accepts only canonical base64, so equal decoded bytes
-/// have equal compact encodings. Every member still validates/decodes separately
-/// before exact-byte memo lookup; invalid wrappers never reuse an artifact.
 fn payload_key(text: &[u8], compact: &mut Vec<u8>) -> (u64, usize) {
     use std::hash::Hasher;
-    // Most exporters write one already compact line. Borrow it rather than
-    // allocating/copying the complete payload merely to hash its bytes.
     let line = text.strip_suffix(b"\r\n")
         .or_else(|| text.strip_suffix(b"\n")).unwrap_or(text);
     let payload = if !line.starts_with(b"--")
@@ -403,8 +359,6 @@ fn payload_key(text: &[u8], compact: &mut Vec<u8>) -> (u64, usize) {
     (hasher.finish(), payload.len())
 }
 
-/// Work indices grouped by identical payload key and module hint, in input
-/// order. Unreadable inputs stay alone and fail in their own slot.
 fn duplicate_groups(work: &[crate::decompile_core::Work], payloads: &[Option<(u64, usize)>]) -> Vec<Vec<usize>> {
     let mut contexts = rustc_hash::FxHashMap::default();
     let mut groups: Vec<Vec<usize>> = Vec::with_capacity(work.len());
@@ -424,10 +378,6 @@ fn duplicate_groups(work: &[crate::decompile_core::Work], payloads: &[Option<(u6
     groups
 }
 
-/// Convert the legacy string error into a stable top-level code and preserve
-/// any structured per-function diagnostics appended by the lifter.  The
-/// parser deliberately falls back to a coarse code for older/errors outside
-/// the structuring pipeline, so mixed-version corpus manifests remain useful.
 fn classify_failure(reason: &str) -> (&'static str, Option<Vec<DecompileDiagnostic>>) {
     const MARKER: &str = " | diagnostics=";
     if let Some((_, payload)) = reason.split_once(MARKER) {
@@ -514,7 +464,6 @@ struct CorpusAuditMetadata {
     parser_failures: Vec<String>,
 }
 
-/// A SHA-256 of what is written to it.
 #[derive(Default)]
 struct HashWriter(sha2::Sha256);
 
@@ -574,39 +523,6 @@ struct SourceWriteProvenance<'a> {
     volt_export_manifest_sha256: Option<&'a str>,
 }
 
-// Test and compatibility helper retained for callers that only need the
-// original analysis-manifest shape. Production folder runs use the audited
-// variant below with corpus/tool hashes and command metadata.
-#[allow(clippy::too_many_arguments)]
-fn write_analysis_manifest(
-    analysis_root: &Path,
-    output_extension: &str,
-    options: DecompileOptions,
-    inventory: &ExportManifestInventory,
-    analysis_unavailable_scripts: usize,
-    skipped_scripts: usize,
-    failed_scripts: usize,
-    generated_sources: Vec<GeneratedSourceRecord>,
-    scripts: Vec<AnalysisManifestEntry>,
-    diagnostics: Vec<FolderDiagnostic>,
-) -> Result<(), String> {
-    write_analysis_manifest_with_audit(
-        analysis_root,
-        output_extension,
-        options,
-        inventory,
-        analysis_unavailable_scripts,
-        skipped_scripts,
-        failed_scripts,
-        1,
-        rayon::current_num_threads(),
-        "unknown".to_string(),
-        generated_sources,
-        scripts,
-        diagnostics,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn write_analysis_manifest_with_audit(
     analysis_root: &Path,
@@ -643,8 +559,6 @@ fn write_analysis_manifest_with_audit(
         .iter()
         .filter(|script| script.status == luau_lifter::upvalue_analysis::AnalysisStatus::Partial)
         .count();
-    // Hashed as they serialize: the results of a large dump, or the binary,
-    // never sit whole in memory.
     let mut results = HashWriter::default();
     serde_json::to_writer(std::io::BufWriter::with_capacity(1 << 16, &mut results), &(&generated_sources, &scripts, &diagnostics))
         .map_err(|error| error.to_string())?;
@@ -735,18 +649,10 @@ fn write_analysis_manifest_with_audit(
             tool_version: env!("CARGO_PKG_VERSION"),
             tool_sha256,
             results_sha256: format!("sha256:{results_sha256}"),
-            // The batch binary does not bundle the external official Luau
-            // compiler. Keep an explicit status so an empty failure list is
-            // never mistaken for a parser audit having run.
             parser_status: "not_run",
             parser_failures: Vec::new(),
         },
     };
-    // Keep the publication identity stable across worker counts and invocation
-    // metadata.  The audit envelope intentionally records command/thread/tool
-    // provenance, but those fields must not perturb source sidecars or the
-    // generation id used to bind them.  Results and output-affecting options
-    // are the canonical identity inputs instead.
     let generation_material = serde_json::to_vec(&(
         &results_sha256,
         output_extension,
@@ -809,8 +715,6 @@ mod tests {
         }
         assert_ne!(payload_key(b" -- header\nYWJj", &mut scratch), canonical);
         assert_eq!(payload_key(b"-- only a comment\r\n", &mut scratch), payload_key(b"", &mut scratch));
-        // Vertical/form-feed whitespace is intentionally not stripped by the
-        // wrapper protocol, and must still reach the decoder as invalid input.
         assert_ne!(payload_key(b"YW\x0bJj", &mut scratch), canonical);
         assert_ne!(payload_key(b"YW\x0cJj", &mut scratch), canonical);
     }
@@ -966,7 +870,6 @@ mod tests {
         let bytecode = include_bytes!("../tests/fixtures/upvalue_analysis_nested_g0.luaubc");
         let encoded_bytecode = BASE64_STANDARD.encode(bytecode);
         std::fs::write(src.join("Workspace/Raw.lua"), &encoded_bytecode).unwrap();
-        // Empty source is valid and must remain a clean zero-byte output.
         std::fs::write(src.join("Workspace/Fallback.lua"), b"").unwrap();
 
         let manifest_path = src.join(".volt-export-manifest.json");
@@ -1085,8 +988,6 @@ mod tests {
             raw_record["byte_len"] != edited.len() || raw_record["sha256"] != sha256_hex(&edited),
             "post-publication user edits must be distinguishable from committed bytes"
         );
-        // Volt owns these exact prior-generation outputs and removes them
-        // before asking Tovek to publish the next manifest generation.
         std::fs::remove_file(out.join("Workspace/Fallback.lua")).unwrap();
         std::fs::remove_file(out.join("Workspace/Raw.lua")).unwrap();
         assert_eq!(invoke(), 1);
@@ -1332,7 +1233,7 @@ mod tests {
             return;
         }
 
-        let error = write_analysis_manifest(
+        let error = write_analysis_manifest_with_audit(
             &analysis,
             "lua",
             DecompileOptions::default(),
@@ -1340,6 +1241,9 @@ mod tests {
             0,
             0,
             0,
+            1,
+            rayon::current_num_threads(),
+            "unknown".to_string(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -1360,8 +1264,6 @@ mod tests {
         let analysis = out.join(".tovek-analysis");
         std::fs::create_dir_all(&analysis).unwrap();
         crate::decompile_core::atomic_write(&source, b"return 42\n").unwrap();
-        // A directory at the final destination forces only manifest publication
-        // to fail; the provenance snapshot must already be durable at that point.
         std::fs::create_dir(analysis.join("manifest.json")).unwrap();
         let analysis_root = std::fs::canonicalize(&analysis).unwrap();
         let inventory = ExportManifestInventory {
@@ -1370,7 +1272,7 @@ mod tests {
             ..ExportManifestInventory::default()
         };
 
-        let error = write_analysis_manifest(
+        let error = write_analysis_manifest_with_audit(
             &analysis_root,
             "lua",
             DecompileOptions::default(),
@@ -1378,6 +1280,9 @@ mod tests {
             0,
             0,
             0,
+            1,
+            rayon::current_num_threads(),
+            "unknown".to_string(),
             vec![GeneratedSourceRecord {
                 path: "Workspace/Committed.lua".to_string(),
                 byte_len: 10,
@@ -1428,7 +1333,7 @@ mod tests {
         std::fs::create_dir_all(&analysis).unwrap();
         let analysis_root = std::fs::canonicalize(&analysis).unwrap();
         let publish = |bytes: &[u8]| {
-            write_analysis_manifest(
+            write_analysis_manifest_with_audit(
                 &analysis_root,
                 "lua",
                 DecompileOptions::default(),
@@ -1436,6 +1341,9 @@ mod tests {
                 0,
                 0,
                 0,
+                1,
+                rayon::current_num_threads(),
+                "unknown".to_string(),
                 vec![GeneratedSourceRecord {
                     path: "Workspace/Committed.lua".to_string(),
                     byte_len: bytes.len() as u64,
@@ -1532,8 +1440,6 @@ mod tests {
         assert!(parsed["parser_failures"].as_array().unwrap().is_empty());
     }
 
-    /// A run its output directories refuse (`out/sub` is a file) leaves the
-    /// previous generation's manifest in place.
     #[test]
     fn refused_output_directories_keep_the_previous_manifest() {
         let temp = TestDir::new("refused-directories");

@@ -40,48 +40,29 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
-// Global allocator for the server binary. The decompiler is allocation-bound, so
-// mimalloc's per-thread free-lists noticeably cut wall time (see Cargo.toml). It
-// lives here in the binary, never in the shared library (which the wasm worker
-// links and cannot build mimalloc against).
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const BIND_ADDR: &str = "127.0.0.1:3000";
 
-/// Default decode key (`op = op * key % 256`). 203 is Roblox client bytecode —
-/// the only thing the executor → server workflow produces. Overridable per
-/// request via the `x-encode-key` header (single routes) / the JSON `key` field /
-/// the `MDB1` header key byte (batch).
 const DEFAULT_KEY: u8 = 203;
 
-// Per-route body limits (axum's global default is only 2 MiB, which a batch — or
-// even one large module — would silently 413 against).
-const RAW_BODY_LIMIT: usize = 16 * 1024 * 1024; // 16 MiB: one raw script.
-const BATCH_BODY_LIMIT: usize = 64 * 1024 * 1024; // 64 MiB: one whole batch.
-const LEGACY_BODY_LIMIT: usize = 2 * 1024 * 1024; // Axum's unchanged default.
+const RAW_BODY_LIMIT: usize = 16 * 1024 * 1024;
+const BATCH_BODY_LIMIT: usize = 64 * 1024 * 1024;
+const LEGACY_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const REJECT_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const UPLOAD_TIMEOUT_ENV: &str = "TOVEK_UPLOAD_TIMEOUT_SECS";
 
-/// Cap CPU jobs across every route before buffering their bodies. Single
-/// requests share capacity with batches instead of bypassing backpressure.
 const MAX_CONCURRENT_JOBS: usize = 4;
 
-/// Requests that may wait for a job slot. A waiting request holds no body
-/// buffer: its upload stays in the socket until it is admitted.
 const DEFAULT_QUEUE_LIMIT: usize = 1024;
 const QUEUE_LIMIT_ENV: &str = "TOVEK_QUEUE_LIMIT";
-/// How long a request may wait for a job slot before it is turned away.
 const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_secs(120);
 const QUEUE_TIMEOUT_ENV: &str = "TOVEK_QUEUE_TIMEOUT_SECS";
-/// Decompile threads; unset or 0 means one per CPU ([`decompile_threads`]).
 const THREADS_ENV: &str = "TOVEK_THREADS";
-/// Seconds a client that was turned away should wait before retrying.
 const RETRY_AFTER_SECS: &str = "1";
 
-// `MDB1` binary-batch framing limits. The body limit above transitively bounds
-// total allocation; these are cheap early-outs and integrity checks.
 const MDB1_MAGIC: &[u8; 4] = b"MDB1";
 const MDB1_VERSION: u8 = 1;
 const MDB1_FLAG_DONT_REUSE_VAR: u8 = luau_lifter::DONT_REUSE_VAR as u8;
@@ -89,8 +70,8 @@ const MDB1_FLAG_STRICT_NO_SYNTHETIC_CONTROL: u8 = STRICT_NO_SYNTHETIC_CONTROL as
 const MDB1_SUPPORTED_FLAGS: u8 =
     MDB1_FLAG_DONT_REUSE_VAR | MDB1_FLAG_STRICT_NO_SYNTHETIC_CONTROL;
 const MAX_ENTRIES: usize = 50_000;
-const MAX_NAME_LEN: usize = 4 * 1024; // 4 KiB — a GetFullName() path.
-const MAX_CODE_LEN: usize = 16 * 1024 * 1024; // 16 MiB — one script's bytecode.
+const MAX_NAME_LEN: usize = 4 * 1024;
+const MAX_CODE_LEN: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -98,9 +79,6 @@ enum Error {
     Io(#[from] io::Error),
     #[error("invalid base64 data recieved: {0}")]
     Base64(#[from] base64::DecodeError),
-    /// Malformed request framing (bad JSON / bad `MDB1` frame / bad header). This
-    /// is distinct from a single script failing to decompile, which is reported
-    /// per-item inside a 200 response.
     #[error("bad request: {0}")]
     BadRequest(String),
 }
@@ -122,17 +100,11 @@ impl IntoResponse for Error {
     }
 }
 
-/// Shared server state.
 #[derive(Clone)]
 struct AppState {
-    /// Shared by legacy, raw and batch CPU jobs.
     cpu_semaphore: Arc<Semaphore>,
-    /// Running plus waiting requests: bounds the FIFO queue in front of
-    /// `cpu_semaphore`. Tokio semaphores hand out permits in request order.
     queue_semaphore: Arc<Semaphore>,
-    /// How long a request may wait for a job slot, its body still unread.
     queue_timeout: Duration,
-    /// One deadline for the complete admitted upload, not for CPU execution.
     upload_timeout: Duration,
 }
 
@@ -147,8 +119,6 @@ impl AppState {
     }
 }
 
-/// Held from admission until the blocking job releases its input: the job slot
-/// and the queue place that led to it.
 struct Admission {
     _job: OwnedSemaphorePermit,
     _place: OwnedSemaphorePermit,
@@ -167,16 +137,12 @@ fn parse_queue_limit(value: &str) -> io::Result<usize> {
         format!("{QUEUE_LIMIT_ENV} must be a non-negative 32-bit integer")))
 }
 
-/// `TOVEK_THREADS`, else 0: one thread per CPU. Each running thread holds
-/// the working memory of the script it decompiles (about 6 MiB in a large
-/// batch), so fewer threads trade speed for peak memory.
 fn decompile_threads() -> io::Result<usize> {
     env_setting(THREADS_ENV, 0, |value| value.parse::<usize>().map_err(|_| io::Error::new(
         io::ErrorKind::InvalidInput,
         format!("{THREADS_ENV} must be a non-negative integer"))))
 }
 
-/// An unset variable means the default; a set but invalid one stops startup.
 fn env_setting<T>(name: &str, default: T, parse: impl FnOnce(&str) -> io::Result<T>) -> io::Result<T> {
     match std::env::var(name) {
         Ok(value) => parse(&value),
@@ -186,9 +152,6 @@ fn env_setting<T>(name: &str, default: T, parse: impl FnOnce(&str) -> io::Result
     }
 }
 
-/// Use Axum's existing bounded Bytes extraction exactly once. Only body
-/// ingestion is timed: a completed upload may start CPU work that must keep
-/// its permit even after this deadline or cancellation of the HTTP future.
 struct AdmittedBody(Bytes);
 
 #[axum::async_trait]
@@ -212,9 +175,6 @@ impl FromRequest<AppState> for AdmittedBody {
 }
 
 fn main() -> Result<(), io::Error> {
-    // Every decompile runs on a blocking thread and rayon's workers: both get
-    // the decompile stack, or a long `elseif` chain overflows it and aborts
-    // the server (a 900-arm chain did with the default 2 MiB).
     let _ = luau_lifter::configure_thread_pool(decompile_threads()?);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -224,12 +184,8 @@ fn main() -> Result<(), io::Error> {
 }
 
 async fn serve() -> Result<(), io::Error> {
-    // One process-global quiet panic hook, installed before any decompile work, so
-    // the per-function/per-item `catch_unwind`s used by the batch path don't spam
-    // stderr and don't race a per-call set_hook across threads.
     luau_lifter::install_quiet_panic_hook();
 
-    // Setup the logger
     let subscriber = tracing_subscriber::fmt()
         .compact()
         .with_file(true)
@@ -249,7 +205,6 @@ async fn serve() -> Result<(), io::Error> {
 
     let app = app(state);
 
-    // Run the web server
     let listener = TcpListener::bind(BIND_ADDR).await?;
     info!("🚀 Listening on {}", listener.local_addr()?);
     info!("Decompiling on {} threads ({THREADS_ENV} to change).", rayon::current_num_threads());
@@ -257,8 +212,6 @@ async fn serve() -> Result<(), io::Error> {
 }
 
 fn app(state: AppState) -> Router {
-    // Build our application with the routes. Per-route `DefaultBodyLimit` layers
-    // raise the 2 MiB default ONLY for the new routes; `/decompile` is untouched.
     Router::new()
         .route("/decompile", post(decompile))
         .route(
@@ -274,11 +227,6 @@ fn app(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Take a queue place, then wait (FIFO, bounded) for a job slot before
-/// AdmittedBody buffers the body with an upload deadline. Only a full queue or
-/// an expired wait is refused. On HTTP/1, dropping an unread upload can reset
-/// the socket before the client sees 503, so a refused upload is discarded one
-/// frame at a time, within route/time limits.
 async fn admit_work(
     State(state): State<AppState>,
     mut request: axum::extract::Request,
@@ -293,7 +241,6 @@ async fn admit_work(
                     request.extensions_mut().insert(Arc::new(Admission { _job: job, _place: place }));
                     return next.run(request).await;
                 }
-                // The semaphore is never closed, so only the wait can fail.
                 _ => "timed out waiting for a decompile slot",
             }
         }
@@ -304,8 +251,6 @@ async fn admit_work(
         _ => LEGACY_BODY_LIMIT,
     };
     if let Err(status) = discard_rejected_body(request.into_body(), limit, REJECT_BODY_TIMEOUT).await {
-        // An incomplete/oversized upload cannot be reused as another HTTP
-        // request. These failures are distinct from a completed rejection.
         return (status, [(axum::http::header::CONNECTION, "close")]).into_response();
     }
     (StatusCode::SERVICE_UNAVAILABLE, [(axum::http::header::RETRY_AFTER, RETRY_AFTER_SECS)], refusal)
@@ -327,7 +272,6 @@ async fn discard_rejected_body(mut body: Body, limit: usize, timeout: Duration) 
     }).await.map_err(|_| StatusCode::REQUEST_TIMEOUT)?
 }
 
-/// `POST /decompile` — retain the legacy base64 protocol and decode key.
 async fn decompile(
     Extension(admission): Extension<Arc<Admission>>,
     headers: HeaderMap,
@@ -344,8 +288,6 @@ async fn decompile(
     }).await?
 }
 
-/// `POST /decompile/raw` — one script, RAW bytecode body (no base64). The script
-/// name comes from `x-script-name`; an optional `x-encode-key` overrides the key.
 async fn decompile_raw(
     Extension(admission): Extension<Arc<Admission>>,
     headers: HeaderMap,
@@ -354,37 +296,22 @@ async fn decompile_raw(
     let script_name = header_string(&headers, "x-script-name");
     let key = parse_key_header(&headers)?;
     let options = parse_options_headers(&headers)?;
-    // `Bytes` is already `'static + Send`; move it straight into the blocking task
-    // (it derefs to `&[u8]`) so there's no extra copy of the bytecode. The try
-    // API catches parsing, lifting and formatting panics as per-item errors.
     let result = run_admitted_work(admission, move || {
         luau_lifter::try_decompile_bytecode_with_options(&body, key, script_name.as_deref(), options)
     })
     .await?;
-    // A decompile/deserialize failure on the single route has no per-item channel,
-    // so surface it as a 400 with the reason (matches the existing client, which
-    // turns any >=400 into a `-- decompile failed` comment).
     let decompiled = result.map_err(Error::BadRequest)?;
     info!("Successfully decompiled raw bytecode.");
     Ok(decompiled)
 }
 
-/// `POST /decompile/batch` — many scripts in one request.
-///
-/// `Content-Type: application/json` → JSON batch (base64 bytecode); anything else
-/// (e.g. `application/octet-stream`) → the binary `MDB1` framing (raw bytecode).
-/// Admitted batches respond 200 with a JSON results array; malformed framing
-/// returns 4xx and the admission middleware returns 503 when the queue is full.
 async fn decompile_batch(
     Extension(admission): Extension<Arc<Admission>>,
     headers: HeaderMap,
     AdmittedBody(body): AdmittedBody,
 ) -> Result<Response, Error> {
     run_admitted_work(admission, move || {
-        // Parsing/base64 and JSON response encoding can be large CPU jobs too;
-        // keep the complete job off Tokio's asynchronous executor.
         let items = parse_batch_request(&headers, &body)?;
-        // JSON items own their decoded bytecode; MDB1 items share the body.
         drop(body);
         let results = decompile_parsed_batch(items);
         let ok_count = results.iter().filter(|r| r.ok).count();
@@ -400,15 +327,12 @@ where
     T: Send + 'static,
 {
     run_blocking(move || {
-        // spawn_blocking continues even if the HTTP future is cancelled.
-        // The worker must retain admission until it releases its input/work.
         let _permit = permit;
         let _running = RunningJob::start();
         work()
     }).await
 }
 
-/// Jobs running now: the last one to finish returns the memory they freed.
 static RUNNING_JOBS: AtomicUsize = AtomicUsize::new(0);
 const IDLE_RELEASE_DELAY: Duration = Duration::from_millis(500);
 
@@ -424,8 +348,6 @@ impl RunningJob {
 impl Drop for RunningJob {
     fn drop(&mut self) {
         if RUNNING_JOBS.fetch_sub(1, Ordering::SeqCst) == 1 {
-            // Once the response is out and no job started meanwhile: never in
-            // a request's path, and not between back-to-back requests.
             tokio::runtime::Handle::current().spawn(async {
                 tokio::time::sleep(IDLE_RELEASE_DELAY).await;
                 if RUNNING_JOBS.load(Ordering::SeqCst) == 0 {
@@ -436,21 +358,12 @@ impl Drop for RunningJob {
     }
 }
 
-/// mimalloc keeps what a thread frees in that thread's heap for reuse, and an
-/// idle thread never gives it back: after a large batch the server would hold
-/// its peak memory while idle. Collect every decompile thread's heap.
 fn release_freed_memory() {
     // SAFETY: mi_collect only frees memory no live allocation uses.
     rayon::broadcast(|_| unsafe { libmimalloc_sys::mi_collect(true) });
     unsafe { libmimalloc_sys::mi_collect(true) };
 }
 
-// ---------------------------------------------------------------------------
-// Batch request parsing
-// ---------------------------------------------------------------------------
-
-/// One parsed batch item: either ready to decompile, or already failed at parse
-/// time (e.g. un-decodable base64) — kept so the result stays index-aligned.
 enum ParsedItem {
     Ready {
         bytecode: Bytes,
@@ -468,11 +381,8 @@ enum ParsedItem {
 
 #[derive(Deserialize)]
 struct JsonBatchRequest<'a> {
-    /// Decode key applied to every script (default [`DEFAULT_KEY`]).
     #[serde(default)]
     key: Option<u8>,
-    /// Optional decompiler flags. Supports `DONT_REUSE_VAR` and
-    /// `STRICT_NO_SYNTHETIC_CONTROL`.
     #[serde(default)]
     flags: Option<String>,
     #[serde(default, alias = "dontReuseVar")]
@@ -483,19 +393,14 @@ struct JsonBatchRequest<'a> {
 
 #[derive(Deserialize)]
 struct JsonBatchItem<'a> {
-    /// Client-chosen correlation token, echoed back verbatim.
     #[serde(default)]
     id: Option<String>,
     #[serde(default, alias = "scriptName")]
     script_name: Option<String>,
-    /// base64-encoded bytecode, borrowed from the body unless it has escapes.
     #[serde(borrow)]
     bytecode: Cow<'a, str>,
 }
 
-/// `{"count":N,"ok_count":K,"results":[...]}`, each result serialized on its
-/// own as the response is built, freeing its source right away instead of
-/// holding every source next to the whole response.
 fn batch_response(results: Vec<BatchResultItem>, ok_count: usize) -> Response {
     let mut parts = Vec::with_capacity(results.len() + 2);
     parts.push(Bytes::from(format!(r#"{{"count":{},"ok_count":{ok_count},"results":["#, results.len())));
@@ -515,7 +420,6 @@ fn batch_response(results: Vec<BatchResultItem>, ok_count: usize) -> Response {
         .expect("a batch response builds")
 }
 
-/// A response body sent part by part, each freed once written.
 struct Parts {
     parts: std::vec::IntoIter<Bytes>,
     remaining: u64,
@@ -547,7 +451,6 @@ impl http_body::Body for Parts {
 
 #[derive(Serialize)]
 struct BatchResultItem {
-    /// Zero-based position in the request — the universal correlation key.
     index: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<String>,
@@ -569,8 +472,6 @@ fn parse_batch_request(headers: &HeaderMap, body: &Bytes) -> Result<Vec<ParsedIt
     }
 }
 
-/// Essence-based, parameter-tolerant `application/json` detection (so
-/// `application/json; charset=utf-8` still routes to the JSON parser).
 fn is_json_content_type(headers: &HeaderMap) -> bool {
     headers
         .get(CONTENT_TYPE)
@@ -602,8 +503,6 @@ fn parse_json_batch(
     let options = header_options.union(body_options);
     let mut out = Vec::with_capacity(req.scripts.len().min(1024));
     for item in req.scripts {
-        // A bad base64 payload is bad *data* for one script, not a malformed
-        // request — defer it as a per-item failure so it can't sink the batch.
         match BASE64_STANDARD.decode(item.bytecode.as_bytes()) {
             Ok(bytecode) => out.push(ParsedItem::Ready {
                 bytecode: bytecode.into(),
@@ -622,13 +521,6 @@ fn parse_json_batch(
     Ok(out)
 }
 
-/// Parse the binary `MDB1` raw-batch framing. Every length is bounds-checked
-/// against the remaining buffer before slicing, so a hostile/truncated body can
-/// never panic or read out of bounds.
-///
-/// Layout (little-endian):
-///   header: `MDB1`(4) | version u8 | key u8 | flags u8 | reserved u8(=0) | count u32
-///   entry × count: name_len u32 | name bytes | code_len u32 | code bytes
 fn parse_mdb1_batch(
     body: &Bytes,
     header_options: DecompileOptions,
@@ -671,8 +563,6 @@ fn parse_mdb1_batch(
         )));
     }
 
-    // `count` is attacker-influenced; use it only as a capped capacity hint, and
-    // verify it against what we actually parse below.
     let mut out = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         let name_len = read_u32(body, &mut pos)
@@ -698,7 +588,6 @@ fn parse_mdb1_batch(
         take(body, &mut pos, code_len)
             .ok_or_else(|| Error::BadRequest("MDB1: truncated (code)".into()))?;
 
-        // A non-UTF-8 or empty name degrades to "no name" (matches the header path).
         let script_name = std::str::from_utf8(name)
             .ok()
             .filter(|s| !s.is_empty())
@@ -712,7 +601,6 @@ fn parse_mdb1_batch(
         });
     }
 
-    // A well-formed body ends exactly after the last declared entry.
     if pos != body.len() {
         return Err(Error::BadRequest(format!(
             "MDB1: {} trailing byte(s) after {count} entries",
@@ -722,14 +610,11 @@ fn parse_mdb1_batch(
     Ok(out)
 }
 
-/// Read a little-endian u32, advancing `pos`. `None` if fewer than 4 bytes remain.
 fn read_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
     let s = take(buf, pos, 4)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-/// Borrow `n` bytes from `buf` at `*pos`, advancing `pos`. `None` (never a panic)
-/// if `n` would run past the end; `checked_add` rules out length overflow.
 fn take<'a>(buf: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
     let end = pos.checked_add(n)?;
     if end > buf.len() {
@@ -740,19 +625,10 @@ fn take<'a>(buf: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
     Some(slice)
 }
 
-// ---------------------------------------------------------------------------
-// Batch decompilation
-// ---------------------------------------------------------------------------
-
-/// Decompile the ready items in parallel (via the library's deterministic,
-/// order-preserving batch path) and weave the already-failed items
-/// back in, producing one index-aligned result per input.
 fn decompile_parsed_batch(items: Vec<ParsedItem>) -> Vec<BatchResultItem> {
     let n = items.len();
     let mut results: Vec<Option<BatchResultItem>> = (0..n).map(|_| None).collect();
 
-    // Owned storage for the ready items, so we can borrow `&[u8]` / `&str` into
-    // `BatchInput` for the library call.
     struct Ready {
         idx: usize,
         bytecode: Bytes,
@@ -796,7 +672,6 @@ fn decompile_parsed_batch(items: Vec<ParsedItem>) -> Vec<BatchResultItem> {
         }
     }
 
-    // Scope `inputs` so its borrow of `ready` ends before we move out of `ready`.
     let outcomes = {
         let options = ready
             .first()
@@ -835,16 +710,9 @@ fn decompile_parsed_batch(items: Vec<ParsedItem>) -> Vec<BatchResultItem> {
         });
     }
 
-    // Every slot was filled (failed at parse, or decompiled above).
     results.into_iter().map(Option::unwrap).collect()
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Run CPU-bound decompile work on tokio's blocking pool so it never stalls an
-/// async worker. A panic in `f` surfaces as a 500.
 async fn run_blocking<F, T>(f: F) -> Result<T, Error>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -858,7 +726,6 @@ where
     })
 }
 
-/// Owned copy of a request header value, if present and valid UTF-8.
 fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -944,7 +811,6 @@ fn parse_bool(raw: &str, field: &str) -> Result<bool, Error> {
     }
 }
 
-/// Parse the optional `x-encode-key` header as a `u8`, defaulting to [`DEFAULT_KEY`].
 fn parse_key_header(headers: &HeaderMap) -> Result<u8, Error> {
     match headers.get("x-encode-key") {
         None => Ok(DEFAULT_KEY),
@@ -962,7 +828,6 @@ mod tests {
     use luau_lifter::{ControlFlowOutputPolicy, STRICT_NO_SYNTHETIC_CONTROL};
     use tower::ServiceExt;
 
-    // v9 compiler layout for `return 7`, with Roblox's opcode decode key.
     pub(super) fn bytecode() -> Vec<u8> {
         let mut bytes = vec![9, 1, 0, 1, 1, 0, 0, 0, 0, 0, 2];
         bytes.extend([4u8.wrapping_mul(227), 0, 7, 0]);
@@ -1137,14 +1002,12 @@ mod admission_tests {
         }
     }
 
-    /// Occupy one job slot the way a running request does: queue place and job.
     async fn hold_job(state: &AppState) -> Admission {
         let place = state.queue_semaphore.clone().try_acquire_owned().expect("no queue place free");
         let job = state.cpu_semaphore.clone().acquire_owned().await.unwrap();
         Admission { _job: job, _place: place }
     }
 
-    /// Resolve once exactly `free` queue places remain, i.e. requests have queued.
     async fn until_free_places(state: &AppState, free: usize) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while state.queue_semaphore.available_permits() != free { tokio::task::yield_now().await; }
@@ -1186,8 +1049,6 @@ mod admission_tests {
                     assert_eq!(state.cpu_semaphore.available_permits(), 0);
                 }
                 tokio::time::advance(Duration::from_secs(2)).await;
-                // Tokio's timer rounds to milliseconds. Bound the join so a
-                // missing/reset deadline cannot pass by auto-advancing virtual time.
                 let timer_slack = Duration::from_millis(2);
                 let response = tokio::time::timeout(timer_slack, response).await
                     .expect("upload deadline was missing or extended by incoming frames")
@@ -1200,7 +1061,6 @@ mod admission_tests {
                 assert_eq!(state.cpu_semaphore.available_permits(), 1);
                 drop(frames);
 
-                // A completed upload on the same route is admitted immediately.
                 tokio::time::resume();
                 let request = axum::http::Request::post(path).header(CONTENT_TYPE, "application/json")
                     .body(Body::from(valid_body(path))).unwrap();
@@ -1344,7 +1204,6 @@ mod admission_tests {
             }
             self.remaining -= 1;
             self.polled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // Invalid input on every route: rejection must not parse/decompile it.
             Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_static(&[b'!'; 1024])))))
         }
     }
@@ -1396,8 +1255,6 @@ mod admission_tests {
             Err(StatusCode::REQUEST_TIMEOUT));
     }
 
-    /// Match real clients: finish sending the upload before reading the response,
-    /// with HTTP/1.1's default keep-alive rather than an in-process Body service.
     fn socket_post(address: std::net::SocketAddr, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
         use std::io::{BufRead, Read, Write};
         let mut socket = std::net::TcpStream::connect(address).unwrap();
@@ -1558,7 +1415,6 @@ mod admission_tests {
             let request = axum::http::Request::post("/work").header("x-id", id.to_string())
                 .body(Body::new(body)).unwrap();
             responses.push(tokio::spawn(router.clone().oneshot(request)));
-            // Wait for each request to queue before sending the next.
             until_free_places(&state, 7 - id).await;
             polls.push(polled);
         }

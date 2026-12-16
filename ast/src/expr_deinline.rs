@@ -1,73 +1,4 @@
-//! Expression-level de-inliner (proposal §7): reverses Luau `-O2` inlining of a
-//! small pure scalar helper whose body was copied into a caller as a
-//! *sub-expression* of a larger condition / RValue — the case the
-//! statement-region [`crate::deinline`] pass cannot see.
-//!
-//! Flagship (`DecompiledTest/Client/ChatTipsClient.luau`):
-//!
-//! ```luau
-//! local function isFiniteNumber(p)
-//!     return if typeof(p) == "number" and (p == p and p > -math.huge) then p < math.huge else false
-//! end
-//!
-//! -- caller, with isFiniteNumber inlined as an expression under `not (...)`:
-//! local v4 = not (if typeof(v2) == "number" and (v2 == v2 and v2 > -math.huge) then v2 < math.huge else false)
-//!     and 240 or math.clamp(math.floor(v2 + 0.5), 5, 86400)
-//! ```
-//!
-//! becomes
-//!
-//! ```luau
-//! local v4 = not isFiniteNumber(v2) and 240 or math.clamp(math.floor(v2 + 0.5), 5, 86400)
-//! ```
-//!
-//! # Where this runs, and why it matters
-//!
-//! This pass MUST run AFTER `reconstruct_conditional_expressions` (so
-//! `IfExpression`/`and`/`or` exist) but BEFORE `normalize_conditions`. The latter
-//! pushes `not` inward by De Morgan: the call-site copy above, sitting under
-//! `not (...)`, would be rewritten into a disjunction
-//! (`typeof(v2) ~= "number" or ... or not (v2 < math.huge)`) while the standalone
-//! helper body collapses to a conjunction — two structurally unrelated trees an
-//! EXACT unifier can never bridge. Run *before* normalization and both the helper
-//! body `E` and the embedded copy are the same freshly-reconstructed tree; the
-//! `not (...)` wrapper is preserved verbatim by the in-place rewrite, and the
-//! later `normalize_conditions` keeps `not isFiniteNumber(v2)` (it cannot De Morgan
-//! a call). See `luau-lifter/src/lib.rs`.
-//!
-//! # Why it is correct (refuse-by-default, like [`crate::deinline`])
-//!
-//! Replacing an in-place sub-expression `S = E[params := args]` with
-//! `helper(args)` is observationally equivalent in Luau when:
-//!
-//!   * **In place** — the call occupies `S`'s exact evaluation slot, so the
-//!     enclosing short-circuit / conditionality (`and`/`or`/`if-expr`) and the
-//!     body's own internal short-circuits + side effects are reproduced
-//!     identically (guaranteed by the exact structural match). Body purity is NOT
-//!     required: `typeof(p)` is a side-effecting call yet is fine, because the
-//!     body's effects happen identically either way.
-//!   * **Single scalar result** — the helper returns exactly one scalar on every
-//!     path (`is_scalar_return_value` on `E`'s root), so `helper(args)` yields one
-//!     value in ANY expression slot, including a multi-value tail position.
 //!   * **Arg hoist-safety** — `helper(args)` evaluates each argument once, eagerly,
-//!     left-to-right, whereas `S` evaluates each parameter occurrence lazily at its
-//!     position. The only semantic delta is therefore arg-evaluation timing/count;
-//!     it vanishes iff every bound argument is **side-effect-free** (so an arg that
-//!     `E` never evaluates on some path, or evaluates several times, is neutral)
-//!     AND **value-stable** (reads no local written inside `S` — provably vacuous
-//!     here, since an eligible `E` is a closure-free RValue with no statement
-//!     writes, but kept as belt-and-suspenders).
-//!
-//! Everything is matched by the same exact unifier the statement pass uses
-//! ([`crate::deinline::unify_rvalue`]): parameters are bind-once holes, callee
-//! locals an injective renaming, and globals/literals(NaN-bit-exact)/operators/
-//! upvalues must match exactly — NO commutativity, associativity, or De-Morgan.
-//!
-//! The additional [`arithmetic`] family accepts named bytecode helpers without
-//! global/string anchors. It constructs an internal return/selection pattern,
-//! admits only parameter/literal arithmetic, checks reference-capture stability,
-//! and uses deterministic search budgets. Its separate output marker identifies
-//! equivalent-call inference; it does not assert unique original call sites.
 
 use std::mem::Discriminant;
 
@@ -85,12 +16,6 @@ use crate::{Block, Call, Function, LValue, LocalRw, RValue, RcLocal, Select, Sta
 
 type FnPtr = *const Mutex<Function>;
 
-/// Legacy expression-family cost gate — readability only. `E` must carry at least
-/// this many "anchors" (globals + string literals + method calls) so a trivial
-/// helper like `double(x) = x * 2` (0 anchors) is never replaced. The flagship
-/// `isFiniteNumber` body sits at exactly 2 (the `typeof` global + the `"number"`
-/// string; `math.huge` folds to a `Number` literal contributing 0), so this floor
-/// must NOT be raised.
 const ANCHOR_FLOOR: usize = 2;
 /// `E` must have at least this many RValue nodes — a second readability floor that
 /// rejects single-operator helpers the anchor gate might admit.
@@ -100,45 +25,22 @@ pub(crate) const NODE_COUNT_FLOOR: usize = 5;
 /// are refused.
 pub(crate) const NET_SAVING_FLOOR: usize = 4;
 
-/// A pure-scalar helper eligible for expression-level de-inlining.
 struct ExprTarget {
-    /// The `local f` the helper is bound to (the call we emit).
     f_local: RcLocal,
-    /// Identity of the helper's `Function`, for the self-match / scope guards.
     func_ptr: FnPtr,
-    /// The canonical body expression `E` (one pure scalar RValue).
     expr: RValue,
-    /// `E`'s parameter binding-holes (bind-once during unification).
     params: FxHashSet<RcLocal>,
-    /// Callee-declared locals (always empty for a single-expression body, kept for
-    /// the [`MatchCtx`] the shared unifier expects).
     locals: FxHashSet<RcLocal>,
-    /// Parameters in declaration order, to reconstruct the argument list.
     param_order: Vec<RcLocal>,
-    /// Additional, bounded proof path for named bytecode arithmetic helpers.
     arithmetic: Option<std::rc::Rc<arithmetic::AttemptBudget>>,
-    /// Parameters the body reads once, before anything a call could change,
-    /// in the order it reads them, in the body's own statement order (`expr`
-    /// may fold `local q = ...`): `evaluation_order::LeadingReads`.
     leading: crate::evaluation_order::LeadingReads,
-    /// Outer locals `expr` reads that a closure assigns: the helper fetches
-    /// one as an upvalue where it stands, a site holding it in a register
-    /// reads it when its operation runs (`x + change()` reads `x` after the
-    /// call), so such a site is refused.
     free_cells: Vec<RcLocal>,
-    /// The locals each function reads as upvalues, which Luau fetches where
-    /// they are read; any other local of a site is a register.
     upvalues: std::rc::Rc<FunctionUpvalues>,
     captures: std::rc::Rc<crate::deinline_safety::CaptureSafety>,
     search: std::rc::Rc<crate::deinline_safety::SearchBudget>,
     protect_definition: bool,
-    /// Below the floors (anchors, size, saving): matched only where line
-    /// info shows the helper's copies, all of them in a function or none
-    /// (plan E1, [`crate::deinline::evidence`]), in the evidence rounds.
     evidence: bool,
-    /// The helper's bytecode prototype, which line evidence names.
     proto: Option<usize>,
-    /// The lines of the helper's own code.
     own_lines: crate::source_lines::SourceLines,
 }
 
@@ -162,7 +64,6 @@ pub fn arithmetic_deinline_early(body: &mut Block) { run(body, true); }
 
 fn run(body: &mut Block, arithmetic_only: bool) {
     let copies = crate::deinline::evidence::current();
-    // A helper line info shows nowhere is [`Walk::absent`] from every function.
     if copies.as_ref().is_some_and(|copies| copies.shows_none()) && !crate::deinline::recorded() {
         return;
     }
@@ -173,25 +74,15 @@ fn run(body: &mut Block, arithmetic_only: bool) {
         targets.retain(|t| t.arithmetic.is_some());
         for target in &mut targets { target.protect_definition = true; }
     }
-    // Luau neither inlines nor imports where a function may get its own
-    // globals, and `debug.info` under another name may see a helper's own
-    // call frame. Every target shares the module's census.
     if targets.first().is_none_or(|target| {
         target.captures.dynamic_environment() || target.captures.call_frames_untracked()
     }) {
         return;
     }
-    // f_local -> its targets' indices (a helper and its evidence twin sit
-    // side by side), so we recognise each helper's declaration during the
-    // scan and only activate it for sites in its lexical scope.
     let mut decl_map: FxHashMap<RcLocal, std::ops::Range<usize>> = FxHashMap::default();
     for (i, t) in targets.iter().enumerate() {
         decl_map.entry(t.f_local.clone()).and_modify(|range| range.end = i + 1).or_insert(i..i + 1);
     }
-    // E-root discriminant -> candidate target indices. An exact unify requires the
-    // candidate node to share `E`'s root variant (the root is always a compound
-    // expression — a bare param/local/literal root is refused by the cost gate),
-    // so this is a sound, false-negative-free prefilter.
     let mut by_root: FxHashMap<Discriminant<RValue>, Vec<usize>> = FxHashMap::default();
     for (i, t) in targets.iter().enumerate() {
         by_root
@@ -232,14 +123,8 @@ fn run(body: &mut Block, arithmetic_only: bool) {
     if walk.loud.as_ref().is_some_and(crate::functions::Marked::is_empty) {
         return;
     }
-    // What each literal captures, so no rewrite changes whether Luau shares
-    // it (`literal_sharing`).
     let _sharing = crate::literal_sharing::enter(body, &[], &Default::default());
     walk_block(&mut body.0, &mut walk, &[], None);
-    // The helpers below the floors, where line info shows their copies
-    // (E1): a probe counts each one's matches in each function, then the
-    // pairs whose counts are its copies there are rebuilt; again while
-    // that rebuilds anything, as a rebuilt copy may hold others.
     if copies.is_none() || !targets.iter().any(|t| t.evidence) {
         return;
     }
@@ -266,13 +151,6 @@ fn run(body: &mut Block, arithmetic_only: bool) {
     }
 }
 
-/// A literal Luau evaluated into a register for an argument of a copy, left
-/// as `local x = "TypeOrder"` right before the statement holding the call
-/// now rebuilt from that copy (`sorter(x, true)`), goes into the call where
-/// `x` is read nowhere else and never written: evaluating a constant there
-/// or before the statement is the same (`sorter("TypeOrder", true)`). Only
-/// for the calls of `binders` the evidence rounds rebuilt; a local with a
-/// source name keeps its declaration.
 fn fold_literal_arguments(stmts: &mut Vec<Statement>, binders: &FxHashSet<RcLocal>) {
     fn fill(value: &mut RValue, local: &RcLocal, literal: &RValue, binders: &FxHashSet<RcLocal>) -> bool {
         if let RValue::Call(call) | RValue::Select(crate::Select::Call(call)) = value
@@ -352,7 +230,6 @@ fn fold_literal_arguments(stmts: &mut Vec<Statement>, binders: &FxHashSet<RcLoca
             }
         {
             stmts.remove(index - 1);
-            // The statement before may hold another argument's literal.
             index = index.saturating_sub(1).max(1);
             continue;
         }
@@ -360,45 +237,26 @@ fn fold_literal_arguments(stmts: &mut Vec<Statement>, binders: &FxHashSet<RcLoca
     }
 }
 
-/// Which targets a walk tries ([`ExprTarget::evidence`]).
 enum Round {
-    /// Every target above the floors, as without line evidence.
     Normal,
-    /// The evidence targets in each function holding copies of their
-    /// helper, their matches counted, nothing rewritten; the others are
-    /// rivals, never rewritten.
     Probe,
-    /// The evidence targets of the pairs of a function and a helper the
-    /// count oracle admitted are rebuilt there; the others are rivals. The
-    /// rebuilt ones are counted (`probed`).
     Admit(FxHashSet<(Option<FnPtr>, RcLocal)>),
 }
 
-/// One walk over the module: its targets and round, and what line evidence
-/// needs counted.
 struct Walk<'a> {
     targets: &'a [ExprTarget],
     by_root: &'a FxHashMap<Discriminant<RValue>, Vec<usize>>,
     decl_map: &'a FxHashMap<RcLocal, std::ops::Range<usize>>,
     round: Round,
     copies: Option<std::rc::Rc<crate::deinline::evidence::Copies>>,
-    /// Each function body's prototype, read where the walk enters it.
     protos: FxHashMap<FnPtr, Option<usize>>,
-    /// Each evidence helper's matches (or rebuilt calls, in an admitting
-    /// round) per function body, with its prototype.
     probed: FxHashMap<(Option<FnPtr>, RcLocal), (usize, Option<usize>, bool)>,
-    /// The calls of each evidence helper already rebuilt per function body.
     rebuilt: FxHashMap<(Option<FnPtr>, RcLocal), usize>,
-    /// The helpers with an evidence twin: in an evidence round the twin
-    /// stands for them.
     twinned: FxHashSet<RcLocal>,
-    /// The functions some target is not [`Walk::absent`] from, with those
-    /// they are created in; `None`: unknown.
     loud: Option<crate::functions::Marked>,
 }
 
 impl Walk<'_> {
-    /// The prototype of `function` (`None`: the chunk's main one).
     fn caller(&self, function: Option<FnPtr>) -> Option<usize> {
         match function {
             None => self.copies.as_ref().map(|copies| copies.main),
@@ -406,7 +264,6 @@ impl Walk<'_> {
         }
     }
 
-    /// The copies of target `t`'s helper in `function`'s code.
     fn copies_in(&self, function: Option<FnPtr>, t: &ExprTarget) -> u32 {
         match (&self.copies, self.caller(function), t.proto) {
             (Some(copies), Some(caller), Some(helper)) => copies.copies(Some(caller), helper),
@@ -414,16 +271,11 @@ impl Walk<'_> {
         }
     }
 
-    /// Whether line info shows none of target `idx`'s helper code in
-    /// `function`: a match there is code written out, not a copy
-    /// (`clampUnit`'s own bounds checks are no copy of `clamp`).
     fn absent(&self, idx: usize, function: Option<FnPtr>) -> bool {
         matches!((&self.copies, self.caller(function), self.targets[idx].proto),
             (Some(copies), Some(caller), Some(helper)) if !copies.present(Some(caller), helper))
     }
 
-    /// How target `idx` takes part at a site in `function`: whether it may
-    /// be rebuilt there, and whether it is tried at all (as a rival).
     fn role(&self, idx: usize, function: Option<FnPtr>) -> (bool, bool) {
         let t = &self.targets[idx];
         if self.absent(idx, function) {
@@ -444,8 +296,6 @@ impl Walk<'_> {
         }
     }
 
-    /// The count oracle ([`crate::deinline::evidence::admitted`]) over the
-    /// probe's counts.
     fn admitted(&self) -> FxHashSet<(Option<FnPtr>, RcLocal)> {
         let Some(copies) = &self.copies else { return FxHashSet::default() };
         let pairs: Vec<_> = self.probed.iter().collect();
@@ -476,13 +326,6 @@ impl Walk<'_> {
     }
 }
 
-// ===================================================================
-// Target collection
-// ===================================================================
-
-/// Structural facts of one helper declaration. Every per-declaration gate is
-/// pure, so all of them run before the module-wide capture and write censuses:
-/// a module without an eligible helper never pays for either census.
 struct HelperCandidate {
     f_local: RcLocal,
     func_ptr: FnPtr,
@@ -492,14 +335,9 @@ struct HelperCandidate {
     own_lines: crate::source_lines::SourceLines,
     arithmetic: bool,
     function: Arc<Mutex<Function>>,
-    /// [`ExprTarget::evidence`].
     evidence: bool,
 }
 
-/// The helper candidates among `declared`. With line info (`copies`), a helper
-/// with copies somewhere that the floors refuse is an evidence candidate,
-/// and one they admit gets an evidence twin besides, for the sites whose
-/// call saves less than the floor asks (E1).
 fn helper_candidates(
     declared: &[(RcLocal, Arc<Mutex<Function>>)],
     arithmetic_only: bool,
@@ -508,13 +346,6 @@ fn helper_candidates(
     let mut candidates = Vec::new();
     declared.iter().for_each(|(l, fa)| {
         let g = fa.lock();
-        // Fixed-arity, no goto/label/comment/close/for-init, NO nested closure
-        // (identity-matching closures is unsound). P5-A: the `g.name.is_none()`
-        // gate is dropped here too — `g.name` is only the bytecode debugname,
-        // never consumed by emission (the call uses `f_local`) or the formatter;
-        // the ANCHOR_FLOOR/NODE_COUNT_FLOOR cost gates below filter trivial
-        // helpers regardless of debugname. Variadic stays refused (unprovable
-        // arity in a multi-value slot).
         if g.is_variadic || body_unsafe(&g.body.0) {
             return;
         }
@@ -542,13 +373,6 @@ fn helper_candidates(
         if arithmetic_only {
             return;
         }
-        // The body must canonicalise to EXACTLY `return <one value>`. `canon` folds
-        // the guard/early-return duality and drops a trailing void return; a body
-        // that still has statement-level branching after that (a multi-leaf
-        // if/else diamond — which `value_leaf_shape` would accept) cannot be a
-        // single embeddable expression, so refuse it. We do NOT fold such a body
-        // ourselves (that would re-derive a slice of the reconstructor and risk
-        // building an `E` that diverges from real call sites).
         if !may_be_one_return(&g.body) {
             return;
         }
@@ -559,13 +383,6 @@ fn helper_candidates(
             [Statement::Return(r)] if r.values.len() == 1 => r.values[0].clone(),
             _ => return,
         };
-        // Root must yield a single value (not Call/MethodCall/VarArg/Select — those
-        // have unprovable arity in a multi-value slot). Nested calls like `typeof`
-        // inside `E` are fine; only the ROOT is constrained. A call root is
-        // the exception where line info shows copies: `return f(x)` hands back
-        // every value of `f(x)`, so `helper(x)` is `f(x)` in any slot, and the
-        // count oracle keeps hand-written `f(x)` out
-        // (`vec(nextNumber(-2, 2), nextNumber(-2, 2), nextNumber(-2, 2))`).
         if !is_scalar_return_value(&expr) {
             let call_root = matches!(
                 expr,
@@ -576,13 +393,9 @@ fn helper_candidates(
             }
             return;
         }
-        // Recursion guard: a body that reads its own binder would emit a call to
-        // itself for one unrolled level. Refuse (sound; rare).
         if expr.any_local_read(&mut |rl| rl == l) {
             return;
         }
-        // Cost gate (specificity + size). Both reject trivial helpers, but
-        // where line info shows copies: then a compound value is enough.
         let mut anchors = 0usize;
         anchors_in_rvalue(&expr, &mut anchors);
         if anchors < ANCHOR_FLOOR || node_count(&expr) < NODE_COUNT_FLOOR {
@@ -601,8 +414,6 @@ fn helper_candidates(
     candidates
 }
 
-/// Whether `canon` may leave `body` a lone `return`. It folds guards and what
-/// their arms declare, and drops nothing else.
 fn may_be_one_return(body: &Block) -> bool {
     let first = body.0.iter().find(|statement| !matches!(statement, Statement::Comment(_) | Statement::Empty(_)));
     matches!(first, Some(Statement::If(_) | Statement::Return(_)))
@@ -619,14 +430,9 @@ fn collect_expr_targets(
     copies: Option<&crate::deinline::evidence::Copies>,
     shown: Option<&FxHashSet<usize>>,
 ) -> Vec<ExprTarget> {
-    // The early phase keeps only arithmetic helpers, so without one its result
-    // is empty. Other helpers still register callees for call provenance, so
-    // that report keeps the complete collection.
     let recording = crate::call_origins::active();
     let mut declared = Vec::new();
     crate::functions::each_declared(body, |binder, function| declared.push((binder.clone(), function.clone())));
-    // Without a helper line info shows somewhere, every one is
-    // [`Walk::absent`] from every function.
     let is_shown = |proto: Option<usize>| shown.is_none_or(|shown| proto.is_some_and(|proto| shown.contains(&proto)));
     if !declared.iter().any(|(_, function)| is_shown(function.lock().bytecode_proto_id))
         || arithmetic_only && !recording && !helper_candidates(&declared, true, None).iter().any(|candidate| is_shown(candidate.prototype))
@@ -644,14 +450,6 @@ fn collect_expr_targets(
     if candidates.is_empty() {
         return Vec::new();
     }
-    // Writes to every local across the whole module, shared with the statement
-    // de-inliner. Refcounts cannot establish whether a helper is reassigned: a
-    // genuine call or an earlier de-inline also raises them. Refuse a binder
-    // with a second write: if
-    // `local f = function...end` is later rebound (`f = otherFn`), emitting `f(args)`
-    // at a site past the rebind would call the wrong function. A binder that is
-    // never rebound is written exactly once (its declaration); any extra write
-    // refuses it.
     let captures = std::rc::Rc::new(crate::deinline_safety::CaptureSafety::new(body));
     if !captures.complete() { return Vec::new(); }
     let upvalues = std::rc::Rc::new(function_upvalues(body));
@@ -660,9 +458,6 @@ fn collect_expr_targets(
     let mut arithmetic_targets = 0usize;
     let mut targets = Vec::new();
     for candidate in candidates {
-        // Refuse a reassigned helper binder (written anywhere beyond its
-        // decl), and one whose expression reads call frames, which runs a
-        // frame deeper inside the helper.
         if !captures.copies_unchanged(candidate.func_ptr as usize)
             || captures.value_reads_frames(&candidate.expr)
         {
@@ -696,32 +491,23 @@ fn collect_expr_targets(
             upvalues: upvalues.clone(),
             captures: captures.clone(),
             search: search.clone(),
-            // Keep competing helper definitions intact in every phase.
-            // Folding one helper into another would erase the ambiguity
-            // that must also block reconstruction in their callers.
             protect_definition: candidate.arithmetic,
             evidence: candidate.evidence,
             proto: candidate.prototype,
             own_lines: candidate.own_lines,
         });
     }
-    // The budgets count the targets above the floors; the evidence ones
-    // have their own, and go as a whole.
     if targets.iter().filter(|t| !t.evidence).count() > 256 { return Vec::new(); }
     if targets.iter().filter(|t| t.evidence).count() > 256
         || targets.iter().filter(|t| t.evidence && t.arithmetic.is_some()).count() > arithmetic::MAX_TARGETS
     {
         targets.retain(|t| !t.evidence);
     }
-    // Never silently truncate the ambiguity set: an omitted helper might also
-    // match. Budget exhaustion disables the entire new family for this module.
     if arithmetic_targets > arithmetic::MAX_TARGETS {
         targets.retain(|t| t.arithmetic.is_none());
     }
     targets
 }
-/// Whether some expression unifies with a candidate not [`Walk::absent`] from
-/// its function, scopes, budgets and the facts of captures aside.
 fn any_unifies(
     body: &Block,
     candidates: &[HelperCandidate],
@@ -745,7 +531,6 @@ fn any_unifies(
             }
         }
     }
-    // The shapes [`try_rewrite_region`] and [`try_rewrite_select`] fold.
     fn regions(stmts: &[Statement], patterns: &[&Pattern]) -> bool {
         let arithmetic = |stmts: &[Statement]| {
             arithmetic::region_under(stmts, None)
@@ -767,7 +552,6 @@ fn any_unifies(
         })
     }
     let patterns: Vec<Pattern> = candidates.iter().enumerate()
-        // An evidence twin is its helper's expression again.
         .filter(|&(index, candidate)| index == 0 || candidates[index - 1].func_ptr != candidate.func_ptr)
         .filter(|(_, candidate)| candidate.arithmetic || !arithmetic_only)
         .map(|(_, candidate)| Pattern { candidate, params: candidate.parameters.iter().cloned().collect() })
@@ -804,7 +588,6 @@ pub(crate) fn chunk_write_counts(body: &Block) -> FxHashMap<RcLocal, usize> {
     counts
 }
 
-/// [`collect_write_counts`] without the closures in `stmts`.
 fn own_write_counts(stmts: &[Statement], out: &mut FxHashMap<RcLocal, usize>) {
     for s in stmts {
         s.visit_local_writes(&mut |local| {
@@ -817,7 +600,6 @@ fn own_write_counts(stmts: &[Statement], out: &mut FxHashMap<RcLocal, usize>) {
         crate::functions::child_blocks(s, &mut |child| own_write_counts(&child.0, out));
     }
 }
-
 
 /// Count writes to each local across `stmts`, recursing into nested statement
 /// blocks AND closure bodies (a rebind could hide in either). Mirrors the write
@@ -859,12 +641,6 @@ pub(crate) fn collect_write_counts(stmts: &[Statement], out: &mut FxHashMap<RcLo
             Statement::Repeat(r) => collect_write_counts(&r.block.lock().0, out),
             _ => {}
         }
-        // Use the de-inliner's statement selector (not `Traverse::rvalues`): for an
-        // `Assign` the latter exposes only `right`, omitting LHS `Index` operands,
-        // whereas `collect_written` — which this mirrors — also visits them. A
-        // closure rebinding the helper hidden in an LHS index operand
-        // (`t[(function() f = g end)()] = x`) must still be counted, so the
-        // reassignment-refusal gate cannot be silently bypassed.
         visit_stmt_rvalues(s, &mut |rv| {
             write_counts_in_closures(rv, out);
             true
@@ -883,19 +659,12 @@ pub(crate) fn write_counts_in_closures(rv: &RValue, out: &mut FxHashMap<RcLocal,
     });
 }
 
-// ===================================================================
-// Traversal: two-phase scope walk mirroring `deinline::deinline_block`
-// ===================================================================
-
 fn walk_block(
     stmts: &mut Vec<Statement>,
     w: &mut Walk,
     outer_active: &[usize],
     current_func: Option<FnPtr>,
 ) {
-    // Phase 1: recurse into nested statement blocks and closure bodies. A child
-    // only sees targets whose declaration lexically precedes it, so `active` grows
-    // as each declaration in THIS block is passed.
     {
         let mut active: Vec<usize> = outer_active.to_vec();
         for s in stmts.iter_mut() {
@@ -950,12 +719,8 @@ fn walk_block(
         }
     }
 
-    // Phase 2: scan this block left to right, matching each statement's own
-    // expressions, activating each target after its declaration.
     let mut active: Vec<usize> = outer_active.to_vec();
     if matches!(w.round, Round::Probe) {
-        // The calls of the evidence helpers tried here already rebuilt in
-        // this block: the count oracle counts them with the matches.
         let binders: FxHashSet<RcLocal> = w
             .targets
             .iter()
@@ -966,13 +731,9 @@ fn walk_block(
             crate::deinline::count_rebuilt_calls(stmts, &binders, current_func, &mut w.rebuilt);
         }
     }
-    // The targets line info allows here, kept with `active`.
     let mut present: Vec<usize> = active.iter().copied().filter(|&idx| !w.absent(idx, current_func)).collect();
     let mut index = 0;
     while index < stmts.len() {
-        // A bounded terminal scalar region has no live continuation. Normalize
-        // its lets/guard returns before comparing with named helper patterns.
-        // (Not in evidence rounds.)
         if matches!(w.round, Round::Normal) {
             if try_rewrite_region(&mut stmts[index..], w.targets, &present, current_func) {
                 stmts.truncate(index + 1);
@@ -982,8 +743,6 @@ fn walk_block(
         }
         let s = &mut stmts[index];
         index += 1;
-        // Skip the per-statement rvalue scan (and its allocation) entirely until a
-        // helper is in scope.
         if !active.is_empty() {
             visit_stmt_rvalues_mut(s, &mut |rv| {
                 try_rewrite(rv, w, &active, current_func);
@@ -997,10 +756,6 @@ fn walk_block(
     }
 }
 
-/// Descend `rv` to find closures, running the full walk on each closure body with
-/// `current_func` set to that closure (so a helper never matches inside its own
-/// body) and the current `active` set (targets in scope at the closure's site are
-/// visible inside it as upvalues).
 fn recurse_into_closures(
     rv: &mut RValue,
     w: &mut Walk,
@@ -1024,9 +779,6 @@ fn recurse_into_closures(
     });
 }
 
-/// If `s` is the declaration `local f = function ... end` of one of our targets,
-/// returns that target's index (scope activation, mirroring
-/// `deinline::target_decl_index`).
 fn target_decl_index(s: &Statement, w: &Walk) -> Option<std::ops::Range<usize>> {
     if let Statement::Assign(a) = s
         && a.prefix
@@ -1042,10 +794,6 @@ fn target_decl_index(s: &Statement, w: &Walk) -> Option<std::ops::Range<usize>> 
     None
 }
 
-// ===================================================================
-// Matching + rewrite (outermost-first)
-// ===================================================================
-
 fn try_rewrite_select(
     stmts: &mut Vec<Statement>, index: usize, targets: &[ExprTarget], active: &[usize],
     current_func: Option<FnPtr>,
@@ -1055,8 +803,6 @@ fn try_rewrite_select(
     if !decl.prefix || decl.parallel || decl.left.len() != 1 { return; }
     let LValue::Local(result) = &decl.left[0] else { return; };
     let result = result.clone();
-    // The result binding is retained, including debug identity. Captured cells
-    // refuse because moving the nil initialization inside a call is observable.
     if !targets[active[0]].captures.uncaptured(&result) { return; }
     let candidate = vec![stmts[index].clone(), stmts[index + 1].clone(), crate::Return::new(vec![result.clone().into()]).into()];
     let Some(value) = arithmetic::region(&candidate, &targets[active[0]].captures) else { return; };
@@ -1064,8 +810,6 @@ fn try_rewrite_select(
     let ordered = crate::reconstruction_search::prioritize(active, current_func.map(|p| p as usize), |i| targets[i].func_ptr as usize);
     for idx in ordered {
         let target = &targets[idx];
-        // Evidence targets wait for the evidence rounds, which never
-        // rewrite statement regions.
         if target.evidence { continue; }
         let Some(safety) = &target.arithmetic else { continue; };
         if !safety.spend_attempt() { return; }
@@ -1077,8 +821,6 @@ fn try_rewrite_select(
     let Some((idx, args)) = pick.take() else { return; };
     let target = &targets[idx];
     let call = Call::new(target.f_local.clone().into(), args).reconstructed(crate::call_origins::Kind::ArithmeticDeinline);
-    // One result, declared the way the lifter declares any `local r = f()`, so
-    // later temp inlining can place it where the value is used.
     let value = RValue::Select(crate::Select::Call(call));
     stmts.splice(index..index + 2, [crate::Assign { node_origin: Default::default(), left: vec![result.into()], right: vec![value], prefix: true, parallel: false, compound: false}.into()]);
 }
@@ -1097,8 +839,6 @@ fn try_rewrite_region(
     let mut pick = Pick::default();
     for &idx in active {
         let target = &targets[idx];
-        // Evidence targets wait for the evidence rounds, which never
-        // rewrite statement regions.
         if target.evidence { continue; }
         let Some(safety) = &target.arithmetic else { continue; };
         if current_func == Some(target.func_ptr) { continue; }
@@ -1124,20 +864,10 @@ fn try_rewrite(
     current_func: Option<FnPtr>,
 ) {
     let targets = w.targets;
-    // No helper is in lexical scope here, so no node in this subtree can match
-    // (`active` is monotone-nondecreasing down the descent, and `try_match` only
-    // considers `active` targets). Prune the whole subtree — this skips the entire
-    // pre-declaration region of every block. Mirrors the statement pass's
-    // `if active.is_empty()` guard in `deinline::try_match_at`.
     if active.is_empty() || current_func.is_some_and(|ptr| targets.iter().any(|t| t.protect_definition && t.func_ptr == ptr)) {
         return;
     }
-    // Outermost-first: try to match the WHOLE node before descending, so the
-    // largest equivalent subtree is collapsed into one call.
     if let Some(cands) = w.by_root.get(&std::mem::discriminant(&*rv)) {
-        // `not f(x)` Luau folded into the comparison `f` returns (`not
-        // isWordChar(c)` as `c:match("[%w_]") == nil`): the comparison turned
-        // over is `f`'s, and `not` of the call gives the copy's boolean.
         let (mut found, mut negated) = (pick_target(rv, cands, w, active, current_func, false), false);
         if matches!(found, Some(None))
             && let Some(turned) = turned_comparison(rv)
@@ -1148,9 +878,6 @@ fn try_rewrite(
         if let Some(found) = found {
             if let Some((idx, args)) = found {
                 let t = &targets[idx];
-                // In an evidence round only an admitted helper is rebuilt;
-                // a match counts (probe), and any other one keeps its node
-                // as the walk without line evidence left it.
                 let (rebuilt, _) = w.role(idx, current_func);
                 if !matches!(w.round, Round::Normal) {
                     if rebuilt {
@@ -1170,7 +897,6 @@ fn try_rewrite(
                 } else {
                     RValue::Call(call)
                 };
-                // The call must leave every literal around it as Luau shares it.
                 if current_func.is_some() {
                     let (mut gone, mut new) = (Vec::new(), Vec::new());
                     crate::literal_sharing::value_locals(rv, &mut gone);
@@ -1180,32 +906,20 @@ fn try_rewrite(
                     }
                 }
                 *rv = call;
-                // Do NOT descend into the freshly-emitted args (idempotence +
-                // largest-match): the call root is never a pattern (scalar-root gate
-                // excludes Call), and the args are already-final caller expressions.
                 return;
             }
         }
     }
-    // No unambiguous match here — descend into children (a smaller subtree, or a
-    // sibling, may still match). Closures yield no children here (handled in the
-    // phase-1 closure recursion), so we never re-enter a closure body.
     rv.visit_rvalues_mut(&mut |child| {
         try_rewrite(child, w, active, current_func);
         true
     });
 }
 
-/// The target standing for `rv` among `cands` and its arguments: `None` where
-/// the search is ambiguous or out of budget, `Some(None)` where none matches.
-/// `comparison`: `rv` is a comparison turned over, which no arithmetic
-/// helper returns.
 fn pick_target(rv: &RValue, cands: &[usize], w: &Walk, active: &[usize], current_func: Option<FnPtr>, comparison: bool) -> Option<Option<(usize, Vec<RValue>)>> {
     let targets = w.targets;
     let mut pick = Pick::default();
     let mut ordered = crate::reconstruction_search::prioritize(cands, current_func.map(|p| p as usize), |i| targets[i].func_ptr as usize);
-    // In an evidence round the targets that may be rebuilt here come
-    // first, and the rivals are tried only where one of them matches.
     let rivals_from = if matches!(w.round, Round::Normal) {
         ordered.len()
     } else {
@@ -1215,17 +929,17 @@ fn pick_target(rv: &RValue, cands: &[usize], w: &Walk, active: &[usize], current
     };
     for (at, &idx) in ordered.iter().enumerate() {
         if at == rivals_from && pick.is_empty() {
-            break; // no target that may be rebuilt here matched
+            break;
         }
         if !active.contains(&idx) {
-            continue; // helper not yet in lexical scope here
+            continue;
         }
         if !w.role(idx, current_func).1 {
-            continue; // not tried in this round
+            continue;
         }
         let t = &targets[idx];
         if current_func == Some(t.func_ptr) || (comparison && t.arithmetic.is_some()) {
-            continue; // never match a helper against its own body
+            continue;
         }
         if !t.search.spend(2048) {
             return None;
@@ -1245,7 +959,6 @@ fn pick_target(rv: &RValue, cands: &[usize], w: &Walk, active: &[usize], current
     Some(pick.take())
 }
 
-/// `a == b` as `a ~= b` and the other way round.
 fn turned_comparison(rv: &RValue) -> Option<RValue> {
     match rv {
         RValue::Binary(binary) if matches!(binary.operation, crate::BinaryOperation::Equal | crate::BinaryOperation::NotEqual) => {
@@ -1297,8 +1010,6 @@ pub(super) fn function_upvalues(body: &Block) -> FunctionUpvalues {
     out
 }
 
-/// Whether `arg`, at a site in `current_func`, is a register local, which an
-/// operation reads only when it runs.
 fn is_register(arg: &RValue, upvalues: &FunctionUpvalues, current_func: Option<FnPtr>) -> bool {
     let RValue::Local(local) = arg else { return false };
     current_func
@@ -1317,8 +1028,6 @@ fn try_match(t: &ExprTarget, rv: &RValue, current_func: Option<FnPtr>) -> Option
     if !matched {
         return None;
     }
-    // Only forward proof of arguments already bound by the structural match;
-    // no inverse guesses or evaluation of mutable library calls.
     for (pattern, literal) in &b.equations {
         let value = crate::deinline::fold::evaluate(pattern, &|param| {
             let RValue::Literal(literal) = b.params.get(param)? else { return None; };
@@ -1326,8 +1035,6 @@ fn try_match(t: &ExprTarget, rv: &RValue, current_func: Option<FnPtr>) -> Option
         }, &fold)?;
         if !value.same(&crate::deinline::fold::Value::of(literal)?) { return None; }
     }
-    // Every parameter must have bound to an argument (an unread parameter cannot be
-    // reconstructed) — refuse otherwise.
     let mut args = Vec::with_capacity(t.param_order.len());
     for p in &t.param_order {
         match b.params.get(p) {
@@ -1336,23 +1043,6 @@ fn try_match(t: &ExprTarget, rv: &RValue, current_func: Option<FnPtr>) -> Option
         }
     }
     // Arg hoist-safety. Turning `S = E[params := args]` back into `helper(args)`
-    // evaluates each argument ONCE, EAGERLY, before the body, whereas `S` evaluates
-    // each parameter occurrence lazily at its position. For the rewrite to be
-    // observationally equivalent each bound argument must be hoist-safe, which means
-    // more than merely side-effect-free:
-    //   * TOTAL — it must not be able to RAISE. A pure-looking `a + b`, `a .. b`,
-    //     `-x` or `#t` is `has_side_effects() == false` (the crate only propagates
-    //     effects from operands) yet can throw a type/metamethod error. If such an
-    //     arg binds to a parameter `E` evaluates only on SOME path (an `IfExpression`
-    //     branch, or the right operand of `and`/`or` — the very shapes this pass
-    //     targets), eager evaluation would raise an error the inlined original never
-    //     raised.
-    //   * IDENTITY-STABLE — a `{}` / `{...}` constructor is effect-free but yields a
-    //     FRESH reference per evaluation, so a parameter used twice (`p == p`) would
-    //     flip from two distinct tables to one shared reference.
-    // Literals and non-reference-captured locals are total, identity-stable
-    // snapshots. A call/metamethod in this expression may mutate a referenced
-    // cell despite there being no syntactic assignment in the expression.
     if t.free_cells.iter().any(|local| {
         t.captures.register_of(local, current_func.map(|function| function as usize))
             && crate::evaluation_order::value_late_operand_conflict(rv, local, &t.captures.may_change(local))
@@ -1362,19 +1052,9 @@ fn try_match(t: &ExprTarget, rv: &RValue, current_func: Option<FnPtr>) -> Option
     let hoist = hoist(&t.expr, &t.param_order, &args, |a| t.captures.stable(a), |arg| {
         is_register(arg, &t.upvalues, current_func)
     }, &t.leading)?;
-    // The complete CaptureSafety census already excludes every reference-
-    // captured local. The arithmetic family's former second census visited
-    // the same statement roots (including indexed LHS) and closure bodies;
-    // revisiting shared bodies only repeated set insertions. Its other allowed
-    // arguments were all literals, a superset of stable() above. Therefore that
-    // additional gate and full-module census cannot reject an argument here.
-    // Cost: the replacement must be a net node saving against the specialised
-    // subtree `S` (rejects `f(bigExpr)` non-shrinks). Computed only on a real match.
     let s_nodes = node_count(rv);
     let args_nodes: usize = args.iter().map(node_count).sum();
     let call_nodes = if t.arithmetic.is_some() { 2 } else { 1 };
-    // Where line evidence admits the helper, the call need only be no
-    // larger than the copy.
     let floor = if t.evidence { 0 } else { NET_SAVING_FLOOR };
     if s_nodes < call_nodes + args_nodes + floor {
         return None;
@@ -1382,17 +1062,9 @@ fn try_match(t: &ExprTarget, rv: &RValue, current_func: Option<FnPtr>) -> Option
     Some((args.into_iter().map(crate::untruncated).collect(), hoist))
 }
 
-/// Why a rebuilt call may evaluate its arguments eagerly, before the helper
-/// body. Ordered: a `Stable` match outranks a `FirstRead` one (see [`Pick`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Hoist {
-    /// Every argument is `stable`: evaluating it early is unobservable.
     Stable,
-    /// Some are not, but their parameters are read exactly once each, in
-    /// parameter order, before anything observable in the body: Luau
-    /// evaluated those arguments into the parameters' registers right before
-    /// the inlined body, so the call keeps the original order
-    /// (`toSCurveSpace(math.abs(x))`, whose body starts with `math.abs(t)`).
     FirstRead,
 }
 
@@ -1403,8 +1075,6 @@ pub(super) fn hoist(
     params: &[RcLocal],
     args: &[RValue],
     stable: impl Fn(&RValue) -> bool,
-    // Whether an argument is a register local of the site's function, read
-    // where its operation runs.
     register: impl Fn(&RValue) -> bool,
     leading: &crate::evaluation_order::LeadingReads,
 ) -> Option<Hoist> {
@@ -1423,9 +1093,6 @@ pub(super) fn leading_reads(
     parameters: &[RcLocal],
     captures: &crate::deinline_safety::CaptureSafety,
 ) -> crate::evaluation_order::LeadingReads {
-    // The helper's parameters and locals are its registers; an outer local
-    // is its upvalue, fetched where it stands. The expression checks the
-    // count of reads itself (`hoist`).
     let mut declared = FxHashSet::default();
     crate::deinline::collect_declared_locals(body, &mut declared);
     let facts = crate::evaluation_order::Body {
@@ -1435,10 +1102,6 @@ pub(super) fn leading_reads(
     crate::evaluation_order::LeadingReads::new(body, parameters, |_| true, &facts)
 }
 
-/// The one helper call to rebuild at a site. A match with stable arguments
-/// outranks a [`Hoist::FirstRead`] one: `multiplyHue(h, s)` over `warp(h + (s -
-/// 0.5) * 1)` when `multiplyHue`'s body is `warp`'s, inlined. Two matches of
-/// the best rank are ambiguous, and nothing is rebuilt.
 #[derive(Default)]
 pub(super) struct Pick {
     best: Option<(usize, Vec<RValue>, Hoist)>,
@@ -1486,9 +1149,6 @@ fn reads_of(value: &RValue, local: &RcLocal) -> usize {
     reads
 }
 
-/// Number of RValue nodes in `rv`. Single post-order recursion via the `Traverse`
-/// child accessor (each node visited once → O(n)); a `Closure` exposes no child
-/// rvalues, so its body is not counted.
 fn node_count(rv: &RValue) -> usize {
     let mut children = 0;
     rv.visit_rvalues(&mut |child| { children += node_count(child); true });
@@ -1538,8 +1198,6 @@ mod tests {
         RValue::Call(Call::new(callee, args))
     }
 
-    /// `typeof(v) == "number" and v > 0` — 2 anchors (typeof Global, "number"
-    /// String), 9 nodes, scalar (Binary) root: a valid expression-deinline target.
     fn num_positive(v: &RValue) -> RValue {
         bin(
             bin(
@@ -1577,7 +1235,6 @@ mod tests {
         })
     }
 
-    /// `local r = <rhs>` (a declaration).
     fn local_decl(r: &RcLocal, rhs: RValue) -> Statement {
         Statement::Assign(Assign {
             node_origin: Default::default(),
@@ -1627,7 +1284,6 @@ mod tests {
             )
         };
         let binders = FxHashSet::from_iter([sorter.clone()]);
-        // `local x = "Order"; t.a = sorter(x, true)` -> `t.a = sorter("Order", true)`.
         let (x, t) = (RcLocal::default(), local("t"));
         let store = |value: RValue| {
             Statement::Assign(Assign::new(
@@ -1639,12 +1295,10 @@ mod tests {
         fold_literal_arguments(&mut block, &binders);
         assert_eq!(block.len(), 1);
         assert_eq!(rhs_of(&block[0]), &rebuilt(string("Order")));
-        // Read again later, or written: the declaration stays.
         let y = RcLocal::default();
         let mut block = vec![local_decl(&y, string("Order")), store(rebuilt(lv(&y))), store(lv(&y))];
         fold_literal_arguments(&mut block, &binders);
         assert_eq!(block.len(), 3);
-        // A call no evidence round rebuilt keeps its argument.
         let z = RcLocal::default();
         let mut block = vec![local_decl(&z, string("Order")), store(rebuilt(lv(&z)))];
         fold_literal_arguments(&mut block, &FxHashSet::default());
@@ -1673,28 +1327,19 @@ mod tests {
         let sum = bin(lv(&t), BinaryOperation::Add, lv(&u));
         let params = [t.clone(), u.clone()];
         assert!(hoist(&sum, &params, &[lv(&x), number(1.0)], plain, register, &leading(&sum, &params, &unchanged)) == Some(Hoist::Stable));
-        // `math.pi * t - x`: import paths and local reads are not observable.
         let first = bin(bin(pi, BinaryOperation::Mul, lv(&t)), BinaryOperation::Sub, lv(&x));
         assert!(hoist_into(first) == Some(Hoist::FirstRead));
-        // A call or an index runs before `t` is read.
         assert!(hoist_into(bin(call(global("g"), vec![]), BinaryOperation::Add, lv(&t))).is_none());
         assert!(hoist_into(bin(field, BinaryOperation::Add, lv(&t))).is_none());
-        // Read twice, or only on one path.
         assert!(hoist_into(bin(lv(&t), BinaryOperation::Add, lv(&t))).is_none());
         assert!(hoist_into(bin(lv(&x), BinaryOperation::And, lv(&t))).is_none());
-        // Several arguments move when their parameters lead in parameter
-        // order, never in another order.
         let both = bin(lv(&t), BinaryOperation::Add, lv(&u));
         let calls = [runs_code(), runs_code()];
         assert!(hoist(&both, &params, &calls, plain, register, &leading(&both, &params, &unchanged)) == Some(Hoist::FirstRead));
         let reversed = [u.clone(), t.clone()];
         assert!(hoist(&both, &reversed, &calls, plain, register, &leading(&both, &reversed, &unchanged)).is_none());
-        // ... nor with something observable between them.
         let between = bin(bin(lv(&t), BinaryOperation::Add, call(global("g"), vec![])), BinaryOperation::Add, lv(&u));
         assert!(hoist(&between, &params, &calls, plain, register, &leading(&between, &params, &unchanged)).is_none());
-        // `x * t` where code may change `x`: Luau reads the register `x` when
-        // `*` runs, after a call standing for `t`, but before a register
-        // local standing for it.
         let changed = |value: &RValue| !matches!(value, RValue::Local(local) if *local == x);
         let product = bin(lv(&x), BinaryOperation::Mul, lv(&t));
         let first = leading(&product, std::slice::from_ref(&t), &changed);
@@ -1740,7 +1385,6 @@ mod tests {
             local_decl(&r, num_positive(&lv(&x))),
         ]);
         expr_deinline(&mut block);
-        // the caller decl's RHS is now `isNumPositive(x)`.
         let caller = block.0.last().unwrap();
         let rv = rhs_of(caller);
         assert!(is_call_to(rv, &f), "expected isNumPositive(x), got {rv:?}");
@@ -1752,8 +1396,6 @@ mod tests {
 
     #[test]
     fn recovers_under_not() {
-        // The flagship shape: `not (E[p:=x])` -> `not f(x)` (the `not` wrapper is
-        // preserved by the in-place rewrite; matching the operand, not the `not`).
         let f = local("isNumPositive");
         let p = local("p");
         let x = local("x");
@@ -1779,8 +1421,6 @@ mod tests {
 
     #[test]
     fn refuses_side_effecting_arg() {
-        // The argument binds to `getX()` (a Call → side-effecting): eager-once
-        // evaluation could reorder/duplicate/drop it, so REFUSE — leave inlined.
         let f = local("isNumPositive");
         let p = local("p");
         let r = local("r");
@@ -1805,8 +1445,6 @@ mod tests {
 
     #[test]
     fn refuses_out_of_scope_use() {
-        // The inlined copy appears BEFORE the helper declaration — emitting a call
-        // would reference an out-of-scope local. Refuse.
         let f = local("isNumPositive");
         let p = local("p");
         let x = local("x");
@@ -1830,7 +1468,6 @@ mod tests {
 
     #[test]
     fn refuses_trivial_helper() {
-        // `p > 0` — 0 anchors, 3 nodes: below the cost floor, never a target.
         let f = local("isPositive");
         let p = local("p");
         let x = local("x");
@@ -1854,13 +1491,10 @@ mod tests {
 
     #[test]
     fn refuses_recursive_helper() {
-        // Body reads its own binder `f` — refuse as a target (would emit a call to
-        // itself for one unrolled level).
         let f = local("rec");
         let p = local("p");
         let x = local("x");
         let r = local("r");
-        // E = `typeof(p) == "number" and rec` (reads f) — contrived but reads f_local.
         let body_e = |v: &RValue, fl: &RcLocal| {
             bin(
                 bin(
@@ -1890,14 +1524,11 @@ mod tests {
 
     #[test]
     fn param_consistency_blocks_divergent_args() {
-        // `p` appears twice in E; the caller has TWO DIFFERENT subexprs at those
-        // positions, so `p` cannot bind consistently — no match.
         let f = local("isNumPositive");
         let p = local("p");
         let x = local("x");
         let y = local("y");
         let r = local("r");
-        // diverged copy: typeof(x) == "number" and y > 0  (x vs y)
         let diverged = bin(
             bin(
                 call(global("typeof"), vec![lv(&x)]),
@@ -1925,8 +1556,6 @@ mod tests {
 
     #[test]
     fn ambiguity_refused() {
-        // Two distinct helpers with structurally-identical bodies both match the
-        // node — refuse it.
         let f1 = local("checkA");
         let f2 = local("checkB");
         let p1 = local("p");
@@ -1980,13 +1609,10 @@ mod tests {
 
     #[test]
     fn refuses_call_rooted_helper() {
-        // Helper body root is a Call (`getThing(p)`): unprovable arity in a
-        // multi-value slot → not a target (is_scalar_return_value root gate).
         let f = local("getThing");
         let p = local("p");
         let x = local("x");
         let r = local("r");
-        // E root = Call, but include nested anchors so only the root gate decides.
         let e = |v: &RValue| {
             call(
                 global("transform"),
@@ -2011,10 +1637,6 @@ mod tests {
 
     #[test]
     fn refuses_throwing_compound_arg() {
-        // Arg binds to `a + b` (a pure Binary → side-effect-free, but can THROW and
-        // is not a bare Local/Literal). `p` sits in a conditionally-evaluated spot
-        // (RHS of `and`), so eager hoisting could raise where the inline didn't.
-        // Must REFUSE.
         let f = local("isNumPositive");
         let p = local("p");
         let a = local("a");
@@ -2039,7 +1661,6 @@ mod tests {
 
     #[test]
     fn accepts_literal_arg() {
-        // A bare Literal arg is total + value-stable → accepted.
         let f = local("isNumPositive");
         let p = local("p");
         let r = local("r");
@@ -2062,8 +1683,6 @@ mod tests {
 
     #[test]
     fn refuses_reassigned_helper() {
-        // `local f = function...end` is later rebound (`f = otherFn`); emitting a
-        // call to `f` at a later site could hit the wrong function. Refuse the target.
         let f = local("isNumPositive");
         let p = local("p");
         let x = local("x");
@@ -2094,7 +1713,6 @@ mod tests {
 
     #[test]
     fn refuses_field_access_arg() {
-        // Arg binds to `obj.field` (an Index → side-effecting per the crate): refuse.
         let f = local("isNumPositive");
         let p = local("p");
         let obj = local("obj");
@@ -2204,7 +1822,6 @@ mod tests {
             local_decl(&b, adjust_copy(lv(&next), number(3.0))),
         ]);
         expr_deinline(&mut block);
-        // No marker statement: the rebuilt calls carry their own attribute.
         assert!(block.0.iter().all(|statement| !matches!(statement, Statement::Comment(_))));
         for (index, argument) in [(1, &x), (3, &next)] {
             let RValue::Call(call) = rhs_of(&block.0[index]) else {

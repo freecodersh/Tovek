@@ -1,10 +1,3 @@
-//! Folded library constants stay exact unless the caller opts in.
-//!
-//! The accompanying source was compiled with Luau c2ec0d4:
-//! `luau-compile --binary -O2 -g0 --fflags=false --vector-lib=vector
-//! --vector-ctor=create library_constants.luau`, which folds `math.pi`,
-//! `math.huge` and the vector constructor into constants.
-
 use luau_lifter::{DecompileOptions, try_decompile_bytecode_with_options};
 
 const BYTECODE: &[u8] = include_bytes!("fixtures/library_constants.luaubc");
