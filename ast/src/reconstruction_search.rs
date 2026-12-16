@@ -7,8 +7,6 @@ use serde::Serialize;
 pub const PC_LIMIT: usize = 200_000;
 pub const REGION_LIMIT: usize = 8192;
 const OWNERS_PER_LINE: usize = 16;
-// Retain only bounded, already-owned payloads. Larger inputs keep the eager
-// lifetime, dropping decoded lines before the AST pipeline as before.
 const DEFERRED_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Default)]
@@ -36,8 +34,6 @@ struct Counters {
     owner_duplicate_skips: u64,
 }
 
-// No per-query telemetry map writes or production counter updates. Keeping
-// counters behind a diagnostic-only allocation also keeps normal Scope small.
 #[derive(Default)]
 struct Statistics(Option<Box<Cell<Counters>>>);
 impl Statistics {
@@ -120,7 +116,6 @@ pub fn enter(lines: Vec<Vec<Option<u32>>>) -> Scope {
         state.truncated = true;
         state.statistics.update(|c| c.budget_refusals = 1);
     } else if lines.len() <= 1 {
-        // Every helper would equal its caller, so no pair or region can exist.
         state.statistics.update(|c| c.single_prototype = u64::from(lines.len() == 1));
     } else if let Some(bytes) = retained_line_bytes(&lines).filter(|&bytes| bytes <= DEFERRED_LINE_BYTES) {
         state.statistics.update(|c| { c.deferred = 1; c.deferred_bytes = bytes as u64; });
@@ -166,7 +161,6 @@ impl State {
     fn build_with_counters<const TRACE: bool>(&mut self, lines: &[Vec<Option<u32>>]) {
         let mut owner_lines = 0u64;
         let mut owner_duplicate_skips = 0u64;
-        // Each line's prototypes, both ascending.
         let mut owners: Vec<(u32, usize)> = Vec::new();
         for (proto, pcs) in lines.iter().enumerate() {
             let mut previous = None;
@@ -184,7 +178,6 @@ impl State {
         owners.sort();
         owners.dedup();
         if TRACE { owner_duplicate_skips += (listed - owners.len()) as u64; }
-        // Each helper's last region, and the caller it is in.
         let mut last = vec![(usize::MAX, 0); lines.len()];
         'callers: for (caller, pcs) in lines.iter().enumerate() {
             let mut known: (Option<u32>, &[(u32, usize)]) = (None, &[]);
@@ -258,14 +251,10 @@ pub(crate) fn prioritize(candidates: &[usize], caller: Option<usize>, function: 
             let state = s.borrow();
             if state.pending_lines.is_none() || candidates.len() < 2
                 || !caller.is_some_and(|c| state.functions.contains_key(&c)) {
-                // Normal ready-state calls keep one borrow and one caller lookup.
                 state.order(candidates, &mut ordered, caller, &function);
                 return;
             }
         }
-        // Release this mutable borrow before invoking the caller's function
-        // callback under the original immutable sort borrow. Nested read-only
-        // queries/report calls keep their previous RefCell behavior.
         {
             let mut state = s.borrow_mut();
             if let Some(lines) = state.pending_lines.take() {

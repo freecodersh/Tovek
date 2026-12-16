@@ -37,7 +37,6 @@ use ast::FxIndexMap as IndexMap;
 
 use lifter::Lifter;
 
-//use cfg_ir::{dot, function::Function, ssa};
 use parking_lot::Mutex;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -74,7 +73,6 @@ macro_rules! ptime {
         let _profile_span = ast::telemetry::Span::new(stringify!($c));
     };
 }
-// ---- END TEMPORARY PROFILING ----
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DecompileOptions {
@@ -99,14 +97,10 @@ pub struct DecompileOptions {
     pub no_deinline: bool,
 }
 
-/// Controls whether the certified CFG dispatcher is an acceptable output
-/// representation when source-shaped structuring cannot prove a graph safe.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ControlFlowOutputPolicy {
-    /// Permit the semantics-preserving state-machine fallback.
     #[default]
     AllowCertifiedDispatcher,
-    /// Fail closed instead of returning synthetic control-flow scaffolding.
     StrictNoSyntheticControl,
 }
 
@@ -173,8 +167,6 @@ impl DecompileOptions {
     }
 }
 
-/// The globals the chunk assigns (SETGLOBAL) and whether it names getfenv or
-/// setfenv: what decides if a library fetch can run script code.
 fn chunk_globals(chunk: &deserializer::chunk::Chunk) -> ast::ChunkGlobals {
     use op_code::OpCode::{LOP_GETGLOBAL, LOP_GETIMPORT, LOP_SETGLOBAL};
     let mut written = FxHashSet::default();
@@ -191,7 +183,6 @@ fn chunk_globals(chunk: &deserializer::chunk::Chunk) -> ast::ChunkGlobals {
                 instruction::Instruction::BC { op_code: op_code @ (LOP_GETGLOBAL | LOP_SETGLOBAL), aux, .. } => {
                     name(aux).map(|global| (op_code == LOP_SETGLOBAL, global))
                 }
-                // The import path's first name is the global.
                 instruction::Instruction::AD { op_code: LOP_GETIMPORT, aux, .. } => {
                     name((aux >> 20) & 1023).map(|global| (false, global))
                 }
@@ -214,8 +205,6 @@ fn chunk_globals(chunk: &deserializer::chunk::Chunk) -> ast::ChunkGlobals {
     }
 }
 
-/// Whether some function's code names getfenv or setfenv, as a global or a
-/// key (`_G.setfenv`): a constant, unlike a local's debug name.
 fn code_names_environment_function(chunk: &deserializer::chunk::Chunk) -> bool {
     chunk.functions.iter().flat_map(|function| &function.constants).any(|constant| match *constant {
         deserializer::constant::Constant::String(index) => index
@@ -226,8 +215,6 @@ fn code_names_environment_function(chunk: &deserializer::chunk::Chunk) -> bool {
     })
 }
 
-/// The import path a FASTCALL at `pc` calls when it falls back: the
-/// GETIMPORT that loads the function its CALL (`skip` past it) calls.
 fn fallback_import(instructions: &[instruction::Instruction], pc: usize, skip: usize) -> Option<u32> {
     use crate::{instruction::Instruction, op_code::OpCode};
     let call = pc + 1 + skip;
@@ -251,8 +238,6 @@ fn fallback_import(instructions: &[instruction::Instruction], pc: usize, skip: u
     import
 }
 
-/// The names an import id (GETIMPORT's AUX) reads, outermost first: the
-/// first `count` of the array.
 fn import_names<'a>(aux: u32, string: &impl Fn(u32) -> Option<&'a [u8]>) -> Option<([&'a [u8]; 3], usize)> {
     let ids = [(aux >> 20) & 1023, (aux >> 10) & 1023, aux & 1023];
     let count = ((aux >> 30) as usize).min(3);
@@ -263,18 +248,13 @@ fn import_names<'a>(aux: u32, string: &impl Fn(u32) -> Option<&'a [u8]>) -> Opti
     Some((names, count))
 }
 
-/// The function a register holds for a generic loop to be prepared over.
 #[derive(Clone, Copy)]
 enum Generator {
     Unknown,
-    /// GETIMPORT: the import word.
     Import(u32),
-    /// GETGLOBAL: the constant naming the global.
     Global(u32),
 }
 
-/// The pcs a jump, a loop or a fast call's skip can land on: where facts
-/// gathered in straight-line code stop holding.
 fn jump_targets(instructions: &[instruction::Instruction]) -> Vec<bool> {
     use crate::{instruction::Instruction, op_code::OpCode::*};
     let mut targets = vec![false; instructions.len()];
@@ -309,10 +289,6 @@ fn jump_targets(instructions: &[instruction::Instruction]) -> Vec<bool> {
     targets
 }
 
-/// Updates `generators` for the registers `instruction` writes. A loaded
-/// import or global survives the CALL in its own register, whose results are
-/// the loop's generator triple (`pairs(t)` calls `pairs`); every other write
-/// forgets what the register held. Writes this cannot bound forget all.
 fn track_generators(generators: &mut [Generator; 256], instruction: &instruction::Instruction) {
     use crate::{instruction::Instruction, op_code::OpCode::*};
     let mut forget = |from: usize, to: usize| {
@@ -323,7 +299,6 @@ fn track_generators(generators: &mut [Generator; 256], instruction: &instruction
     match *instruction {
         Instruction::AD { op_code: LOP_GETIMPORT, a, aux, .. } => generators[usize::from(a)] = Generator::Import(aux),
         Instruction::BC { op_code: LOP_GETGLOBAL, a, aux, .. } => generators[usize::from(a)] = Generator::Global(aux),
-        // Results land in A..A+C-2, all registers from A for a multiple return.
         Instruction::BC { op_code: LOP_CALL, a, c, .. } => {
             let a = usize::from(a);
             forget(a + 1, if c == 0 { 256 } else { a + usize::from(c) - 1 });
@@ -337,8 +312,6 @@ fn track_generators(generators: &mut [Generator; 256], instruction: &instruction
             forget(usize::from(a), usize::from(a) + 3)
         }
         Instruction::AD { op_code: LOP_FORGLOOP, a, .. } => forget(usize::from(a) + 2, 256),
-        // Writes nothing: stores, jumps, returns, captures, fast-call guards
-        // (their results land through the CALL that follows) and markers.
         Instruction::BC {
             op_code:
                 LOP_NOP | LOP_BREAK | LOP_SETGLOBAL | LOP_SETUPVAL | LOP_CLOSEUPVALS | LOP_SETTABLE | LOP_SETTABLEKS
@@ -354,31 +327,20 @@ fn track_generators(generators: &mut [Generator; 256], instruction: &instruction
             ..
         }
         | Instruction::E { .. } => {}
-        // Calls and members whose writes are not bounded here.
         Instruction::BC { op_code: LOP_CALLFB | LOP_NATIVECALL | LOP_NEWCLASSMEMBER, .. }
         | Instruction::AD { op_code: LOP_CMPPROTO, .. } => forget(0, 256),
-        // Every other instruction writes its A register only.
         Instruction::BC { a, .. } | Instruction::AD { a, .. } => forget(usize::from(a), usize::from(a) + 1),
     }
 }
 
-/// Whether import `names` spell the dotted `path`.
 fn names_path(names: &[&[u8]], path: &str) -> bool {
     path.split('.').map(str::as_bytes).eq(names.iter().copied())
 }
 
-/// Import `names` as the dotted path source writes.
 fn dotted(names: &[&[u8]]) -> String {
     names.iter().map(|name| String::from_utf8_lossy(name)).collect::<Vec<_>>().join(".")
 }
 
-/// Libraries whose folded constants compile back unchanged from their library
-/// spelling: the chunk never writes the global and never names getfenv or
-/// setfenv, exactly the conditions under which the compiler folds them.
-/// Per prototype, the upvalue slots its code never reads, writes or passes
-/// on (GETUPVAL, SETUPVAL, CAPTURE UPVAL): captures of a constant whose
-/// every read Luau folded, which only `-O1` and above do
-/// ([`ast::folded_captures`]). Most chunks have none.
 fn folded_capture_slots(chunk: &deserializer::chunk::Chunk) -> ast::folded_captures::FoldedSlots {
     use instruction::Instruction::BC;
     use op_code::OpCode::{LOP_CAPTURE, LOP_GETUPVAL, LOP_SETUPVAL};
@@ -403,14 +365,6 @@ fn folded_capture_slots(chunk: &deserializer::chunk::Chunk) -> ast::folded_captu
     folded
 }
 
-/// Whether some NEWCLOSURE literal of the chunk may print as one Luau
-/// shares, which `fresh_closures` keeps new; most chunks have none, and the
-/// walk is skipped. The chunk must be compiled at `-O1` or above (some
-/// capture folded: `optimized`, or an instruction only `-O1` emits:
-/// [`emitted_from_o1`]), and some NEWCLOSURE must capture nothing by
-/// reference and only values that may print as a constant, a top-level
-/// local or a literal ([`capture_may_print_shared`]). A literal capturing a
-/// parameter or a computed value never prints shared.
 fn may_print_shared_fresh_closures(chunk: &deserializer::chunk::Chunk, optimized: bool) -> bool {
     use instruction::Instruction::AD;
     use op_code::OpCode::{LOP_DUPCLOSURE, LOP_NEWCLOSURE};
@@ -418,7 +372,6 @@ fn may_print_shared_fresh_closures(chunk: &deserializer::chunk::Chunk, optimized
     if !optimized && !functions.iter().any(|function| function.instructions.iter().any(emitted_from_o1)) {
         return false;
     }
-    // The closure instructions making each prototype: (function, pc).
     let mut creators = vec![Vec::new(); functions.len()];
     let mut fresh = Vec::new();
     for (index, function) in functions.iter().enumerate() {
@@ -443,14 +396,6 @@ fn may_print_shared_fresh_closures(chunk: &deserializer::chunk::Chunk, optimized
     })
 }
 
-/// An instruction Luau emits only from `-O1` on (or under `@native` /
-/// `--!native`, which optimize too): a shared closure (DUPCLOSURE), an
-/// import (`canImport`), a builtin call (`analyzeBuiltins`), and the
-/// constant-operand arithmetic and comparisons that need constant analysis.
-/// At `-O0` every constant is loaded into a register first (`LOADK`; even
-/// `LOADN` appears there, as a `for` loop's implicit step). A chunk without
-/// DUPCLOSURE is still `-O1` code when its closures happen to capture
-/// values that are never shared.
 fn emitted_from_o1(instruction: &instruction::Instruction) -> bool {
     use instruction::Instruction::{AD, BC, E};
     use op_code::OpCode::*;
@@ -483,13 +428,6 @@ fn emitted_from_o1(instruction: &instruction::Instruction) -> bool {
     )
 }
 
-/// Whether the `upvalue`th capture of the closure made at `pc` of `function`
-/// may print as a local Luau shares a literal over. By value: in the main
-/// function any register (a top-level local); elsewhere one whose last write
-/// before the closure, in code order, loads a constant, moves a register,
-/// reads an upvalue or makes a closure, or a register no instruction wrote
-/// that is no parameter. Through an upvalue: as some instruction making
-/// `function` captured it. By reference: never (the local is written).
 fn capture_may_print_shared(
     chunk: &deserializer::chunk::Chunk,
     creators: &[Vec<(usize, usize)>],
@@ -512,8 +450,6 @@ fn capture_may_print_shared(
                     BC { op_code, a, .. } | AD { op_code, a, .. } => (op_code, a),
                     _ => continue,
                 };
-                // Instructions whose A operand is the one register they write;
-                // another writer only makes the answer more permissive.
                 let maybe = match op_code {
                     LOP_LOADNIL | LOP_LOADB | LOP_LOADN | LOP_LOADK | LOP_LOADKX | LOP_MOVE | LOP_GETUPVAL
                     | LOP_NEWCLOSURE | LOP_DUPCLOSURE => true,
@@ -541,8 +477,6 @@ fn capture_may_print_shared(
     }
 }
 
-/// Roblox's readonly constructor can spell constants directly. A generic
-/// FASTCALL proves compiler configuration, not an immutable runtime binding.
 fn vector_spelling(globals: &ast::ChunkGlobals, roblox_client: bool) -> ast::materialize_vectors::VectorSpelling {
     use ast::materialize_vectors::VectorSpelling;
     if roblox_client && !globals.dynamic_environment && !globals.unspellable
@@ -557,14 +491,6 @@ fn pristine_libraries(globals: &ast::ChunkGlobals) -> ast::library_constants::Li
     let written = |name: &[u8]| globals.written.contains(name);
     ast::library_constants::Libraries { math: !written(b"math"), vector3: !written(b"Vector3") }
 }
-
-// NOTE: the `#[global_allocator]` (mimalloc by default, dhat under the
-// `dhat-heap` feature) lives in the BINARY crate root (`main.rs`), NOT here. A
-// `#[global_allocator]` in this library would be inherited by every downstream
-// consumer — including `web-server` (which the report wants on the system
-// allocator) and, fatally, the `luau-worker` wasm32 cdylib, whose build cannot
-// compile mimalloc's C source. Keeping the allocator choice in the binaries
-// leaves the library target-agnostic.
 
 /// Install a process-global quiet panic hook exactly once.
 ///
@@ -598,14 +524,8 @@ pub fn configure_thread_pool(threads: usize) -> Result<(), rayon::ThreadPoolBuil
     builder.build_global()
 }
 
-/// The instructions from which a script's functions are decompiled in parallel.
 const PARALLEL_INSTRUCTIONS: usize = 1024;
 
-/// `work` on every index of `sizes`, and its results in index order. The
-/// largest start first: a script is mostly serial code, and one left to the
-/// end of a run keeps every other worker waiting for it. The smallest go with
-/// them, as many as keep the results coming evenly, since the writing of their
-/// outputs is serial too.
 #[doc(hidden)]
 pub fn par_by_size<R: Send>(sizes: &[usize], work: impl Fn(usize) -> R + Sync) -> Vec<R> {
     let mut by_size = (0..sizes.len()).collect::<std::collections::VecDeque<_>>();
@@ -719,9 +639,6 @@ pub struct DecompileArtifact {
     pub upvalue_analysis: Option<upvalue_analysis::ScriptUpvalueAnalysis>,
 }
 
-/// Machine-readable evidence for a decompilation rejection. Keeping this
-/// independent of CFG internals lets batch/web callers publish actionable
-/// per-function diagnostics without changing successful source output.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DecompileDiagnostic {
     pub stage: String,
@@ -730,9 +647,6 @@ pub struct DecompileDiagnostic {
     pub message: String,
 }
 
-/// A decompilation failure with optional per-function evidence. Existing
-/// string-returning APIs render this via `Display`; diagnostic callers can
-/// consume the structured vector directly.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecompileFailure {
     pub message: String,
@@ -752,8 +666,6 @@ impl std::fmt::Display for DecompileFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)?;
         if !self.diagnostics.is_empty() {
-            // Preserve the legacy prefix while appending a parseable JSON
-            // envelope for folder manifests and other machine consumers.
             let json = serde_json::to_string(&self.diagnostics).map_err(|_| std::fmt::Error)?;
             write!(f, " | diagnostics={json}")?;
         }
@@ -803,17 +715,12 @@ fn try_decompile_bytecode_internal(
     options: DecompileOptions,
     emit_upvalue_analysis: bool,
 ) -> Result<DecompileArtifact, DecompileFailure> {
-    // All fallible APIs share the same recovery boundary, including parsing,
-    // lifting and final formatting. Worker builds must use panic=unwind too.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut sharing = Default::default();
         let mut options = options;
         let mut calls = Default::default();
         loop {
             let _calls = ast::set_list::keep_calls_apart(calls);
-            // Returning from an attempt drops its AST, analyses and thread-local
-            // scopes before the next one starts. Recursive retries kept all of
-            // that state alive until the final attempt finished.
             match decompile_bytecode_internal(bytecode, encode_key, script_name, options, emit_upvalue_analysis, sharing)? {
                 DecompileAttempt::Complete(artifact) => return Ok(artifact),
                 DecompileAttempt::Retry(next) => sharing = next,
@@ -830,17 +737,10 @@ fn try_decompile_bytecode_internal(
 enum DecompileAttempt {
     Complete(DecompileArtifact),
     Retry(ast::coalesce_locals::Sharing),
-    /// Locals sharing all the storage they may still need more than Luau
-    /// allows: write branches as `if` expressions, which declare none.
     RetryCompact,
-    /// A list constructor did not become one again: rebuild fewer calls.
     RetryCalls(ast::set_list::Calls),
 }
 
-/// Loaded bytecode can expose an individual function as its entry point.
-/// Luau source chunks receive every argument through ... . Bind a fixed
-/// prefix once. A variadic entry needs a function boundary so that reads of
-/// ... inside it still start after that prefix and preserve trailing nils.
 fn as_module_body(function: ast::Function) -> ast::Block {
     if function.parameters.is_empty() {
         return function.body;
@@ -863,9 +763,6 @@ fn as_module_body(function: ast::Function) -> ast::Block {
     body
 }
 
-/// `sharing`: which locals share storage before the passes that fold them
-/// (see `coalesce_generated_locals_in_function`); freer only when an attempt
-/// leaves a function over Luau's local limit.
 fn decompile_bytecode_internal(
     bytecode: &[u8],
     encode_key: u8,
@@ -874,11 +771,6 @@ fn decompile_bytecode_internal(
     emit_upvalue_analysis: bool,
     sharing: ast::coalesce_locals::Sharing,
 ) -> Result<DecompileAttempt, DecompileFailure> {
-    // Reset the per-thread local-id sequence so this decompilation's `RcLocal`
-    // ids (and thus the FxHash-iteration order that depends on them, and the
-    // generated local names) are independent of any earlier work this thread
-    // did. Without this, parallel `decompile-folder` runs are nondeterministic
-    // even though each file is processed on a single thread. See ast::RcLocal.
     if options.compact_annotations && !(emit_upvalue_analysis && options.emit_binding_provenance) {
         return Err(DecompileFailure::message("compact annotations require an artifact API with binding provenance"));
     }
@@ -911,11 +803,8 @@ fn decompile_bytecode_internal(
             let raw_upvalue_analysis =
                 emit_upvalue_analysis.then(|| upvalue_analysis::RawUpvalueAnalysis::build(&chunk));
             let setup_timer = prof::Timer::new(&prof::SETUP);
-            // Which prototypes Luau inlined somewhere, read off line info.
             let mut inlined_prototypes = vec![false; chunk.functions.len()];
             let mut inlined_lines = Vec::new();
-            // The inlined copies of each helper in each function, read off
-            // line info (`ast::deinline::evidence`): none without it.
             let mut inlined_copies = None;
             let _reconstruction_search = if chunk.functions.len() <= 4096
                 && chunk.functions.iter().map(|p| p.instructions.len()).sum::<usize>() <= ast::reconstruction_search::PC_LIMIT {
@@ -941,17 +830,12 @@ fn decompile_bytecode_internal(
                     ast::reconstruction_search::enter(lines)
                 }
             } else { ast::reconstruction_search::enter_truncated() };
-            // In-place updates print as one variable (`offset += 1`) only in a
-            // function that line info shows holds no inlined copy and that Luau
-            // inlined nowhere: a copy and its helper must keep one shape to
-            // unify. Without line info that is unknown, so nothing changes.
             let mut held_copies = vec![false; chunk.functions.len()];
             for &(caller, _) in inlined_copies.iter().flat_map(|copies| &copies.present) {
                 if let Some(slot) = held_copies.get_mut(caller as usize) { *slot = true; }
             }
             let self_updates: Vec<bool> = match &inlined_copies {
                 Some(_) => (0..chunk.functions.len()).map(|proto| !held_copies[proto] && !inlined_prototypes[proto]).collect(),
-                // A lone prototype has no helper to have inlined.
                 None if chunk.functions.len() == 1 => vec![true],
                 None => vec![false; chunk.functions.len()],
             };
@@ -965,14 +849,9 @@ fn decompile_bytecode_internal(
             }
             let capture_effects = capture_effects::CaptureEffects::build(&chunk);
             let mut globals = ast::ChunkGlobals { inlined_lines, ..chunk_globals(&chunk) };
-            // Too many registers with every local the lines show kept apart.
             if sharing > ast::coalesce_locals::Sharing::Deferred { globals.defined_on.fill(u32::MAX); }
             let globals = std::sync::Arc::new(globals);
             let vector_spelling = vector_spelling(&globals, encode_key == 203);
-            // A global no identifier spells is written `getfenv(1)["name"]`,
-            // which needs the standard `getfenv` reading the environment the
-            // global is read from: code naming getfenv or setfenv may
-            // replace either.
             if globals.unspellable && code_names_environment_function(&chunk) {
                 return Err(DecompileFailure::message(
                     "a global name no identifier spells, in a chunk that names getfenv or setfenv",
@@ -992,9 +871,6 @@ fn decompile_bytecode_internal(
                 root.bytecode_function_id = Some(root_function_id.clone());
             }
             let mut stack = vec![(root_function, chunk.main, root_function_id)];
-            // A function Luau inlined keeps the form of its copies until the
-            // calls are rebuilt; one lifted again as if it were none takes its
-            // place then. Lines of inlined functions are copies only in others.
             let mut twins = Vec::new();
             let twin_globals = std::sync::Arc::new(ast::ChunkGlobals { inlined_lines: Vec::new(), ..(*globals).clone() });
             let mut loaded_constants = ast::closure_identity::LoadedConstants::default();
@@ -1038,9 +914,7 @@ fn decompile_bytecode_internal(
                     std::sync::Arc::make_mut(&mut function.globals).sized_by_stores = false;
                 }
                 function.may_hold_closures = !child_functions.is_empty();
-                // Unknown without line info.
                 function.inlined_elsewhere = inlined_prototypes[func_id] || !lines_known;
-                // One holding copies of others would lose the calls rebuilt in it.
                 let twin = (inlined_prototypes[func_id] && lines_known && child_functions.is_empty() && !held_copies[func_id]).then(|| {
                     let twin = Arc::<Mutex<ast::Function>>::default();
                     {
@@ -1063,13 +937,6 @@ fn decompile_bytecode_internal(
                     twins.push((ast_func.clone(), twin.clone()));
                     lifted.push((twin, function, upvalues));
                 }
-                // The whole-program decompile order determines the monotonic
-                // local-id assignment and thus the generated local names, so it
-                // must be deterministic. `child_functions` is already in bytecode
-                // (PC) order; sort it by the bytecode `func_index` (a STABLE sort,
-                // so PC order breaks any `func_index` ties — the same proto can be
-                // instantiated by several closure sites) for a fully reproducible
-                // order independent of heap addresses.
                 loaded_constants.record_prototype(child_functions.iter().map(|(function, _, _)| &function.0));
                 for (child, func_index, _) in &child_functions {
                     child.0.lock().inlined_by_compiler = inlined_prototypes[*func_index];
@@ -1083,42 +950,16 @@ fn decompile_bytecode_internal(
             }
 
             let main = Arc::clone(&lifted.first().unwrap().0);
-            // Lifting (above) minted ids below the stride. Each function has a
-            // disjoint, stride-spaced id range keyed by its position in the
-            // deterministic lift order, so the ids it mints are independent of
-            // scheduling once the loop is parallelized, and lifting can number a
-            // single block's versions. STRIDE is far above any plausible
-            // per-function local count. The output does NOT depend on the absolute
-            // id values (only on the per-function creation ORDER, which is
-            // thread-independent), so no post-merge renumber is needed.
             drop(deser_timer);
             drop(profile_deser);
             let func_count = lifted.len() as u64;
             assert!(ast::current_local_id() < ID_STRIDE);
             let par_timer = prof::Timer::new(&prof::PAR_LOOP_WALL);
             let profile_parallel = ast::telemetry::Span::new("PAR_LOOP_WALL");
-            // Decompile every function in parallel. Each function is independent
-            // (its only cross-function coupling was the shared monotonic id
-            // counter, now made per-function and scheduling-independent via the
-            // stride-spaced base above). `catch_unwind` + the process-global quiet
-            // panic hook isolate a panicking function without racing; the catch
-            // appends an unlowered marker so the final chunk invariant reports a
-            // failure instead of accepting a comment-only body.
-            // Collect into an index-ordered Vec first so the result is
-            // deterministic regardless of completion order, then build the map.
             use rayon::prelude::*;
             let decompile_one = |(func_idx, (ast_function, function, upvalues_in)): (usize, (Arc<Mutex<ast::Function>>, Function, Vec<ast::RcLocal>))| {
                     use std::{fmt::Write, panic};
 
-                    // LOAD-BEARING for both single and batch determinism: every
-                    // closure that mints an `RcLocal` MUST re-base the thread-local
-                    // id counter here, as its first act, before any `RcLocal::new`.
-                    // The base depends only on `func_idx` (deterministic lift order),
-                    // so a function's ids are independent of the rayon worker that
-                    // runs it and of any sibling work stolen onto that worker —
-                    // including, under `decompile_batch`, functions from a *different*
-                    // script. Do not introduce id minting above this line or move the
-                    // serial tail into a rayon region without an equivalent re-base.
                     ast::set_local_id_base((func_idx as u64 + 1) * ID_STRIDE);
                     let function_id = function.id;
                     let twin = !function.inlined_elsewhere && inlined_prototypes.get(function_id).copied().unwrap_or(false);
@@ -1136,12 +977,6 @@ fn decompile_bytecode_internal(
                         upvalues_in,
                     )));
 
-                    // Panic suppression is handled process-globally by
-                    // install_quiet_panic_hook(). We must NOT swap the global
-                    // panic hook here: under the parallel `decompile-folder`
-                    // driver many threads run this concurrently, and racing
-                    // set_hook/take_hook corrupts the hook. catch_unwind alone
-                    // isolates the per-function panic.
                     let result = panic::catch_unwind(move || {
                         let _function_timer = prof::Timer::new(&prof::F_TOTAL);
                         let (ast_function, function, upvalues_in) = args.take().unwrap();
@@ -1172,10 +1007,6 @@ fn decompile_bytecode_internal(
 
                             let mut message = String::new();
                             writeln!(message, "failed to decompile").unwrap();
-                            // writeln!(message, "function {} panicked at '{}'", function_id, panic_information).unwrap();
-                            // if let Some(backtrace) = BACKTRACE.with(|b| b.borrow_mut().take()) {
-                            //     write!(message, "stack backtrace:\n{}", backtrace).unwrap();
-                            // }
 
                             let mut body = ast_function.lock();
                             body.body.extend(
@@ -1184,13 +1015,6 @@ fn decompile_bytecode_internal(
                                     .split('\n')
                                     .map(|s| ast::Comment::new(s.to_string()).into()),
                             );
-                            // Keep the per-function isolation guarantee, but do
-                            // not turn a panic into a successful comment-only
-                            // function.  The explicit unlowered marker is
-                            // rejected by the chunk-level invariant after all
-                            // functions are joined, so this item is reported as
-                            // a real decompile failure instead of silently
-                            // dropping its code.
                             body.body.extend(unsupported_structuring_sentinel().0);
                             drop(body);
                             (
@@ -1207,14 +1031,9 @@ fn decompile_bytecode_internal(
                         }
                     }
                 };
-            // Handing functions to other workers costs more than a small
-            // script's take.
             let total_instructions: usize = chunk.functions.iter().map(|function| function.instructions.len()).sum();
             let parallel = total_instructions >= PARALLEL_INSTRUCTIONS;
             let decompiled: Vec<_> = if parallel {
-                // Schedule heaviest functions first via a work-stealing atomic cursor so a
-                // large function near the end of `lifted` never becomes a straggler, while
-                // keeping `func_idx` (local-id base) and result order 100% deterministic.
                 use std::sync::atomic::{AtomicUsize, Ordering};
                 let total = lifted.len();
                 let mut indexed: Vec<(usize, _)> = lifted.into_iter().enumerate().collect();
@@ -1255,14 +1074,6 @@ fn decompile_bytecode_internal(
                 upvalues.insert(function, values);
             }
 
-            // The rayon driver thread participated in the pool, so its thread-local
-            // id counter is now left at some function's (scheduling-dependent)
-            // strided range. The single-threaded serial tail below runs on this
-            // thread; pin the counter to a fixed value above every function range
-            // so any local it mints (e.g. `split_reused_loop_local` in name_locals)
-            // gets a deterministic id. Today those are all NAMED locals whose
-            // rendering is id-independent, but this keeps determinism structural
-            // rather than incidental.
             ast::set_local_id_base((func_count + 1) * ID_STRIDE);
 
             let main = ByAddress(main);
@@ -1270,8 +1081,6 @@ fn decompile_bytecode_internal(
             let mut main_function = Arc::try_unwrap(main.0).unwrap().into_inner();
             let mut chunk_orphans = std::mem::take(&mut main_function.orphans);
             let mut body = as_module_body(main_function);
-            // Whether a nested function kept an orphan aside for the
-            // de-inliner, or left a function-name fold to it.
             let (nested_orphans, named_store_folds) = upvalues.keys().fold((false, false), |(orphans, folds), function| {
                 let function = function.0.lock();
                 (orphans || !function.orphans.is_empty(), folds || function.named_store_fold)
@@ -1283,9 +1092,6 @@ fn decompile_bytecode_internal(
                 ptime!(S_LINK_UPVALUES);
                 link_upvalues(&mut body, &mut upvalues);
                 ast::link_upvalues::link_orphans(&mut chunk_orphans, &mut upvalues);
-                // Copies of one shared closure constant its cache makes anew
-                // on every run, then literals whose captured constant Luau
-                // folded, read it again.
                 fresh_copies = loaded_constants.mark_uncached_copies(&body);
                 ast::folded_captures::read_folded_captures(&mut body, &folded_slots, &upvalues);
                 if emit_upvalue_analysis {
@@ -1296,11 +1102,7 @@ fn decompile_bytecode_internal(
                 let inputs = upvalues.remove(&ByAddress(twin.clone()))?;
                 Some((original, twin, inputs))
             }).collect::<Vec<_>>();
-            // Keyed by every function body: kept, it would make each body look
-            // shared to the passes that copy a shared one before changing it.
             drop(upvalues);
-            // Opt-in, read-only stage snapshots for output-quality investigation.
-            // Formatting has no emission observer here and never assigns names.
             static DUMP_STAGES: std::sync::LazyLock<Option<String>> =
                 std::sync::LazyLock::new(|| std::env::var("MEDAL_DUMP_AST_STAGES").ok());
             let dump_stages = &*DUMP_STAGES;
@@ -1313,16 +1115,8 @@ fn decompile_bytecode_internal(
                 }
             };
             dump_stage("linked", &body);
-            // The passes below reach every function through this list, made
-            // anew where one adds functions and dropped where one counts owners.
             let functions = ast::functions::Chunk::of(&body);
-            // `r = c and x or d and y or r` from the jumps Luau compiles it
-            // to, before the de-inliners compare helpers with their copies.
             ast::conditional_expressions::fold_value_chains(&mut body);
-            // Reverse continuation cloning introduced while structuring inlined
-            // early returns.  This is the structured cross-jumping half of P1:
-            // exact common tails are shared before the statement de-inliner tries
-            // to recover helper calls from the now-compact regions.
             if ast::env_flag!("MEDAL_DUMP_PRE_DEINLINE") {
                 eprintln!(
                     "---- PRE-DEINLINE {} ----
@@ -1331,7 +1125,6 @@ fn decompile_bytecode_internal(
                     script_name.unwrap_or("?")
                 );
             }
-            // Whether cross-jumping the tree as it stands changes nothing.
             let mut settled;
             {
                 let _t = crate::prof::Timer::new(&crate::prof::S_FACTOR_INITIAL);
@@ -1350,7 +1143,6 @@ fn decompile_bytecode_internal(
                 if !options.no_deinline && ast::set_list::rebuilt_calls() != ast::set_list::Calls::Inlined {
                     let _t = crate::prof::Timer::new(&crate::prof::S_DEINLINE);
                     let span = ast::telemetry::Span::ast("S_DEINLINE", &body, true);
-                    // A literal kept aside back in the tree is scanned again.
                     loop {
                         let run = ast::deinline::deinline_orphans_in_with_literal_numbers(&mut body, &mut chunk_orphans,
                             nested_orphans, !options.assume_standard_libraries);
@@ -1361,14 +1153,9 @@ fn decompile_bytecode_internal(
                     }
                     span.finish_ast(&body, true);
                 }
-                // Replacing an inlined region by a call can make formerly
-                // different branch tails identical. Cross-jump those fresh
-                // tails, then let de-inline consume any newly exposed site.
                 let changed = {
                     let _t = crate::prof::Timer::new(&crate::prof::S_FACTOR_FIXEDPOINT);
                     let span = ast::telemetry::Span::ast("S_FACTOR_FIXEDPOINT", &body, true);
-                    // The fixed-point check is part of each iteration. Keep
-                    // skipped walks distinct from a walk that changed nothing.
                     let changed = if settled && !rewritten {
                         ast::telemetry::count("skipped_settled", 1);
                         false
@@ -1386,9 +1173,6 @@ fn decompile_bytecode_internal(
                 ast::functions::refresh(&body);
             }
             {
-                // The function-name folds the SSA inliner left for the
-                // de-inliner: `M.F = F` -> `function M.F` where no call of
-                // `F` was rebuilt.
                 let _span = ast::telemetry::Span::new("S_FOLD_FUNCTION_NAMES");
                 if named_store_folds {
                     ast::fold_function_names::fold_function_names(&mut body);
@@ -1398,9 +1182,6 @@ fn decompile_bytecode_internal(
             dump_stage("statement_deinline", &body);
             if ast::link_upvalues::take_twins(&body, twins) { ast::functions::refresh(&body); }
             ast::conditional_expressions::fold_boolean_operands(&mut body);
-            // Tier-B fallback for terminal continuations that cannot be hoisted
-            // through every structured branch. It has its own bounded fixed point;
-            // running de-inline again was measured byte-identical on the corpus.
             if !options.no_synth_helpers {
                 ptime!(S_SYNTH_HELPERS);
                 if ast::synthesize_terminal_helpers::synthesize_terminal_helpers(&mut body) > 0 {
@@ -1413,16 +1194,6 @@ fn decompile_bytecode_internal(
                 ast::cleanup_returns::cleanup_redundant_returns(&mut body);
                 ast::flatten_guards::flatten_terminal_tail_guards(&mut body);
             }
-            // Restore the per-iteration snapshot of a by-value (`Upvalue::Copy`)
-            // capture that out-of-SSA coalescing merged onto a mutated (loop)
-            // variable (C6). Runs before `name_locals` so the `local snap = L` it
-            // mints gets named, and before `inline_temps`/`copy_cleanup` (which then
-            // protect it as a captured local).
-            //
-            // First, inlined copies of one shared closure constant that
-            // de-inline left behind become one binding wherever their identity
-            // can be compared (`closure_identity`). The closures recorded while
-            // lifting tell when no copies exist, which skips the walk.
             {
                 ptime!(S_MATERIALIZE);
                 loaded_constants.share(&mut body);
@@ -1444,7 +1215,6 @@ fn decompile_bytecode_internal(
                 ptime!(S_REROLL_ARITHMETIC);
                 ast::functions::unowned(&mut body, |body| { ast::reroll_arithmetic::reroll_arithmetic(body); });
             }
-            // `x, y = f()` before naming sees the call's results land in `x, y`.
             ast::fold_tuple_copies::fold_tuple_copies(&mut body);
             let functions = functions.owning_no_locals();
             let legacy_naming = {
@@ -1461,27 +1231,17 @@ fn decompile_bytecode_internal(
                 )
             };
             dump_stage("named", &body);
-            // §2.8: recover OOP colon-method definitions. Runs after name_locals
-            // (so first params are named `p`/`pN`) and before inline_temps (whose
-            // receiver-deref shapes — `p:sibling()`, `p._field`, `p.field = ..` —
-            // this pass keys on must still be present). Renames a genuine
-            // receiver param[0] to `self`; the formatter then emits colon-form.
             {
                 ptime!(S_RECOVER_METHODS);
                 ast::recover_methods::recover_methods(&mut body);
             }
             let functions = functions.unwrap_or_else(|| ast::functions::Chunk::of(&body));
-            // `local v = a; if v then v = f(x) end`, left by a call rebuilt in
-            // the branch, as `local v = a and f(x)` before temps fold.
             ast::conditional_expressions::fold_self_guards(&mut body);
             {
                 ptime!(S_INLINE_TEMPS_1);
                 ast::inline_temps::inline_single_use_temps(&mut body);
             }
             dump_stage("inline_temps", &body);
-            // V2 keeps branch assignments/returns as statements. Select/phi
-            // binding analysis happens before SSA destruction; emission does
-            // not need to fold those regions into IfExpression initializers.
             {
                 ptime!(S_COND_EXPRS);
                 if options.compact_style {
@@ -1490,83 +1250,42 @@ fn decompile_bytecode_internal(
                     ast::conditional_expressions::reconstruct_short_circuit_expressions(&mut body);
                 }
             }
-            // Expression helpers whose sites are already whole: rebuilt here,
-            // the copies Luau made of their arguments fold into the call below
-            // like any other argument temp. The later run takes the rest.
             if !options.no_deinline {
                 ptime!(S_EXPR_DEINLINE);
                 ast::expr_deinline::expr_deinline(&mut body);
             }
-            // Rebuild declarative table trees from the leaves upward. Inlining a
-            // child table can make a parent's formerly-separated field writes
-            // contiguous, so the two monotone passes share capture facts and a
-            // fixed point.
             {
                 ptime!(S_REBUILD_TABLES);
                 ast::inline_temps::rebuild_ui_expression_trees(&mut body);
             }
             dump_stage("ui_rebuild", &body);
-            // Calls make property-assignment receivers hard to scan and can
-            // already exist before the UI inliner. Restore the single-value
-            // receiver temp after all UI-tree collapsing is complete.
             {
                 ptime!(S_MATERIALIZE_CALL_RECEIVERS);
                 ast::materialize_call_receivers::materialize_call_assignment_receivers(&mut body);
             }
-            // Redundant local-copy cleanup (proposal §2.9 A): delete junk
-            // `local dst = src` aliases and substitute `src` for `dst`. Runs
-            // AFTER the second inline_temps (the copies are only stabilized once
-            // all single-use temps + table rebuild are done) and BEFORE
-            // expr_deinline (which neither creates nor consumes this idiom). With
-            // pass (B) below it reproduces the source `lastStats.floors += 1`.
             {
                 ptime!(S_COPY_CLEANUP);
                 ast::copy_cleanup::copy_cleanup(&mut body);
             }
             dump_stage("copy_cleanup", &body);
-            // Eliminate redundant `x = nil` stores left by SSA phi-node
-            // materialization (a predeclared `local x` then explicit `x = nil` on
-            // every path it stays nil). A forward "definitely-nil" dataflow deletes
-            // a `x = nil` only when x is provably already nil there. Runs after
-            // the write-count-gated `inline_single_use_temps`/`copy_cleanup`
-            // (whose decisions a write-count change here must not perturb). BEFORE
-            // `recover_guard_continue` (which must stay last).
             {
                 ptime!(S_ELIMINATE_NIL);
                 ast::eliminate_nil::eliminate_redundant_nil(&mut body);
             }
-            // Expression-level de-inline (proposal §7): recover small pure scalar
-            // helpers that `-O2` inlined as a sub-expression of a caller's
-            // condition/RValue. Runs before normalize_conditions: the
-            // latter De-Morgans a `not (helper-body)` call-site copy into a
-            // disjunction that no longer matches the conjunctive helper body. Run
-            // here while both sides retain their reconstructed expression trees; the
-            // emitted `not helperName(args)` is then preserved by normalize.
             if !options.no_deinline {
                 ptime!(S_EXPR_DEINLINE);
                 ast::expr_deinline::expr_deinline(&mut body);
             }
             dump_stage("expression_deinline", &body);
-            // Balance only after expression de-inline has had the original
-            // scalar tree available for helper matching. Expanding a long
-            // conditional before this point would hide recoverable helpers such
-            // as `getEffectKind` behind fresh statement-level control flow.
             {
                 ptime!(S_REBALANCE_EXPRS);
                 ast::rebalance_expressions::rebalance_expressions(&mut body);
             }
-            // P5: low-risk final cleanup. This may fold literal boolean branches,
-            // so it runs before the final condition normalization/guard passes.
             {
                 ptime!(S_CLEANUP_FINAL);
                 ast::cleanup_final::cleanup_final(&mut body, script_name);
             }
             dump_stage("cleanup_final", &body);
-            // Normalize boolean/condition shapes (proposal §10): collapse
-            // reconstructed `if c then a else b` ternaries into and/or/not and
-            // De-Morgan `not (...)` conditions. NaN-safe by default (relational
-            // complements require proof for both operands) and never calls the
-            // generic reducer, so it is safe before recover_guard_continue.
             {
                 ptime!(S_NORMALIZE_CONDS);
                 ast::terminal_returns::reconstruct_terminal_returns(&mut body);
@@ -1578,18 +1297,10 @@ fn decompile_bytecode_internal(
                     options.assume_no_nan,
                 );
             }
-            // MUST remain the last pass that reduces/complements conditions.
-            // Later select lowering only wraps values in literal `not`; the
-            // manufactured `not (a < b)` would be turned into the NaN-unsafe
-            // `a >= b` if any later pass reduced it.
             {
                 ptime!(S_GUARD_CONTINUE);
                 ast::recover_guard_continue::recover_guard_continue(&mut body);
             }
-            // Late conditional/guard reconstruction can expose an already-dead
-            // suffix after `return` (and Luau requires return to be last in its
-            // block). This cleanup only truncates unreachable statements and
-            // removes redundant function-tail void returns; it never rewrites a
             // condition, so the NaN-safety invariant above remains intact.
             {
                 ptime!(S_CLEANUP_RETURNS);
@@ -1598,17 +1309,8 @@ fn decompile_bytecode_internal(
                 ast::flatten_guards::flatten_terminal_tail_guards(&mut body);
             }
             dump_stage("final_guards", &body);
-            // Presentation-only control flow runs after every helper matcher.
-            // It keeps lexical declarations scoped and never complements a
-            // comparison or moves a continue across a loop condition.
             ast::cleanup_control_flow::cleanup_control_flow(&mut body);
             dump_stage("final_control_flow", &body);
-            // Luau has no `goto` or labels.  The structurer uses them only as an
-            // internal edge representation, so allowing either AST node to reach
-            // formatting would produce source that Luau cannot parse.  Keep this
-            // as a hard chunk-level invariant (including every nested closure): a
-            // future unsupported CFG shape must be reported as a decompile error,
-            // never silently returned as invalid Luau.
             let residual = ast::functions::any(&body, |body| body.any_statement(&mut |statement| matches!(statement,
                 ast::Statement::Goto(_) | ast::Statement::Label(_) | ast::Statement::NumForInit(_) | ast::Statement::NumForNext(_)
                 | ast::Statement::GenericForInit(_) | ast::Statement::GenericForNext(_))));
@@ -1629,14 +1331,8 @@ fn decompile_bytecode_internal(
                     diagnostics: function_diagnostics,
                 });
             }
-            // The final naming graph must not keep RcLocal references alive
-            // during earlier cleanup (some passes inspect reference counts).
-            // Import cleanup must precede the committed local introductions below.
             ast::fold_import_callees::fold_import_callees(&mut body);
             let mut local_producers = Vec::new();
-            // Lower remaining scalar selects at their evaluation point. Only
-            // literal `not` break guards are introduced; comparisons are never
-            // complemented. No expression cleanup may erase these snapshots.
             let conditional_lowering = if chunk.version == 9 && !options.compact_style {
                 ptime!(S_LOWER_SELECTS);
                 let report = ast::lower_conditionals::lower_existing_conditionals(&mut body);
@@ -1654,8 +1350,6 @@ fn decompile_bytecode_internal(
                 emit_upvalue_analysis.then(|| serde_json::to_value(report).expect("finite select report"))
             } else { None };
             let late_timer = prof::Timer::new(&prof::S_LATE);
-            // Actual calls must survive folding; the constructor spellings of
-            // bytecode constants below deliberately remain foldable.
             let input_fastcalls = chunk.functions.iter().any(|function| function.instructions.iter().any(|instruction|
                 matches!(instruction, instruction::Instruction::BC { op_code: op_code::OpCode::LOP_FASTCALL
                     | op_code::OpCode::LOP_FASTCALL1 | op_code::OpCode::LOP_FASTCALL2
@@ -1665,9 +1359,6 @@ fn decompile_bytecode_internal(
             if let Some(census) = &census {
                 ast::preserve_builtin_calls::preserve_builtin_calls(&mut body, census);
             }
-            // Repeating decimals as the fractions the compiler folded. Every
-            // pass before this one sees the raw literals, as the de-inliner's
-            // constant-folded argument recovery (E2) will need.
             {
                 let _span = ast::telemetry::Span::new("S_SPELL_CONSTANTS");
                 let numbers = chunk.functions.iter().flat_map(|function| &function.constants).filter_map(|constant| match constant {
@@ -1702,8 +1393,6 @@ fn decompile_bytecode_internal(
                 census = None;
                 ast::compact_conditionals::compact_conditionals(&mut body);
             }
-            // A closure the bytecode makes anew stays new where the output
-            // would share it (`fresh_closures`).
             if fresh_copies > 0 || may_print_shared_fresh_closures(&chunk, !folded_slots.is_empty()) {
                 let _span = ast::telemetry::Span::new("S_FRESH_CLOSURES");
                 census = None;
@@ -1712,8 +1401,6 @@ fn decompile_bytecode_internal(
             ast::compound_bases::fold_compound_bases(&mut body);
             let one_result = options.assume_standard_libraries || !builtins::spreads_one_result(&chunk);
             ast::untruncate_arguments::untruncate_arguments(&mut body, one_result, census.as_ref());
-            // Preserve unfinished array stores and the original hash allocation.
-            // An AUX word reading as an allocation only costs the walk.
             let mut table_open_list_snapshots = None;
             if chunk.functions.iter().any(|function| function.instructions.iter().any(|instruction| {
                 matches!(instruction, instruction::Instruction::BC { op_code: op_code::OpCode::LOP_SETLIST | op_code::OpCode::LOP_NEWTABLE, .. })
@@ -1751,9 +1438,6 @@ fn decompile_bytecode_internal(
                 }
             }
             drop(late_timer);
-            // Source `do` blocks the output flattened go back where a function
-            // has more locals at once than Luau allows, before the final names
-            // see their scopes.
             if ast::coalesce_locals::declared_locals_exceed_limit(&body) {
                 ast::coalesce_locals::recoalesce_over_limit_functions(&mut body, sharing);
                 if ast::coalesce_locals::declared_locals_exceed_limit(&body) {
@@ -1769,18 +1453,10 @@ fn decompile_bytecode_internal(
                     ..Default::default()
                 })
             };
-            // Width uses final names; this pass preserves captured writes and
-            // introduces no bindings after the naming graph has been dropped.
             if !options.compact_style {
                 let _span = ast::telemetry::Span::new("S_READABLE_CONDITIONALS");
                 ast::compact_conditionals::readable_conditionals(&mut body);
             }
-            // Temporaries left apart for the folding passes may, where some
-            // did not fold, push a huge function past the local or register
-            // limit, as may source locals of `do` blocks the output flattens:
-            // decompile again sharing more storage up front, and last with
-            // branches written as `if` expressions. A source Luau refuses is
-            // no output.
             let over_limit = if ast::coalesce_locals::declared_locals_exceed_limit(&body) {
                 Some("more locals at once than Luau allows (200)")
             } else if ast::register_pressure::registers_exceed_limit(&body) {
@@ -1801,12 +1477,9 @@ fn decompile_bytecode_internal(
                     "the output needs {limit}, even with locals sharing storage"
                 )));
             }
-            // `--!native` compiled the module natively; the hot comment leads
-            // the source. A function's `@native` travels on its own node.
             if chunk.functions[chunk.main].flags & deserializer::function::LPF_NATIVE_MODULE != 0 {
                 body.0.insert(0, ast::Comment::hot("native").into());
             }
-            // No expression/condition mutation is permitted after this point.
             {
                 let _span = ast::telemetry::Span::new("S_RETURN_TYPES");
                 ast::return_types::annotate(&mut body);
@@ -1834,8 +1507,6 @@ fn decompile_bytecode_internal(
                     &out,
                     &source_occurrences,
                 );
-                // The name audits are detailed reports, as binding provenance
-                // is: a sidecar holds the upvalue facts a tool asks for.
                 if options.emit_binding_provenance {
                     analysis.source_recovery = Some(source_recovery::audit(&chunk, &mut body, &analysis.functions));
                     analysis.name_inference = Some(source_recovery::naming_report(name_inference, legacy_naming));
@@ -1857,9 +1528,6 @@ fn decompile_bytecode_internal(
     }
 }
 
-/// A script Roblox could not compile is stored as a zero version byte and the
-/// compiler's message, which is not Luau. Written as comments, one per line:
-/// a lone `\r` ends a Luau comment as `\n` does, so both split lines.
 fn compile_error_source(message: &str) -> String {
     let message = message.replace("\r\n", "\n");
     let message = message.trim_end_matches(['\n', '\r']);
@@ -1874,12 +1542,6 @@ fn compile_error_source(message: &str) -> String {
     source
 }
 
-/// Rejects, before lifting, what no source spells, instead of printing
-/// another program: CMPPROTO, a NAMECALL method no identifier names, a NaN
-/// constant with a payload neither `0 / 0` nor `-(0 / 0)` makes, a FASTCALL
-/// whose fallback call names another function than its builtin, a loop
-/// prepared for `next` or `ipairs` over another generator. Only the first
-/// comes from a compiler; the others from patched bytecode.
 fn validate_source_spellings(chunk: &deserializer::chunk::Chunk) -> Result<(), String> {
     use crate::{instruction::Instruction, op_code::OpCode};
     use deserializer::constant::Constant;
@@ -1890,8 +1552,6 @@ fn validate_source_spellings(chunk: &deserializer::chunk::Chunk) -> Result<(), S
             Some(Constant::String(index)) => index.checked_sub(1).and_then(|index| chunk.string_table.get(index)).copied(),
             _ => None,
         };
-        // The function each register was last loaded with in straight-line
-        // code: the generator a generic loop is prepared over.
         let mut generators = [Generator::Unknown; 256];
         let prepares = function.instructions.iter().any(|instruction| matches!(instruction,
             Instruction::AD { op_code: OpCode::LOP_FORGPREP_NEXT | OpCode::LOP_FORGPREP_INEXT, .. }));
@@ -1907,17 +1567,11 @@ fn validate_source_spellings(chunk: &deserializer::chunk::Chunk) -> Result<(), S
                 generators = [Generator::Unknown; 256];
             }
             match *instruction {
-                // With the standard environment a loop prepared for `next` or
-                // `ipairs` iterates the table itself, whatever the generator;
-                // otherwise it calls the generator. Source names one function
-                // for both.
                 Instruction::AD { op_code: op_code @ (OpCode::LOP_FORGPREP_NEXT | OpCode::LOP_FORGPREP_INEXT), a, .. } => {
                     let paths: &[&str] =
                         if op_code == OpCode::LOP_FORGPREP_NEXT { &["next", "pairs"] } else { &["ipairs"] };
                     let names = match generators[usize::from(a)] {
                         Generator::Import(aux) => import_names(aux, &string),
-                        // Past constant 1023 an import cannot encode its name,
-                        // so the compiler loads the builtin as a global.
                         Generator::Global(constant) => string(constant).map(|name| ([name, &[][..], &[][..]], 1)),
                         Generator::Unknown => None,
                     };
@@ -1931,16 +1585,9 @@ fn validate_source_spellings(chunk: &deserializer::chunk::Chunk) -> Result<(), S
                         ));
                     }
                 }
-                // Runtime prototype identity cannot be reconstructed as a
-                // truthiness test. Reject before lifting, even in permissive
-                // mode, instead of silently changing which branch executes.
                 Instruction::AD { op_code: OpCode::LOP_CMPPROTO, .. } => return Err(format!(
                     "unsupported runtime opcode CMPPROTO at prototype {prototype}, pc {pc}: runtime prototype identity has no faithful source predicate"
                 )),
-                // `object:name(...)` is the only syntax for NAMECALL; no other
-                // call keeps its dispatch (a userdata's `__namecall`), its one
-                // read of the object, or its frame. NAMECALLUDATA keeps a
-                // userdata atom in the high half of its key.
                 Instruction::BC { op_code: op_code @ (OpCode::LOP_NAMECALL | OpCode::LOP_NAMECALLUDATA), aux, .. } => {
                     let key = if op_code == OpCode::LOP_NAMECALLUDATA { aux & 0xFFFF } else { aux };
                     if !string(key).is_some_and(|name| std::str::from_utf8(name).is_ok_and(ast::valid_source_name)) {
@@ -1949,9 +1596,6 @@ fn validate_source_spellings(chunk: &deserializer::chunk::Chunk) -> Result<(), S
                         ));
                     }
                 }
-                // With the standard environment a FASTCALL runs the builtin of
-                // its id, otherwise the call after it: source names one function
-                // for both, the builtin's.
                 Instruction::BC {
                     op_code:
                         op_code @ (OpCode::LOP_FASTCALL
@@ -1969,8 +1613,6 @@ fn validate_source_spellings(chunk: &deserializer::chunk::Chunk) -> Result<(), S
                     } else {
                         builtins::builtin_paths(a)
                     };
-                    // A builtin named by compile options (the vector constructor)
-                    // still needs a name source spells.
                     if let Some((names, count)) = fallback_import(&function.instructions, pc, usize::from(c))
                         .and_then(|aux| import_names(aux, &string))
                         && let names = &names[..count]
@@ -2013,9 +1655,6 @@ fn validate_prototype_graph(
         ));
     }
 
-    // Build the graph from both the serialized child table and the closure
-    // constructors that actually instantiate prototypes. DUPCLOSURE edges live
-    // in Constant::Closure and are not represented by Function::functions.
     let mut adjacency = vec![Vec::new(); functions.len()];
     for (parent, function) in functions.iter().enumerate() {
         for &child in &function.functions {
@@ -2048,9 +1687,6 @@ fn validate_prototype_graph(
                             "malformed prototype graph: prototype {parent} NEWCLOSURE references out-of-range child-table index {index}"
                         )
                     })?;
-                    // Every serialized child was already range-checked and
-                    // added above. NEWCLOSURE validates the table slot but
-                    // cannot add another graph edge; DUPCLOSURE still can.
                     continue;
                 }
                 crate::op_code::OpCode::LOP_DUPCLOSURE => {
@@ -2081,8 +1717,6 @@ fn validate_prototype_graph(
         adjacency[parent].dedup();
     }
 
-    // Validate every prototype, including unreachable ones, so malformed chunks
-    // cannot become dangerous if a later pass changes traversal roots.
     let mut state = vec![0u8; functions.len()];
     for start in 0..functions.len() {
         if state[start] != 0 {
@@ -2156,12 +1790,6 @@ pub fn decompile_batch_with_options(
 ) -> Vec<Result<String, String>> {
     use rayon::prelude::*;
     let decompile = |item: &BatchInput<'_>| {
-            // `try_decompile_bytecode_with_script_name` already catches per-function
-            // panics internally; the outer guard here recovers the rarer panics in
-            // lifting or the serial tail so one bad script can't poison the batch.
-            // AssertUnwindSafe is sound because the only state the call mutates is
-            // the per-thread id counter, and the next item on this worker calls
-            // `reset_local_ids()` before minting any id (see `try_decompile_*`).
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 try_decompile_bytecode_with_options(
                     item.bytecode,
@@ -2175,9 +1803,6 @@ pub fn decompile_batch_with_options(
                 Err(payload) => Err(format!("panicked: {}", panic_payload_message(payload.as_ref()))),
             }
         };
-    // A diagnostic run must execute each requested item so traces/counters keep
-    // their input cardinality. Ordinary batches can share immutable results for
-    // identical complete contexts without waiting inside nested Rayon work.
     if items.len() < 2 || requires_fresh_decompilation() {
         return items.par_iter().map(decompile).collect();
     }
@@ -2191,12 +1816,8 @@ pub fn decompile_batch_with_options(
     }).collect()
 }
 
-/// Diagnostic side effects need one full execution per input. Kept shared with
-/// the folder cache, whose artifact key already includes the semantic switch.
 #[doc(hidden)]
 pub fn requires_fresh_decompilation() -> bool {
-    // Bare Wasm has no process environment; enumerating it panics. Worker Env
-    // bindings are separate and are not mapped into std::env diagnostics.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     { false }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -2210,8 +1831,6 @@ pub fn requires_fresh_decompilation() -> bool {
 }
 
 fn batch_layout(items: &[BatchInput<'_>]) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
-    // Options, executable and semantic environment are constant for this call.
-    // Borrow exact bytecode; hash collisions still require byte equality.
     let mut contexts = FxHashMap::default();
     let mut representatives = Vec::new();
     let mut slots = Vec::with_capacity(items.len());
@@ -2230,9 +1849,6 @@ fn batch_layout(items: &[BatchInput<'_>]) -> (Vec<usize>, Vec<usize>, Vec<usize>
     (representatives, slots, remaining)
 }
 
-/// Extract a human-readable message from a caught-panic payload (mirrors the
-/// downcast ladder used inside the per-function decompile loop). Lives here in the
-/// library (not the bin-only `decompile_core`) so [`decompile_batch`] can use it.
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<String>() {
         s.clone()
@@ -2243,11 +1859,6 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Produce an unmistakably unlowered marker for a CFG that neither the
-/// readable structurer nor the certified state-machine fallback can prove
-/// safe.  The marker is deliberately an invalid internal AST construct; the
-/// final invariant in [`decompile_function`] detects it before output is
-/// returned, so callers cannot mistake a failed function for an empty body.
 fn unsupported_structuring_sentinel() -> ast::Block {
     let sentinel = ast::RcLocal::default();
     ast::Block::from(vec![
@@ -2276,9 +1887,6 @@ fn fallback_has_synthetic_control(fallback: &restructure::CertifiedFallback) -> 
     })
 }
 
-/// Select the only state-machine fallback through one policy-aware boundary.
-/// Both initial proof rejection and residual-control recovery pass through
-/// this boundary, so neither can bypass strict no-synthetic-control mode.
 fn certified_fallback_for_policy(
     function: Function,
     locals_to_ignore: &FxHashSet<ast::RcLocal>,
@@ -2294,8 +1902,6 @@ fn certified_fallback_for_policy(
     Some(fallback.block)
 }
 
-/// Diagnostic: dump every block and edge of a lifted CFG to stderr.
-/// Enabled with `MEDAL_DUMP_CFG=1`; never used by production output.
 fn debug_dump_cfg(function: &Function, stage: &str) {
     use petgraph::visit::EdgeRef;
     let mut out = String::new();
@@ -2334,15 +1940,6 @@ fn debug_dump_cfg(function: &Function, stage: &str) {
     eprint!("{out}");
 }
 
-/// Render one bytecode parameter type as a source annotation and a naming
-/// hint.
-///
-/// Only exactly recoverable types are annotated: primitives, `Vector3` (the
-/// Roblox host vector type), `buffer`, `thread` and the tagged host userdata
-/// types whose names the chunk carries (`CFrame`, `Color3`, ...).  `table`,
-/// `function` and untagged `userdata` lose their source spelling (`{T}`,
-/// `(a) -> b`, `Player`) in bytecode, so they are not annotated; `function`
-/// and the tagged types still contribute a naming hint.
 fn parameter_type_from_bytecode(
     tag: u8,
     userdata_type_names: &[(u8, &[u8])],
@@ -2363,8 +1960,6 @@ fn parameter_type_from_bytecode(
         LBC_TYPE_NUMBER => (Some(with_optional("number")), None),
         LBC_TYPE_STRING => (Some(with_optional("string")), None),
         LBC_TYPE_VECTOR => (Some(with_optional("Vector3")), Some("vector3".to_string())),
-        // `buf`, not `buffer`: the `buffer` library global is almost always in
-        // scope wherever a buffer value is, and would force a `buffer2` suffix.
         LBC_TYPE_BUFFER => (Some(with_optional("buffer")), Some("buf".to_string())),
         LBC_TYPE_THREAD => (Some(with_optional("thread")), Some("thread".to_string())),
         LBC_TYPE_FUNCTION => (None, Some("callback".to_string())),
@@ -2387,7 +1982,6 @@ fn parameter_type_from_bytecode(
 }
 
 fn userdata_type_hint(name: &str) -> Option<String> {
-    // Vector dimensions are semantic; the namer disambiguates them as vector2_2.
     Some(match name {
         "CFrame" => "cframe".to_string(),
         "Color3" => "color".to_string(),
@@ -2402,8 +1996,6 @@ fn userdata_type_hint(name: &str) -> Option<String> {
     })
 }
 
-/// Typed locals need only a role hint. In particular, primitive annotations
-/// such as `number?` and `string` must not be allocated just to discard them.
 fn type_hint_from_bytecode(tag: u8, userdata_type_names: &[(u8, &[u8])]) -> Option<String> {
     use deserializer::function::*;
     match tag & !LBC_TYPE_OPTIONAL_BIT {
@@ -2469,11 +2061,6 @@ pub(crate) fn typed_local_hints_from_bytecode(
         .collect()
 }
 
-/// Diagnostic: dump the compiler-recorded type information of every
-/// prototype (`MEDAL_DUMP_TYPES=1`).  One line per prototype:
-/// `TYPES proto=<id> params=<n> sig=[tags] upvals=[tags] locals=<count>`,
-/// followed by one `TYPES-LOCAL` line per typed local, then a
-/// `TYPES-USERDATA` line listing the tagged userdata names of the chunk.
 fn debug_dump_types(chunk: &deserializer::chunk::Chunk) {
     let mut out = String::new();
     for (id, function) in chunk.functions.iter().enumerate() {
@@ -2509,9 +2096,6 @@ fn debug_dump_types(chunk: &deserializer::chunk::Chunk) {
     eprint!("{out}");
 }
 
-/// A valid terminal block cannot gain CFG edges during SSA expression inlining.
-/// Keep malformed/prestructured control on the ordinary cleanup path: a
-/// trailing If can mutate its condition before legacy edge validation fails.
 fn terminal_cleanup_block(function: &Function) -> Option<petgraph::stable_graph::NodeIndex> {
     if function.graph().node_count() != 1 || function.graph().edge_count() != 0 { return None; }
     let node = function.entry().as_ref().copied()?;
@@ -2524,9 +2108,6 @@ fn terminal_cleanup_block(function: &Function) -> Option<petgraph::stable_graph:
         .then_some(node)
 }
 
-/// False is the original round/budget schedule, retained as an independent
-/// test oracle. Specialization skips only passes proved inert: topology/phi
-/// passes on a terminal block, and any pass on what it last left unchanged.
 fn cleanup_ssa<const SPECIALIZE: bool>(
     function: &mut Function,
     local_to_group: &ssa::construct::RegisterGroups,
@@ -2536,10 +2117,7 @@ fn cleanup_ssa<const SPECIALIZE: bool>(
 ) -> bool {
     let mut changed = true;
     let mut dominator_cache = None;
-    // Inlining again would change nothing, nor would any other pass that has
-    // run since: what it left is what the last one saw.
     let mut settled = false;
-    // As if its empty entry block had just been merged into it.
     let mut merged = function.single_block;
     while changed {
         if rounds_left == 0 {
@@ -2581,7 +2159,6 @@ fn cleanup_ssa<const SPECIALIZE: bool>(
         if SPECIALIZE && terminal_cleanup_block(function).is_some() {
             continue;
         }
-        // A pass that mints locals on every run may not skip one.
         let minted = ast::current_local_id();
 
         let sc = {
@@ -2590,15 +2167,10 @@ fn cleanup_ssa<const SPECIALIZE: bool>(
         };
         if topology_changed || sc.topology_changed { dominator_cache = None; }
         if sc.changed
-        // || {
-        //     let post_dominators = post_dominators(function.graph_mut());
-        //     structure_for_loops(&mut function, &dominators, &post_dominators)
-        // }
         {
             changed = true;
         }
         let mut local_map = FxHashMap::default();
-        // TODO: loop until returns false?
         let rp = {
             ptime!(F_REMOVE_PARAMS);
             ssa::construct::remove_unnecessary_params(
@@ -2621,23 +2193,13 @@ fn cleanup_ssa<const SPECIALIZE: bool>(
     true
 }
 
-/// The captured cells of a function as SSA cleanup sees them.
 struct CellGroups<'a> {
-    /// Each version of a cell, by its group root.
     upvalue_to_group: &'a mut IndexMap<ast::RcLocal, ast::RcLocal>,
-    /// Versions no source-like allocation may reuse.
     protected: &'a mut FxHashSet<ast::RcLocal>,
-    /// Versions of immutable incoming cells: nothing can change them.
     readonly_ids: &'a FxHashSet<u64>,
 }
 
 impl CellGroups<'_> {
-    /// A captured cell's version replaced by a value of its register from
-    /// outside the cell (the trivial phi `enabled = phi(flag, enabled)`
-    /// becomes `flag`): that value now is the cell, so it joins the cell's
-    /// group and protection. Otherwise later rounds treat it as a plain
-    /// value, and the inliner folds a copy into it (`a = b`), making `a` and
-    /// `b` one variable.
     fn adopt_replacements(&mut self, local_map: &FxHashMap<ast::RcLocal, ast::RcLocal>) {
         let mut adopted = local_map.iter().filter_map(|(from, to)| {
             let cell = self.upvalue_to_group.get(from)?;
@@ -2658,11 +2220,6 @@ impl CellGroups<'_> {
     }
 }
 
-/// The roots of the cells this function passes (`passed_roots`) that no
-/// closure writes: every closure capturing one by reference leaves that
-/// upvalue unassigned, and so does each closure it hands the upvalue on to
-/// (`written_slots`, from `capture_effects`). Only this function's own
-/// definitions, which SSA sees, then change such a cell.
 fn unwritten_cells(
     function: &Function,
     upvalue_to_group: &IndexMap<ast::RcLocal, ast::RcLocal>,
@@ -2691,8 +2248,6 @@ fn unwritten_cells(
     passed_roots
 }
 
-/// See [`Function::reassigned_captures`]; `written_slots` as for
-/// [`unwritten_cells`].
 fn reassigned_captures(function: &Function, written_slots: &[Vec<bool>]) -> FxHashSet<ast::RcLocal> {
     let (mut captured, mut written) = (FxHashSet::default(), FxHashSet::default());
     for (_, block) in function.blocks() {
@@ -2720,18 +2275,14 @@ thread_local! {
     static SSA_CLEANUP_TERMINAL_ADMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-
 fn decompile_function(
     ast_function: Arc<Mutex<ast::Function>>,
     mut function: Function,
     upvalues_in: Vec<ast::RcLocal>,
     control_flow_policy: ControlFlowOutputPolicy,
     readonly_upvalues: &[bool],
-    // Per prototype and upvalue slot, whether closures assign it
-    // (`capture_effects`); `None` when that analysis refused.
     written_slots: Option<&[Vec<bool>]>,
     sharing: ast::coalesce_locals::Sharing,
-    // In-place updates may print as one variable (`offset += 1`).
     live_self_updates: bool,
     holds_copies: bool,
 ) -> (
@@ -2750,19 +2301,10 @@ fn decompile_function(
         cfg::ssa::construct(&mut function, &upvalues_in)
     };
     if let Some(trace) = &mut function.provenance { trace.phase = "ssa_cleanup"; }
-    // Every SSA version belonging to an incoming or passed-upvalue group
-    // aliases a captured cell. Keep all of those identities protected
-    // from source-like iterator/result-local allocation; protecting only the
-    // original `upvalues_in` IDs misses versions introduced on a nested
-    // closure's incoming edge and can let a loop register shadow that cell.
-    // Passed groups are canonicalized to fresh dummy locals below, so allocate
-    // those roots once and include the exact same IDs in the protected set.
     let passed_group_roots = upvalue_passed_groups
         .iter()
         .map(|_| ast::RcLocal::default())
         .collect::<Vec<_>>();
-    // Only numeric IDs are retained: an effect certificate must not add AST
-    // owners or alter the reference-count based reconstruction decisions.
     let readonly_roots = upvalues_in.iter().zip(readonly_upvalues)
         .filter_map(|(local, &readonly)| readonly.then_some(local.stable_id()))
         .collect::<FxHashSet<_>>();
@@ -2770,8 +2312,6 @@ fn decompile_function(
         .filter(|(root, _)| readonly_roots.contains(&root.stable_id()))
         .flat_map(|(root, group)| std::iter::once(root).chain(group.iter()))
         .map(ast::RcLocal::stable_id).collect::<FxHashSet<_>>();
-    // Every other local, including a cell passed to a child closure, is a
-    // register of this function.
     let incoming = || upvalue_in_groups.iter()
         .flat_map(|(root, group)| std::iter::once(root).chain(group.iter()));
     let passed = || upvalue_passed_groups.iter().flat_map(|group| group.iter()).chain(&passed_group_roots);
@@ -2793,30 +2333,18 @@ fn decompile_function(
                 .map(|(group, root)| (root, group)),
         )
         .flat_map(|(i, g)| g.into_iter().map(move |u| (u, i.clone()))));
-    // The SSA inliner still treats these as cells: this function writes
-    // them, and every version is one variable once destructed.
     let unwritten_cells = unwritten_cells(&function, &upvalue_to_group, passed_roots, written_slots);
     {
         ptime!(F_PRESERVE);
         cfg::source_bindings::preserve_conditional_results(&function, &protected_upvalue_locals);
         cfg::source_bindings::mark_declared_nils(&function, &local_to_group);
     }
-    // TODO: REFACTOR: some way to write a macro that states
-    // if cfg::ssa::inline results in change then structure_jumps, structure_compound_conditionals,
-    // structure_for_loops and remove_unnecessary_params must run again.
-    // if structure_compound_conditionals results in change then dominators and post dominators
-    // must be recalculated.
-    // etc.
-    // the macro could also maybe generate an optimal ordering?
     if ast::env_flag!("MEDAL_DUMP_CFG") {
         eprintln!("CFG parameters id={} {:?}; capture groups {:?}", function.id,
             function.parameters.iter().map(ast::RcLocal::stable_id).collect::<Vec<_>>(),
             upvalue_to_group.iter().map(|(local, group)| (local.stable_id(), group.stable_id())).collect::<Vec<_>>());
         debug_dump_cfg(&function, "pre-inline");
     }
-    // Each normal round consumes CFG nodes or phi transports. A size-derived
-    // budget also bounds an accidental rewrite cycle without imposing a small
-    // fixed limit on legitimate large functions.
     let rounds_left = (function.graph().node_count()
         + function.graph().edge_weights().map(|edge| edge.arguments.len()).sum::<usize>()
         + 1).saturating_mul(4).max(64);
@@ -2833,13 +2361,11 @@ fn decompile_function(
             function: format!("p{function_id}"), message: "CFG simplification exceeded its size-derived iteration budget".into(),
         }), function.provenance.take());
     }
-    // Values that took a passed cell's place in cleanup are its versions too.
     let adopted_captures = upvalue_to_group.iter()
         .filter(|(local, cell)| local_capture_bindings.contains(*cell) && !local_capture_bindings.contains(*local))
         .map(|(local, _)| local.clone())
         .collect::<Vec<_>>();
     local_capture_bindings.extend(adopted_captures);
-    // cfg::dot::render_to(&function, &mut std::io::stdout()).unwrap();
     if ast::env_flag!("MEDAL_DUMP_CFG") {
         debug_dump_cfg(&function, "pre-destruct");
     }
@@ -2862,32 +2388,17 @@ fn decompile_function(
         .with_live_self_updates(live_self_updates)
         .destruct();
     }
-    // The orphans the SSA inliner kept aside go to the de-inliner, their
-    // captures renamed as the body's locals.
     ast_function.lock().orphans = std::mem::take(&mut function.orphans);
-    // Freeze the trace before speculative structuring clones the CFG. This
-    // history contains IDs/strings only and must never keep locals alive.
     if function.provenance.is_some() {
         let bindings = cfg::provenance::binding_ids(&function);
         function.provenance.as_mut().unwrap().post_destruct_bindings = bindings;
     }
     let trace = function.provenance.take();
-    // Destruction picks a member/root of each captured-cell group. None of
-    // these SSA identities belongs to an incoming upvalue group.
     function.local_capture_bindings = local_capture_bindings;
     if ast::env_flag!("MEDAL_DUMP_CFG") {
         debug_dump_cfg(&function, "post-destruct");
     }
-    // The proof-driven pass is read-only: it never mutates CFG nodes or nested
-    // AST containers, so it can borrow the CFG for its proof. Keep the
-    // original in an Option so the expensive recursive clone is created only
-    // when source-like structuring actually rejects this function (or when a
-    // later residual-control check needs a retry).
     let mut fallback_source = Some(function);
-    // Source-like structuring may mint temporary export locals while proving
-    // nested-loop live-outs.  If that speculative attempt is rejected, rewind
-    // the per-function allocator before building the fallback so failed
-    // speculation cannot perturb fallback names or local identity ordering.
     let source_like_id_base = ast::current_local_id();
     let mut source_like_protected_locals = protected_upvalue_locals;
     source_like_protected_locals.extend(
@@ -2897,10 +2408,6 @@ fn decompile_function(
     let is_variadic = fallback_source.as_ref().unwrap().is_variadic;
     let mut fallback_function = None;
     let mut used_certified_dispatcher = false;
-    // A straight-line function is its own structure. Without a trace (whose
-    // node origins record clones) its statements move out of the CFG instead
-    // of being cloned, as do most of any function's when source-like
-    // structuring succeeds: its result can never need the control-flow fallback.
     let terminal_block = if trace.is_none() {
         restructure::take_terminal_single_block(fallback_source.as_mut().unwrap())
     } else { None };
@@ -2948,9 +2455,6 @@ fn decompile_function(
                     );
                 }
                 ast::set_local_id_base(source_like_id_base);
-                // Preserve an untouched CFG before a fallback consumes the
-                // original. This clone is paid
-                // only on the uncommon source-like rejection path.
                 let function = fallback_source.take().unwrap();
                 fallback_function = Some(function.deep_clone());
                 used_certified_dispatcher = true;
@@ -2962,15 +2466,10 @@ fn decompile_function(
             }
         }
     };
-    // A straight-line block has no jump or branch for these passes to change.
     if !took_terminal_block {
         ptime!(F_SIMPLIFY_GOTOS);
         simplify_gotos(&mut lifted);
     }
-    // Collapse cloned continuations before choosing lexical declarations.
-    // Otherwise their shared SSA identities force branch-private temporaries
-    // into a common ancestor, and late factoring leaves those declarations
-    // stranded outside the helper bodies the de-inliner should recognize.
     if !took_terminal_block {
         ptime!(F_FACTOR_TAILS);
         ast::factor_common_tails::factor_function_tails(&mut lifted, &source_like_protected_locals);
@@ -2980,9 +2479,6 @@ fn decompile_function(
         && (ast::simplify_gotos::block_has_goto_or_label(&lifted)
             || ast::simplify_gotos::block_has_unlowered_control(&lifted));
     drop(checks_timer);
-    // Only coalesce linearly when the AST is already free of raw gotos/labels;
-    // functions that still need `structure_irreducible_dispatchers` coalesce
-    // right after their dispatchers are lowered into structured loops below.
     let minted = ast::current_local_id().saturating_sub(minted_ids) as usize;
     let apart = sharing == ast::coalesce_locals::Sharing::Apart;
     let want_coalesce = !(apart && holds_copies)
@@ -3013,22 +2509,13 @@ fn decompile_function(
         }) {
             lifted = fallback;
         } else {
-            // Never retain a partially structured block when the certified
-            // fallback declines the graph. An unlowered marker makes the final
-            // invariant fail closed instead of silently changing the program.
             lifted = unsupported_structuring_sentinel();
-            // Keep the allocator above every id minted by either speculative
-            // attempt so later cleanup passes cannot alias one of its locals.
             ast::set_local_id_base(source_like_end_id.max(ast::current_local_id()));
         }
     }
     if used_certified_dispatcher
         && control_flow_policy == ControlFlowOutputPolicy::StrictNoSyntheticControl
     {
-        // The strict policy is intentionally fail-closed even if a later AST
-        // pass happens to simplify the dispatcher into ordinary loops.  The
-        // caller asked for proof that no synthetic control was needed, and
-        // this function did not have that proof at the structuring boundary.
         lifted = unsupported_structuring_sentinel();
         residual = true;
     }
@@ -3040,29 +2527,17 @@ fn decompile_function(
     {
         ptime!(F_DECLARE_LOCALS);
         LocalDeclarer::new(minted_ids).declare_locals(
-            // TODO: why does block.clone() not work?
             Arc::clone(&block),
             upvalues_in.iter().chain(&params),
         );
     }
-    // Nested functions are lowered, and diagnosed, on their own.
     let diagnostic = if residual {
         {
             ptime!(F_HOIST);
             hoist_locals_for_gotos(&mut block.lock());
         }
-        // General irreducible Relooper fallback runs after LocalDeclarer: its state
-        // transitions cross synthetic loop iterations, so declarations live across
-        // those transitions must already be known and can be hoisted outside exactly
-        // that local dispatcher (without guessing parameters/upvalues).
-        // A dispatcher introduced for an inner region can expose a now-local
-        // direct-label set in its parent. Iterate to a fixed point so one pass
-        // does not leave a validly lowerable residual label behind.
         while ast::simplify_gotos::structure_irreducible_dispatchers(&mut block.lock()) != 0 {}
 
-        // Capture a typed reason at the function boundary. The final chunk-level
-        // invariant still decides success/failure, but this preserves which
-        // function and which proof stage produced the residual control flow.
         let has_residual = {
             let body = block.lock();
             ast::simplify_gotos::function_tree_has_residual_control(&body)
@@ -3290,9 +2765,6 @@ mod option_tests {
         let flag_param = ast::RcLocal::default();
         function.parameters = vec![state_param.clone(), flag_param.clone()];
 
-        // Irreducible two-entry loop: entry branches to either `left` or `right`,
-        // `left` jumps to `right`, and `right` loops back to `left` or returns
-        // the `controlFlowState` parameter.
         let entry = function.new_block();
         let left = function.new_block();
         let right = function.new_block();
@@ -3409,7 +2881,6 @@ mod v11_fixtures {
                 None,
             ]
         );
-        // A signature that does not match the parameter count is ignored.
         assert_eq!(
             super::parameter_types_from_bytecode(Some(&info), 3, &names),
             (Vec::new(), Vec::new())
@@ -3423,8 +2894,6 @@ mod v11_fixtures {
     #[test]
     fn hint_only_type_decoder_matches_annotations_for_every_tag_and_byte_name() {
         use crate::deserializer::function::*;
-        // The old combined decoder is an independent oracle, including lossy
-        // byte-name decoding, Unicode lowercasing and first-duplicate wins.
         fn old(tag: u8, names: &[(u8, &[u8])]) -> (Option<String>, Option<String>) {
             let optional = tag & LBC_TYPE_OPTIONAL_BIT != 0;
             let annotation = |name: &str| if optional { format!("{name}?") } else { name.to_string() };
@@ -3489,20 +2958,19 @@ mod v11_fixtures {
         assert!(super::typed_local_hints_from_bytecode(None, &[]).is_empty());
     }
 
-    // --- opcode ordinals used below ---
     const LOADN: u8 = 4;
     const LOADK: u8 = 5;
-    const GETGLOBAL: u8 = 7; // aux
+    const GETGLOBAL: u8 = 7;
     const CALL: u8 = 21;
     const RETURN: u8 = 22;
-    const NEWTABLE: u8 = 53; // aux
+    const NEWTABLE: u8 = 53;
     const DUPCLOSURE: u8 = crate::op_code::OpCode::LOP_DUPCLOSURE as u8;
-    const GETUDATAKS: u8 = 83; // aux
-    const SETUDATAKS: u8 = 84; // aux
-    const NAMECALLUDATA: u8 = 85; // aux
-    const NEWCLASSMEMBER: u8 = 86; // aux
-    const CALLFB: u8 = 87; // aux
-    const CMPPROTO: u8 = 88; // aux, AD-form
+    const GETUDATAKS: u8 = 83;
+    const SETUDATAKS: u8 = 84;
+    const NAMECALLUDATA: u8 = 85;
+    const NEWCLASSMEMBER: u8 = 86;
+    const CALLFB: u8 = 87;
+    const CMPPROTO: u8 = 88;
 
     fn leb128(mut n: u64) -> Vec<u8> {
         let mut out = Vec::new();
@@ -3526,7 +2994,6 @@ mod v11_fixtures {
     fn ad(op: u8, a: u8, d: i16) -> u32 {
         (op as u32) | ((a as u32) << 8) | ((d as u16 as u32) << 16)
     }
-    /// A `CONSTANT_STRING` (tag 3) pointing at a 1-based string-table index.
     fn const_string(string_index_1based: u64) -> Vec<u8> {
         let mut v = vec![3u8];
         v.extend(leb128(string_index_1based));
@@ -3546,12 +3013,10 @@ mod v11_fixtures {
         num_upvalues: u8,
         is_vararg: u8,
         flags: u8,
-        /// Raw 32-bit instruction words, INCLUDING aux words (as the on-wire stream).
         words: Vec<u32>,
         constants: Vec<Vec<u8>>,
         child_protos: Vec<usize>,
         function_name: usize,
-        /// v11 feedback slots: (slot_type, pc). slot_type 0 == LFT_CALLTARGET.
         feedback: Vec<(u8, u64)>,
         cost: u64,
     }
@@ -3563,7 +3028,7 @@ mod v11_fixtures {
         out.push(p.num_upvalues);
         out.push(p.is_vararg);
         out.push(p.flags);
-        out.extend(leb128(0)); // typeinfo blob length = 0
+        out.extend(leb128(0));
         out.extend(leb128(p.words.len() as u64));
         for w in &p.words {
             out.extend(w.to_le_bytes());
@@ -3576,10 +3041,10 @@ mod v11_fixtures {
         for &cp in &p.child_protos {
             out.extend(leb128(cp as u64));
         }
-        out.extend(leb128(0)); // line_defined
-        out.extend(leb128(p.function_name as u64)); // debugname (0 = none)
-        out.push(0); // has line info
-        out.push(0); // has debug info
+        out.extend(leb128(0));
+        out.extend(leb128(p.function_name as u64));
+        out.push(0);
+        out.push(0);
         if version >= 11 {
             out.extend(leb128(p.feedback.len() as u64));
             for &(slot_type, pc) in &p.feedback {
@@ -3611,7 +3076,7 @@ mod v11_fixtures {
             out.extend(s.as_bytes());
         }
         if types_version == 3 {
-            out.push(0); // empty userdata type remapping table
+            out.push(0);
         }
         out.extend(leb128(protos.len() as u64));
         for p in protos {
@@ -3625,7 +3090,6 @@ mod v11_fixtures {
         out
     }
 
-    /// A one-proto chunk that does `LOADN r0, 1; return r0`.
     fn simple_return_proto(feedback: Vec<(u8, u64)>) -> Proto {
         Proto {
             max_stack: 1,
@@ -3679,9 +3143,6 @@ mod v11_fixtures {
         assert!(out.contains("return"), "got: {out:?}");
     }
 
-    /// A loop too long for 16-bit jump offsets reaches its exit and its body
-    /// through `JUMP +1; JUMPX target` trampolines right before FORNPREP and
-    /// FORNLOOP (Luau's long-jump expansion); the loop still pairs up.
     #[test]
     fn numeric_loop_through_jump_trampolines() {
         let op = |op: crate::op_code::OpCode| op as u8;
@@ -3694,17 +3155,17 @@ mod v11_fixtures {
         let proto = Proto {
             max_stack: 4,
             words: vec![
-                ad(LOADN, 0, 2),     // 0: limit
-                ad(LOADN, 1, 1),     // 1: step
-                ad(LOADN, 2, 1),     // 2: counter
-                ad(jump, 0, 1),      // 3: over the trampoline
-                jumpx(5),            // 4: to the exit, 10
-                ad(fornprep, 0, -2), // 5: to the trampoline at 4
-                ad(LOADN, 3, 7),     // 6: body
-                ad(jump, 0, 1),      // 7: over the trampoline
-                jumpx(-3),           // 8: to the body, 6
-                ad(fornloop, 0, -2), // 9: to the trampoline at 8
-                abc(RETURN, 0, 1, 0), // 10
+                ad(LOADN, 0, 2),
+                ad(LOADN, 1, 1),
+                ad(LOADN, 2, 1),
+                ad(jump, 0, 1),
+                jumpx(5),
+                ad(fornprep, 0, -2),
+                ad(LOADN, 3, 7),
+                ad(jump, 0, 1),
+                jumpx(-3),
+                ad(fornloop, 0, -2),
+                abc(RETURN, 0, 1, 0),
             ],
             ..Default::default()
         };
@@ -3713,8 +3174,6 @@ mod v11_fixtures {
         assert!(output.contains("for "), "got: {output}");
     }
 
-    /// The same trampolines around a generic loop: FORGPREP reaches FORGLOOP
-    /// and FORGLOOP the body through them.
     #[test]
     fn generic_loop_through_jump_trampolines() {
         use crate::op_code::OpCode;
@@ -3723,17 +3182,17 @@ mod v11_fixtures {
         let proto = Proto {
             max_stack: 6,
             words: vec![
-                abc(loadnil, 0, 0, 0),                       // 0: generator
-                abc(loadnil, 1, 0, 0),                       // 1: state
-                abc(loadnil, 2, 0, 0),                       // 2: control
-                ad(jump, 0, 1),                              // 3: over the trampoline
-                jumpx(4),                                    // 4: to FORGLOOP, 9
-                ad(OpCode::LOP_FORGPREP as u8, 0, -2),       // 5: to the trampoline at 4
-                ad(LOADN, 5, 7),                             // 6: body
-                ad(jump, 0, 1),                              // 7: over the trampoline
-                jumpx(-3),                                   // 8: to the body, 6
-                ad(OpCode::LOP_FORGLOOP as u8, 0, -2), 2,    // 9: to the trampoline at 8; two variables
-                abc(RETURN, 0, 1, 0),                        // 11
+                abc(loadnil, 0, 0, 0),
+                abc(loadnil, 1, 0, 0),
+                abc(loadnil, 2, 0, 0),
+                ad(jump, 0, 1),
+                jumpx(4),
+                ad(OpCode::LOP_FORGPREP as u8, 0, -2),
+                ad(LOADN, 5, 7),
+                ad(jump, 0, 1),
+                jumpx(-3),
+                ad(OpCode::LOP_FORGLOOP as u8, 0, -2), 2,
+                abc(RETURN, 0, 1, 0),
             ],
             ..Default::default()
         };
@@ -3742,10 +3201,6 @@ mod v11_fixtures {
         assert!(output.contains("for "), "got: {output}");
     }
 
-    /// A global no identifier spells is written `getfenv(1)["name"]`, which
-    /// needs the standard `getfenv` over the environment the global is read
-    /// from: refused once code names getfenv or setfenv (a constant, as a
-    /// global or a key).
     #[test]
     fn unspellable_global_in_a_chunk_naming_getfenv_or_setfenv_is_refused() {
         let setglobal = crate::op_code::OpCode::LOP_SETGLOBAL as u8;
@@ -3761,8 +3216,6 @@ mod v11_fixtures {
         assert!(decompile(&chunk(read, &["bad name", "setfenv"]), 1, None).is_err());
     }
 
-    /// Only `object:name(...)` compiles to NAMECALL, and only `0 / 0` and
-    /// `-(0 / 0)` spell a NaN: bytecode patched past either is refused.
     #[test]
     fn unspelled_method_and_nan_payload_are_refused() {
         const NAMECALL: u8 = 20;
@@ -3787,9 +3240,6 @@ mod v11_fixtures {
         assert!(decompile(&number(0x7ff8_0000_0000_1234), 1, None).unwrap_err().contains("NaN"));
     }
 
-    /// A FASTCALL runs its builtin by id; only the call after it, run when
-    /// the environment is not the standard one, names it. A fallback naming
-    /// another function has no source spelling.
     #[test]
     fn fastcall_fallback_naming_another_function_is_refused() {
         use crate::op_code::OpCode;
@@ -3804,7 +3254,7 @@ mod v11_fixtures {
             let mut import_constant = vec![4u8];
             import_constant.extend(import.to_le_bytes());
             let words = vec![
-                abc(fastcall1, 40, 0, 3), // LBF_TYPE on R0, CALL at pc 4
+                abc(fastcall1, 40, 0, 3),
                 abc(mov, 2, 0, 0),
                 ad(getimport, 1, 1),
                 import,
@@ -3824,9 +3274,6 @@ mod v11_fixtures {
         assert!(decompile(&chunk("typeof"), 1, None).is_err());
     }
 
-    /// FORNPREP keeps limit and step in registers a source `for` has no name
-    /// for: crafted bytecode reading the limit register after the loop must
-    /// not become `for _ = 1, 3 do end; local v; return v`.
     #[test]
     fn numeric_for_hidden_limit_read_after_the_loop_is_refused() {
         const FORNPREP: u8 = 56;
@@ -3849,16 +3296,11 @@ mod v11_fixtures {
 
     #[test]
     fn v12_proto_size_boundary_skips_extensions_and_cost() {
-        // Append an unknown byte to the first declared proto and increase only
-        // its size prefix. The second proto and main id must remain aligned.
-        // Locate the first proto size after the version/types/string/proto-count
-        // prefix (all zero-length in this fixture) and rebuild with an explicit
-        // extension through the helper below for clarity.
         let mut expected = Vec::new();
         expected.push(12);
         expected.push(1);
-        expected.extend(leb128(0)); // strings
-        expected.extend(leb128(2)); // protos
+        expected.extend(leb128(0));
+        expected.extend(leb128(2));
         let mut first = build_proto(
             &{
                 let mut p = simple_return_proto(vec![]);
@@ -3867,7 +3309,7 @@ mod v11_fixtures {
             },
             12,
         );
-        first.push(0xa5); // unknown trailing per-proto field
+        first.push(0xa5);
         expected.extend(leb128(first.len() as u64));
         expected.extend(first);
         let second = build_proto(&simple_return_proto(vec![]), 12);
@@ -3882,8 +3324,6 @@ mod v11_fixtures {
     #[test]
     fn v12_malformed_proto_sizes_are_rejected() {
         let valid = build_chunk(12, 1, &[], &[simple_return_proto(vec![])], 0);
-        // The first proto-size varint is immediately after the zero string and
-        // one-proto list prefixes. A zero size cannot contain the known proto.
         let mut zero = valid.clone();
         zero.splice(4..5, leb128(0));
         assert!(decompile(&zero, 1, None).is_err());
@@ -3912,9 +3352,6 @@ mod v11_fixtures {
         assert!(out.contains("16777217"), "got: {out:?}");
     }
 
-    /// `return pcall(g, h.k)` as compiled with FASTPCALL (v14): the arguments
-    /// are evaluated first and the importable `pcall` is fetched last, in the
-    /// fallback between FASTPCALL and CALL.
     fn fastpcall_proto(with_fastpcall: bool) -> Proto {
         const GETTABLEKS: u8 = 15;
         const FASTPCALL: u8 = crate::op_code::OpCode::LOP_FASTPCALL as u8;
@@ -3945,7 +3382,6 @@ mod v11_fixtures {
 
     #[test]
     fn late_global_callee_without_fastpcall_stays_ordered() {
-        // Explicit late lookup keeps argument snapshots without FASTPCALL metadata too.
         let strings = ["g", "h", "k", "pcall"];
         let blob = build_chunk(14, 3, &strings, &[fastpcall_proto(false)], 0);
         let out = decompile(&blob, 1, None).expect("chunk must decompile");
@@ -3961,8 +3397,6 @@ mod v11_fixtures {
         assert!(result.map_or(true, |out| out.is_err()));
     }
 
-    // Frozen pre-U16 validator: retain duplicate adjacency construction,
-    // sorting and error order as an independent differential oracle.
     fn validate_prototype_graph_reference(
         functions: &[crate::deserializer::function::Function],
         main: usize,
@@ -3974,9 +3408,6 @@ mod v11_fixtures {
             ));
         }
 
-        // Build the graph from both the serialized child table and the closure
-        // constructors that actually instantiate prototypes. DUPCLOSURE edges live
-        // in Constant::Closure and are not represented by Function::functions.
         let mut adjacency = vec![Vec::new(); functions.len()];
         for (parent, function) in functions.iter().enumerate() {
             for &child in &function.functions {
@@ -4038,8 +3469,6 @@ mod v11_fixtures {
             adjacency[parent].dedup();
         }
 
-        // Validate every prototype, including unreachable ones, so malformed chunks
-        // cannot become dangerous if a later pass changes traversal roots.
         let mut state = vec![0u8; functions.len()];
         for start in 0..functions.len() {
             if state[start] != 0 {
@@ -4110,12 +3539,9 @@ mod v11_fixtures {
             Some("malformed prototype graph: prototype 0 DUPCLOSURE constant 0 is not a closure"));
         check(vec![Proto { words: vec![ad(DUPCLOSURE, 0, 0)], constants: vec![const_closure(7)], ..Default::default() }], 0,
             Some("malformed prototype graph: prototype 0 closure constructor references out-of-range child 7"));
-        // Invalid instructions in later prototypes still precede cycle checking.
         check(vec![Proto { child_protos: vec![0], ..simple_return_proto(vec![]) },
             Proto { words: vec![new(-1)], ..Default::default() }], 0,
             Some("malformed prototype graph: prototype 1 has negative LOP_NEWCLOSURE index -1"));
-        // Unreachable cycles remain invalid; child sorting determines which
-        // backedge is reported when several cycles are present.
         check(vec![simple_return_proto(vec![]), Proto { child_protos: vec![1], ..simple_return_proto(vec![]) }], 0,
             Some("malformed prototype graph: cycle from prototype 1 to ancestor 1"));
         check(vec![Proto { child_protos: vec![2, 1, 2], words: vec![new(0), new(1), new(2)], ..Default::default() },
@@ -4125,8 +3551,6 @@ mod v11_fixtures {
         check(vec![Proto { words: vec![ad(DUPCLOSURE, 0, 0)], constants: vec![const_closure(1)], ..Default::default() },
             Proto { words: vec![ad(DUPCLOSURE, 0, 0)], constants: vec![const_closure(0)], ..Default::default() }], 0,
             Some("malformed prototype graph: cycle from prototype 1 to ancestor 0"));
-        // Maximum positive AD index, repeated instantiations, duplicate child
-        // table entries, and an unused closure constant preserve acceptance.
         check(vec![Proto { child_protos: vec![1; i16::MAX as usize + 1],
             words: vec![new(i16::MAX); 2048], constants: vec![const_closure(7)], ..Default::default() },
             simple_return_proto(vec![])], 0, None);
@@ -4245,10 +3669,6 @@ mod v11_fixtures {
 
     #[test]
     fn v11_nonempty_feedback_consumes_exact_bytes() {
-        // Single proto, main=0, but a NON-empty feedback vector. If the feedback read
-        // miscounts bytes, the trailing `main` varint desyncs (reads main=1, which is
-        // out of bounds for a 1-proto chunk) and this fails — so success proves the
-        // per-slot read (1 byte type + 1 varint pc) is exact.
         let empty = decompile(
             &build_chunk(11, 1, &[], &[simple_return_proto(vec![])], 0),
             1,
@@ -4269,9 +3689,6 @@ mod v11_fixtures {
 
     #[test]
     fn v11_multislot_feedback_no_desync_across_protos() {
-        // proto0 carries a 2-slot feedback vector and is followed by proto1 (the main).
-        // If proto0's feedback read desyncs, proto1's header parses as garbage and the
-        // chunk fails — success proves alignment is preserved across protos.
         let proto0 = simple_return_proto(vec![(0, 3), (0, 9)]);
         let proto1 = simple_return_proto(vec![]);
         let blob = build_chunk(11, 1, &[], &[proto0, proto1], 1);
@@ -4281,8 +3698,6 @@ mod v11_fixtures {
 
     #[test]
     fn v11_unknown_feedback_slot_type_is_error_not_panic() {
-        // slot_type 1 is not LFT_CALLTARGET — must surface as a clean Err, never a
-        // silent skip (which would desync) or a panic.
         let blob = build_chunk(11, 1, &[], &[simple_return_proto(vec![(1, 0)])], 0);
         let err = decompile(&blob, 1, None);
         assert!(
@@ -4293,18 +3708,13 @@ mod v11_fixtures {
 
     #[test]
     fn v11_getudataks_lifts_like_field_access() {
-        // r0 = obj (global); r1 = r0.field (GETUDATAKS); return r1.
-        // The aux carries the constant index in its LOW 16 bits (1 -> "field") and a
-        // userdata atom-cache value (5) in its HIGH 16 bits. If the lifter failed to
-        // mask with & 0xFFFF it would index constant 0x50001 (out of bounds -> panic),
-        // so this fixture genuinely exercises the mask rather than passing trivially.
         let proto = Proto {
             max_stack: 2,
             words: vec![
                 abc(GETGLOBAL, 0, 0, 0),
-                0, // aux: constant index 0 ("obj")
+                0,
                 abc(GETUDATAKS, 1, 0, 0),
-                (5 << 16) | 1, // aux: high16 = atom cache, low16 = const index 1 ("field")
+                (5 << 16) | 1,
                 abc(RETURN, 1, 2, 0),
             ],
             constants: vec![const_string(1), const_string(2)],
@@ -4317,16 +3727,14 @@ mod v11_fixtures {
 
     #[test]
     fn v11_setudataks_lifts_like_field_write() {
-        // r0 = obj (global); r1 = 5; obj.field = r1 (SETUDATAKS); return r0.
-        // aux high16 (7) is the atom cache; low16 (1) is the constant index for "field".
         let proto = Proto {
             max_stack: 2,
             words: vec![
                 abc(GETGLOBAL, 0, 0, 0),
-                0, // aux: "obj"
+                0,
                 ad(LOADN, 1, 5),
                 abc(SETUDATAKS, 1, 0, 0),
-                (7 << 16) | 1, // aux: atom cache | const index 1 ("field")
+                (7 << 16) | 1,
                 abc(RETURN, 0, 2, 0),
             ],
             constants: vec![const_string(1), const_string(2)],
@@ -4339,44 +3747,36 @@ mod v11_fixtures {
 
     #[test]
     fn v11_namecalludata_and_callfb_followup_match_namecall() {
-        // The most delicate change: NAMECALLUDATA lifts like NAMECALL (with an aux & 0xFFFF
-        // key mask), and a NAMECALL/NAMECALLUDATA may be followed by CALLFB instead of CALL
-        // (whose injected aux NOP must be consumed by the next loop iteration, not here).
-        // Build `obj:method()` three ways and assert all produce identical source.
         const NAMECALL: u8 = 20;
         let strings = ["obj", "method"];
-        // aux for the method name: high16 atom cache (only honored by the UDATA variant) | low16 const idx 1.
         let masked_method_aux: u32 = (9 << 16) | 1;
 
-        // (1) plain NAMECALL + CALL
         let nc_call = Proto {
             max_stack: 3,
             words: vec![
                 abc(GETGLOBAL, 0, 0, 0),
-                0, // aux: "obj"
+                0,
                 abc(NAMECALL, 0, 0, 0),
-                1, // aux: full aux = const idx 1 ("method")
+                1,
                 abc(CALL, 0, 2, 1),
                 abc(RETURN, 0, 1, 0),
             ],
             constants: vec![const_string(1), const_string(2)],
             ..Default::default()
         };
-        // (2) NAMECALLUDATA + CALL — exercises the aux & 0xFFFF method-key mask
         let ncu_call = Proto {
             max_stack: 3,
             words: vec![
                 abc(GETGLOBAL, 0, 0, 0),
                 0,
                 abc(NAMECALLUDATA, 0, 0, 0),
-                masked_method_aux, // high bits must be masked off -> const idx 1
+                masked_method_aux,
                 abc(CALL, 0, 2, 1),
                 abc(RETURN, 0, 1, 0),
             ],
             constants: vec![const_string(1), const_string(2)],
             ..Default::default()
         };
-        // (3) NAMECALL + CALLFB — exercises the CALLFB followup + its injected NOP
         let nc_callfb = Proto {
             max_stack: 3,
             words: vec![
@@ -4385,7 +3785,7 @@ mod v11_fixtures {
                 abc(NAMECALL, 0, 0, 0),
                 1,
                 abc(CALLFB, 0, 2, 1),
-                0xFFFF_FFFF, // aux: feedback slot id (sealed) — discarded
+                0xFFFF_FFFF,
                 abc(RETURN, 0, 1, 0),
             ],
             constants: vec![const_string(1), const_string(2)],
@@ -4418,13 +3818,12 @@ mod v11_fixtures {
 
     #[test]
     fn v11_callfb_lifts_identically_to_call() {
-        // print(1): GETGLOBAL r0,"print"; LOADN r1,1; <CALL|CALLFB> r0; return
         let strings = ["print"];
         let call_proto = Proto {
             max_stack: 2,
             words: vec![
                 abc(GETGLOBAL, 0, 0, 0),
-                0, // aux: "print"
+                0,
                 ad(LOADN, 1, 1),
                 abc(CALL, 0, 2, 1),
                 abc(RETURN, 0, 1, 0),
@@ -4439,7 +3838,7 @@ mod v11_fixtures {
                 0,
                 ad(LOADN, 1, 1),
                 abc(CALLFB, 0, 2, 1),
-                0xFFFF_FFFF, // aux: feedback slot id (sealed) — discarded
+                0xFFFF_FFFF,
                 abc(RETURN, 0, 1, 0),
             ],
             constants: vec![const_string(1)],
@@ -4454,15 +3853,14 @@ mod v11_fixtures {
 
     #[test]
     fn v11_newclassmember_lifts_to_field_assign() {
-        // local t = {}; t.method = 5; return t
         let proto = Proto {
             max_stack: 2,
             words: vec![
                 abc(NEWTABLE, 0, 0, 0),
-                0, // aux: array size
+                0,
                 ad(LOADN, 1, 5),
                 abc(NEWCLASSMEMBER, 0, 0, 1),
-                0, // aux: member-name constant index 0 ("method")
+                0,
                 abc(RETURN, 0, 2, 0),
             ],
             constants: vec![const_string(1)],
@@ -4475,8 +3873,6 @@ mod v11_fixtures {
 
     #[test]
     fn cmpproto_refuses_inaccurate_source_in_all_modes() {
-        // VM-backed counterexample: nil is not a Luau closure, so the real
-        // guard jumps to 222. The former truthiness lowering emitted 111.
         for version in [11, 12, 13] {
             for value in [abc(2, 0, 0, 0), abc(3, 0, 0, 0), ad(LOADN, 0, 1)] {
                 for offset in [0, 1, 3] {
@@ -4527,8 +3923,6 @@ mod v11_fixtures {
 
     #[test]
     fn v10_newclassmember_without_feedback_vector() {
-        // Same NEWCLASSMEMBER program but as a v10 chunk: no feedback vector is read,
-        // proving the version gate is correct (v10 must NOT try to read v11's section).
         let proto = Proto {
             max_stack: 2,
             words: vec![
@@ -4549,14 +3943,13 @@ mod v11_fixtures {
 
     #[test]
     fn batch_matches_individual_and_preserves_order() {
-        // Three distinguishable chunks so order-preservation is observable.
         let ret = build_chunk(11, 1, &[], &[simple_return_proto(vec![])], 0);
 
         let print_proto = Proto {
             max_stack: 2,
             words: vec![
                 abc(GETGLOBAL, 0, 0, 0),
-                0, // aux: "print"
+                0,
                 ad(LOADN, 1, 1),
                 abc(CALL, 0, 2, 1),
                 abc(RETURN, 0, 1, 0),
@@ -4570,9 +3963,9 @@ mod v11_fixtures {
             max_stack: 2,
             words: vec![
                 abc(GETGLOBAL, 0, 0, 0),
-                0, // aux: "obj"
+                0,
                 abc(GETUDATAKS, 1, 0, 0),
-                (5 << 16) | 1, // aux: atom cache | const idx 1 ("field")
+                (5 << 16) | 1,
                 abc(RETURN, 1, 2, 0),
             ],
             constants: vec![const_string(1), const_string(2)],
@@ -4580,14 +3973,12 @@ mod v11_fixtures {
         };
         let field = build_chunk(11, 1, &["obj", "field"], &[field_proto], 0);
 
-        // Individual (serial) decompilation — the gold standard.
         let i_ret = decompile(&ret, 1, None).unwrap();
         let i_print = decompile(&print, 1, None).unwrap();
         let i_field = decompile(&field, 1, None).unwrap();
         assert_ne!(i_ret, i_print);
         assert_ne!(i_print, i_field);
 
-        // Batch (outer-parallel) decompilation must match item-for-item, in order.
         let inputs = vec![
             super::BatchInput {
                 bytecode: &ret,
@@ -4614,12 +4005,8 @@ mod v11_fixtures {
 
     #[test]
     fn batch_isolates_per_item_failure() {
-        // Quiet the panic the bad item triggers (kept idempotent/global by Once).
         super::install_quiet_panic_hook();
 
-        // First byte 99 is an unsupported bytecode version → the deserializer
-        // `panic!`s. decompile_batch's outer catch_unwind must turn that into this
-        // item's own Err, leaving the good item byte-identical and in order.
         let good = build_chunk(11, 1, &[], &[simple_return_proto(vec![])], 0);
         let good_src = decompile(&good, 1, None).unwrap();
         let garbage: &[u8] = &[99u8, 0, 0];
@@ -4689,17 +4076,10 @@ mod v11_fixtures {
 mod correctness_regressions {
     use base64::prelude::{BASE64_STANDARD, Engine as _};
 
-    /// Compiled with `luau-compile --binary -O2 -g0` from a closure that rebuilds
-    /// a captured table, followed by a numeric loop that reads it inside an outer
-    /// while loop. The nested loop phis form a mutually-recursive SCC. Keep the
-    /// auditable source beside the test even though the test embeds bytecode to
-    /// avoid a runtime dependency on a particular Luau compiler binary.
     const NESTED_LOOP_UPVALUE_REBIND_SOURCE: &str =
         include_str!("../tests/fixtures/nested_loop_upvalue_rebind.luau");
     const NESTED_LOOP_UPVALUE_REBIND: &str = "CwMMBWl0ZW1zBmFjdGl2ZQRkYXRhCmZsb29ySW5kZXgDa2V5BXRhYmxlBmluc2VydAR0YXNrBHdhaXQJZ2V0Rmxvb3JzBXByaW50BXNwYXduAAMOAQEAAAApNQEAAAAAAAAKAQAAGQABABYAAQAGAQAAAgIAAAIDAABMAR0AGgUcAA8GBRgAAAAAGgYZAA8GBRgAAAAAAgcAAAIIAABMBhIAGgoRAA8LCuMBAAAAGgsOAA8LCiYCAAAAGgsLAAkMAAA2DQUAEAQNPgMAAAAQCQ1KBAAAAEo0DAMNAAAADAsIAAAcYIAVCwMBOgbt/wIAAAA6AeL/AgAAABYAAQAJAwEDAgMDAwQDBQUCAwQDBgMHBAAcYIAABAAAAAAHAAAACAAcNQAAAAAAAAATAQAARgEAAAwCAgAABACABAMBAFcCAgIAAAAAGgIQAAYCAQAMAwQAAAAwQBUDAQAVAgABBAQBADQCAAAEAwEAOAIGAAwFBgAAAFBADQYABFcFAgEBAAAAOQL6/xgA6v8LAAAAFgABAAcDCAMJBAAEAIADCgQAADBAAwsEAABQQAEAAQAAAAIABwAWAwAAAQIAB0EAAABAAAAADAEDAAAIEIAGAgAAFQECARYAAQAEBgEDCAMMBAAIEIABAQEAAAAAAg==";
 
-    /// Roblox stores a script it could not compile as a zero version byte and
-    /// the compiler's message (VoltMCP `ReplicatedStorage/BuilderGui`).
     #[test]
     fn a_roblox_compile_error_is_written_as_comments() {
         let decompile = |bytes: &[u8]| super::try_decompile_bytecode_with_script_name(bytes, 1, None).unwrap();
@@ -4707,7 +4087,6 @@ mod correctness_regressions {
             decompile(b"\0:16: Expected identifier when parsing method name, got 'end'"),
             "-- Roblox could not compile this script:\n-- :16: Expected identifier when parsing method name, got 'end'"
         );
-        // Every line stays a comment, one ended by a lone carriage return too.
         assert_eq!(
             decompile(b"\0first\r\n\nsecond\rthird\n"),
             "-- Roblox could not compile this script:\n-- first\n--\n-- second\n-- third"
@@ -4715,7 +4094,6 @@ mod correctness_regressions {
         assert_eq!(decompile(b"\0"), "-- Roblox could not compile this script");
     }
 
-    /// Attaching instruction history must not change which temporaries move.
     #[test]
     fn moving_temporaries_while_lifting_changes_no_source() {
         let bytecode = BASE64_STANDARD.decode(NESTED_LOOP_UPVALUE_REBIND).unwrap();
@@ -4742,9 +4120,6 @@ mod correctness_regressions {
 
         assert!(
             !output.lines().any(|line| {
-                // A snapshot inside rebuild after it assigns the new table is
-                // valid (and can be required before a dynamic callee lookup).
-                // The stale-cell regression hoisted it into the enclosing run.
                 line.starts_with("\tlocal ") && line.ends_with(&stale_alias_suffix)
             }),
             "must not snapshot the captured table before the loop:\n{output}"
@@ -4842,8 +4217,6 @@ mod fresh_closure_gate_tests {
         AD { op_code, a, d, aux: 0 }
     }
 
-    /// Main shares a closure (proto 3) and makes proto 1, a function with one
-    /// parameter whose `body` makes proto 2, capturing one value with `capture`.
     fn chunk(body: Vec<Instruction>, shares: bool) -> Chunk<'static> {
         let mut main = vec![ad(LOP_NEWCLOSURE, 0, 0), bc(LOP_RETURN, 0, 1)];
         if shares {
@@ -4874,18 +4247,13 @@ mod fresh_closure_gate_tests {
     fn a_constant_captured_by_value_may_print_shared() {
         let body = makes_closure(vec![ad(LOP_LOADK, 2, 0)], bc(LOP_CAPTURE, 0, 2));
         assert!(may_print_shared_fresh_closures(&chunk(body.clone(), true), false));
-        // Without sharing anywhere (-O0), no literal is told apart.
         assert!(!may_print_shared_fresh_closures(&chunk(body.clone(), false), false));
-        // A capture whose reads Luau folded is -O1 code all the same.
         assert!(may_print_shared_fresh_closures(&chunk(body.clone(), false), true));
-        // So is a chunk with an import or a constant operand and no shared
-        // closure at all.
         for o1 in [ad(LOP_GETIMPORT, 2, 0), bc(LOP_ADDK, 2, 2), ad(LOP_JUMPXEQKS, 2, 0)] {
             let mut chunk = chunk(body.clone(), false);
             chunk.functions[0].instructions.insert(0, o1);
             assert!(may_print_shared_fresh_closures(&chunk, false));
         }
-        // `LOADN` is no evidence: -O0 loads a `for` loop's implicit step so.
         let mut chunk = chunk(body, false);
         chunk.functions[0].instructions.insert(0, ad(LOP_LOADN, 2, 1));
         assert!(!may_print_shared_fresh_closures(&chunk, false));

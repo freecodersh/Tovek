@@ -8,22 +8,15 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::{versions::Constructed, RegisterGroups};
 use crate::{function::Function, ssa::inline::{Reads, Usages}};
 
-/// The versions of a function whose register locals are minted from `lifted`
-/// on, its upvalues first. No closure captures one of its registers by
-/// reference.
 #[derive(Debug, Clone)]
 pub struct Straight {
     node: NodeIndex,
     lifted: u64,
     first_id: u64,
-    /// The version each register holds.
     current: Vec<Option<RcLocal>>,
-    /// The register of every version, and its reads.
     registers: Vec<usize>,
     reads: Vec<Reads>,
-    /// The versions of every incoming upvalue.
     cells: Vec<(RcLocal, FxHashSet<RcLocal>)>,
-    /// The registers read before they are written, and their versions.
     entry: Vec<(usize, RcLocal)>,
     statements: usize,
     captures_cell: bool,
@@ -55,7 +48,6 @@ impl Straight {
         register
     }
 
-    /// The id of the next version, of `register` if it is one's.
     fn number(&mut self, register: usize) -> u64 {
         self.registers.push(register);
         self.reads.push(Reads::default());
@@ -88,7 +80,6 @@ impl Straight {
     }
 
     pub fn statement(&mut self, statement: &mut Statement) {
-        // A closure may capture the variable it is assigned to.
         let mut closure = None;
         match statement {
             Statement::Assign(assign) => match (&assign.left[..], &assign.right[..]) {
@@ -157,7 +148,6 @@ impl Straight {
         function.usages = Some(Usages::of(function, self.reads));
         if self.captures_cell { crate::ssa::close_provenance::record(function, &FxHashMap::default()); }
         let cells = self.cells.into_iter().map(|(upvalue, mut versions)| {
-            // As often as the general construction: their order reaches coalescing.
             if versions.len() > 1 {
                 for _ in 0..3 { versions = versions.into_iter().collect(); }
             }

@@ -57,8 +57,6 @@ pub struct ConditionalSequencePattern {
 pub struct GenericForNextPattern {
     body_node: NodeIndex,
     res_locals: Vec<ast::RcLocal>,
-    // generator is not necessarily a local in Luau
-    // it is commonly something like: `generator or __get_builtin("iter")`
     generator: ast::RValue,
     state: ast::RcLocal,
     internal_control: ast::RcLocal,
@@ -114,9 +112,6 @@ fn single_assign(block: &ast::Block) -> Option<&ast::Assign> {
     }
 }
 
-/// Match edge transports without cloning their expression trees. Collecting
-/// into a map preserves the original distinct-key count and last-value-wins
-/// behavior even for hand-built edges with repeated destinations.
 fn argument_refs(arguments: &[(ast::RcLocal, ast::RValue)]) -> FxHashMap<&ast::RcLocal, &ast::RValue> {
     arguments.iter().map(|(local, value)| (local, value)).collect()
 }
@@ -126,7 +121,6 @@ fn match_conditional_sequence(
     node: NodeIndex,
     captured: &impl Fn(&ast::RcLocal) -> bool,
 ) -> Option<ConditionalSequencePattern> {
-    // TODO: check if len() == 1?
     let block = function.block(node).unwrap();
     if let Some(r#if) = block.last().and_then(|s| s.as_if()) {
         let first_condition = &r#if.condition;
@@ -151,10 +145,6 @@ fn match_conditional_sequence(
                 {
                     if second_block.len() == 2 {
                         if let ast::Statement::Assign(assign) = &second_block[0] {
-                            // Ordinary SSA definitions cannot be read on the
-                            // skipped path except through the checked phi edge.
-                            // Captured versions share storage: hoisting this
-                            // write would change the cell even when skipped.
                             let values_written = assign.values_written();
                             if values_written.len() == 1
                                 && !captured(values_written[0])
@@ -286,7 +276,6 @@ pub struct ConditionalChanges {
 pub fn structure_conditionals_with_changes(function: &mut Function, captured: &impl Fn(&ast::RcLocal) -> bool) -> ConditionalChanges {
     let mut did_structure = false;
     let mut topology_changed = false;
-    // TODO: does this need to be in dfs post order?
     let mut dfs = DfsPostOrder::new(function.graph(), function.entry().unwrap());
     while let Some(node) = dfs.next(function.graph()) {
         if simplify_condition(function, node) {
@@ -298,7 +287,6 @@ pub fn structure_conditionals_with_changes(function: &mut Function, captured: &i
         }
 
         if let Some(pattern) = match_conditional_sequence(function, node, captured)
-            // TODO: can we continue?
             && &Some(pattern.second_node) != function.entry()
         {
             let second_to_sc_edges = function
@@ -313,23 +301,6 @@ pub fn structure_conditionals_with_changes(function: &mut Function, captured: &i
                 .collect::<Vec<_>>();
             assert!(first_to_sc_edges.len() == 1);
             let first_to_sc_edge = first_to_sc_edges[0].id();
-            // Merging `first` and `second` collapses both of their edges to the
-            // short-circuit node into a single edge, so the merged edge can only
-            // carry ONE set of arguments. The rewrite below overwrites `first`'s
-            // arguments with `second`'s. That is only sound when `first`'s value
-            // for a shared parameter is the same as `second`'s (a genuine
-            // short-circuit) — otherwise `first` carried a *distinct* early-exit
-            // result that would be silently destroyed.
-            //
-            // The signature of such a distinct early exit is a constant literal
-            // on `first`'s edge that differs from `second`'s value, e.g.
-            // `if (A or B) then return true` lifts to `first -> sc(X = true)`
-            // while the fall-through computes `X = CanCollide and ...`. Clobbering
-            // `X = true` turns `(A or B) or rest` into `not (A or B) and rest`
-            // (observed: QuickTeleport `isGroundHit` excluding floor-hitbox parts).
-            // When that happens, bail out and leave the conditional for
-            // `structure_bool_conditional` / `make_bool_conditional`, which
-            // reconstruct it as a correct `or`/`and`.
             let clobber_destroys_value = function
                 .graph()
                 .edge_weight(first_to_sc_edge)
@@ -341,9 +312,6 @@ pub fn structure_conditionals_with_changes(function: &mut Function, captured: &i
                             .iter()
                             .find(|(k2, _)| k2 == k)
                             .is_some_and(|(_, v2)| v2 != v)
-                        // The only differing value an and/or merge can retain
-                        // is its own short-circuit operand. An unrelated local
-                        // is just as observable as a differing literal.
                         && pattern.final_condition.as_binary()
                             .is_none_or(|binary| binary.left.as_ref() != v)
                 });
@@ -379,7 +347,6 @@ pub fn structure_conditionals_with_changes(function: &mut Function, captured: &i
                 }
                 if pattern.inverted {
                     let removed_if = removed_block.last_mut().unwrap().as_if_mut().unwrap();
-                    // TODO: unnecessary clone?
                     removed_if.condition =
                         ast::Unary::new(removed_if.condition.clone(), UnaryOperation::Not)
                             .reduce_condition();
@@ -401,8 +368,6 @@ pub fn structure_conditionals_with_changes(function: &mut Function, captured: &i
     ConditionalChanges { changed: did_structure, topology_changed }
 }
 
-/// The value-exact `and`/`or` form of the select ending at `node`'s `if`
-/// (`ast::select_value`, shared with the de-inliners).
 fn make_bool_conditional(
     function: &mut Function,
     node: NodeIndex,
@@ -410,7 +375,6 @@ fn make_bool_conditional(
     else_value: ast::RValue,
     result: &ast::RcLocal,
 ) -> Option<ast::RValue> {
-    // A helper and its copies keep one form until they are compared.
     let copied = |value: &ast::RValue| function.globals.is_copied(ast::source_lines::value(value));
     let compared = function.inlined_elsewhere || copied(&then_value) || copied(&else_value);
     let block = function.block_mut(node).unwrap();
@@ -426,13 +390,6 @@ fn make_bool_conditional(
     select(&mut r#if.condition, then_value, else_value)
 }
 
-/// The local a collapsed conditional's value is assigned to in its head. The
-/// target's phi parameter itself once the collapsed blocks are all its
-/// predecessors: the phi then reads only that parameter and goes. While
-/// another predecessor keeps the phi, a second definition of the parameter
-/// would leave SSA form, which destruction relies on: it joined a value live
-/// across that definition (`c, a = a, c` after `if a then a = ... end`
-/// printed as `a = c; c = a`).
 fn collapsed_value_local(
     function: &Function,
     param: &ast::RcLocal,
@@ -448,24 +405,12 @@ fn collapsed_value_local(
     }
 }
 
-/// `local = value`, decided on `lines`.
 fn selected(local: ast::RcLocal, value: ast::RValue, lines: ast::source_lines::SourceLines) -> ast::Statement {
     let mut assign = ast::Assign::new(vec![local.into()], vec![value]);
     assign.node_origin.1 = lines;
     assign.into()
 }
 
-// TODO: `return if g then true else false` in luau?
-// local a; if g then a = true else a = false end; return a -> return g and true or false
-// local a; if g then a = false else a = true end; return a -> return not g
-// local a; if g == 1 then a = true else a = false end; return a -> return g == 1
-/// Collapses an `if` whose arms only choose the value of one phi into a
-/// select (`c and x or y`) bound to a local, which the edges pass to the phi.
-/// A captured version (`captured`) shares its cell with the other versions
-/// of its group: an arm assigning one writes the cell that closures see. The
-/// collapse drops the arm, so its write survives only where the phi it
-/// feeds is a cell version too (the edge or the select then writes the
-/// cell); an arm writing a cell into a plain phi is kept.
 fn structure_bool_conditional(
     function: &mut Function,
     node: NodeIndex,
@@ -477,17 +422,13 @@ fn structure_bool_conditional(
             && let next_args = argument_refs(next_args)
             && edge_to_next.weight().arguments.iter().all(|(p, _)| next_args.contains_key(p))
             && let Some(assign) = single_assign(function.block(assigner).unwrap())
-            // TODO: allow multiple unused (excl. first) locals in left
             && assign.left.len() == 1 && assign.right.len() == 1
             && let ast::LValue::Local(assigned_local) = &assign.left[0]
-            // In SSA the only other use the assigned local can have is its own
-            // closure's self capture, which pins the value to this block.
             && !assign.reads_own_target()
             && next_args.len() == 1 && let Ok((param, ast::RValue::Local(arg))) = edge_to_next.weight().arguments.iter().exactly_one()
             && arg == assigned_local
             && (!captured(assigned_local) || captured(param))
         {
-            // TODO: unnecessary clone
             Some((param, assign.right[0].clone(), (*next_args[param]).clone()))
         } else {
             None
@@ -511,11 +452,9 @@ fn structure_bool_conditional(
                 })
                 .exactly_one()
             {
-                // A variable the source assigns, not one value.
                 if res_local.0.lock().4.assigned { return false; }
                 let res_local = collapsed_value_local(function, res_local, then_edge.target(), &[node]);
                 let (then_edge, else_edge) = (then_edge.id(), else_edge.id());
-                // TODO: unnecessary clones
                 let then_value = then_value.clone();
                 let else_value = else_value.clone();
 
@@ -557,7 +496,6 @@ fn structure_bool_conditional(
                 match_triangle(then_edge.target(), else_edge.target(), &else_edge.weight().arguments)
         {
             let then_block = then_edge.target();
-            // A variable the source assigns, not one value.
             if res_local.0.lock().4.assigned { return false; }
             let res_local = collapsed_value_local(function, res_local, else_edge.target(), &[node, then_block]);
             let (then_edge, else_edge) = (
@@ -603,7 +541,6 @@ fn structure_bool_conditional(
                 match_triangle(else_edge.target(), then_edge.target(), &then_edge.weight().arguments)
         {
             let else_block = else_edge.target();
-            // A variable the source assigns, not one value.
             if res_local.0.lock().4.assigned { return false; }
             let res_local = collapsed_value_local(function, res_local, then_edge.target(), &[node, else_block]);
             let (then_edge, else_edge) = (
@@ -646,10 +583,8 @@ fn structure_bool_conditional(
             && let Ok(else_next) = function.successor_blocks(else_edge.target()).exactly_one()
             && then_next == else_next
             && let Some(then_assign) = single_assign(function.block(then_edge.target()).unwrap())
-            // TODO: allow multiple unused (excl. first) locals in left
             && then_assign.left.len() == 1 && then_assign.right.len() == 1
             && let Some(else_assign) = single_assign(function.block(else_edge.target()).unwrap())
-            // TODO: allow multiple unused (excl. first) locals in left
             && else_assign.left.len() == 1 && else_assign.right.len() == 1
             && let Ok((then_param, ast::RValue::Local(then_arg))) = then_edge.weight().arguments.iter().exactly_one()
             && let Ok((else_param, ast::RValue::Local(else_arg))) = else_edge.weight().arguments.iter().exactly_one()
@@ -657,17 +592,13 @@ fn structure_bool_conditional(
             && then_assign.left[0].as_local() == Some(then_arg)
             && else_assign.left[0].as_local() == Some(else_arg)
             && (captured(then_param) || !captured(then_arg) && !captured(else_arg))
-            // As in `match_triangle`: no arm may be a self-capturing closure.
             && !then_assign.reads_own_target()
             && !else_assign.reads_own_target()
         {
-            // TODO: make sure then_arg and else_arg arent used outside their respective assigner blocks
-            // and the arguments passed to next
             let then_value = then_assign.right[0].clone();
             let else_value = else_assign.right[0].clone();
             let then_block = then_edge.target();
             let else_block = else_edge.target();
-            // A variable the source assigns, not one value.
             if then_param.0.lock().4.assigned { return false; }
             let res_local = collapsed_value_local(function, then_param, then_next, &[node, then_block, else_block]);
             let (then_edge, else_edge) = (
@@ -714,21 +645,12 @@ fn structure_bool_conditional(
     } else {
         false
     }
-    //todo!();
 }
 
-// TODO: STYLE: better argument names
-// `before -> skip -> after` to `before -> after`.
-// multiple `before -> skip` edges can exist.
-// multiple `skip -> after` edges can exist, but we decide which to use based on
-// the edge index
-// updates edges
 fn skip_over_node(
     function: &mut Function,
     before_node: NodeIndex,
     skip_to_after: EdgeIndex,
-    // params from (skip_node, after_node)
-    // parameters: &[(ast::RcLocal, ast::RValue)],
 ) -> bool {
     let (skip_node, after_node) = function.graph().edge_endpoints(skip_to_after).unwrap();
     let mut did_structure = false;
@@ -752,10 +674,7 @@ fn skip_over_node(
             .arguments
             .clone();
         new_arguments.extend(skip_to_after_args.iter().cloned());
-        // TODO: eliminate duplicate arguments where possible
 
-        // all arguments in edges to a block must have the same parameters
-        // TODO: make arguments a map so order doesnt matter
         if !new_arguments
             .iter()
             .map(|(p, _)| p)
@@ -783,7 +702,6 @@ fn try_remove_unnecessary_condition(function: &mut Function, node: NodeIndex) ->
     {
         let target = then_edge.target();
         function.usages = None;
-        // TODO: check if this works (+ restructuring/src/jump.rs)
         let cond = function
             .block_mut(node)
             .unwrap()
@@ -795,10 +713,6 @@ fn try_remove_unnecessary_condition(function: &mut Function, node: NodeIndex) ->
         let new_stat = match cond {
             ast::RValue::Call(call) => Some(call.into()),
             ast::RValue::MethodCall(method_call) => Some(method_call.into()),
-            // Keep the condition as `local _ = cond` unless it is provably total:
-            // a relational/arithmetic/index/length condition still RAISES on a type
-            // mismatch even with no side effect, and dropping it loses that error
-            // (C11). `is_total_pure` is stricter than `!has_side_effects()`.
             cond if !ast::is_total_pure(&cond) => Some(
                 ast::Assign {
                     node_origin: Default::default(),
@@ -828,7 +742,6 @@ fn try_remove_unnecessary_condition(function: &mut Function, node: NodeIndex) ->
     }
 }
 
-// TODO: same as in structurer
 fn is_for_next(function: &Function, node: NodeIndex) -> bool {
     function
         .block(node)
@@ -851,10 +764,6 @@ fn is_for_body_edge(function: &Function, before: NodeIndex, body: NodeIndex) -> 
         && function.edges(before).any(|edge| edge.target() == body && edge.weight().branch_type == BranchType::Then)
 }
 
-// TODO: REFACTOR: same as match_jump in restructure, maybe can use some common code?
-// TODO: STYLE: rename to merge_blocks or something
-/// Whether `node` joins a loop's own exit with an exit from inside its body
-/// (a `break`): one predecessor is a loop header dominating another.
 fn joins_loop_exits(function: &Function, dominators: &Dominators, node: NodeIndex) -> bool {
     let dominated_by = |node: NodeIndex, by: NodeIndex| {
         dominators.dominators(node).is_some_and(|mut chain| chain.any(|dominator| dominator == by))
@@ -879,7 +788,6 @@ pub fn structure_jumps(function: &mut Function, dominators: &mut Option<Dominato
     }
     let mut did_structure = false;
     for node in function.graph().node_indices().collect_vec() {
-        // we call function.remove_block, that might've resulted in node being removed
         if function.block(node).is_some()
             && let Some(jump) = function.unconditional_edge(node)
             && let jump_target = jump.target()
@@ -888,24 +796,12 @@ pub fn structure_jumps(function: &mut Function, dominators: &mut Option<Dominato
         {
             let jump_edge = jump.id();
             let block = function.block(node).unwrap();
-            // TODO: block_is_no_op?
-            // An empty join of a loop's exits passing values on (`a, c = c, a`
-            // or `local n = 0` after `for ... if x then break end end`, folded
-            // into the next phi) holds the copies once; skipped, both the
-            // `break` and the loop's own exit would carry them, which no
-            // structure can place.
             let shared_transfer = !function.graph().edge_weight(jump_edge).unwrap().arguments.is_empty()
                 && joins_loop_exits(function, known(function, dominators), node);
             if block.is_empty() && !shared_transfer {
                 let mut remove = true;
                 for pred in function.predecessor_blocks(node).collect_vec() {
                     known(function, dominators);
-                    // An empty block immediately after FORGLOOP/FORNLOOP is the
-                    // compiler's unconditional-break body.  Collapsing it
-                    // rewires the Then arm to the follow block and erases the
-                    // source-level `break` port before provenance-aware loop
-                    // structuring sees it.  Keep this adapter intact; the
-                    // region pass will consume it as a body-side break.
                     let did = if is_for_body_edge(function, pred, node) {
                         false
                     } else {
@@ -923,16 +819,13 @@ pub fn structure_jumps(function: &mut Function, dominators: &mut Option<Dominato
                 }
             }
             if function.predecessor_blocks(jump_target).count() == 1
-                // TODO: remove args or smthn idk
                 && function.graph().edge_weight(jump_edge).unwrap().arguments.is_empty()
-                // The entry dominates whatever it leads to.
                 && (function.entry() == &Some(node)
                     || known(function, dominators)
                         .dominators(jump_target)
                         .map(|mut d| d.contains(&node))
                         .unwrap_or(false))
             {
-                // assert!(function.graph().edge_weight(jump_edge).unwrap().arguments.is_empty());
                 let edges = function.remove_edges(jump_target);
                 let body = function.remove_block(jump_target).unwrap();
                 if &Some(jump_target) == function.entry() {
@@ -962,10 +855,6 @@ mod tests {
         RcLocal::new(Local::new(Some(name.to_string())))
     }
 
-    // RcLocal identity is keyed on a creation-order id copied by Clone, so the
-    // condition and the then-value must reference the *same* RcLocal instances
-    // (as they do in real SSA) for structural equality to hold — hence `lv`
-    // clones a shared local rather than minting a fresh one.
     fn lv(local: &RcLocal) -> RValue {
         RValue::Local(local.clone())
     }
@@ -978,8 +867,6 @@ mod tests {
         Unary::new(value, UnaryOperation::Not).into()
     }
 
-    // Build a one-block function whose block ends in `if <condition>`, run
-    // make_bool_conditional, and return the rendered result expression (if any).
     fn run(condition: RValue, then_value: RValue, else_value: RValue) -> Option<String> {
         let mut function = Function::new(0);
         let node = function.new_block();
@@ -991,11 +878,6 @@ mod tests {
         make_bool_conditional(&mut function, node, then_value, else_value, &ast::RcLocal::default()).map(|r| r.to_string())
     }
 
-    // The boolean-reduction bug this fix targets: when the then-value is the whole
-    // `and`-chain condition, the legacy path only matched the chain's right operand
-    // (v2), so this produced `not (v0 and v1 and v2) and X or (v0 and v1 and v2)`
-    // (or, with a non-truthy else, was not transformed at all). It must now collapse
-    // to the clean `(v0 and v1 and v2) or else`.
     #[test]
     fn whole_and_chain_collapses_with_non_truthy_else() {
         let (v0, v1, v2, d) = (rclocal("v0"), rclocal("v1"), rclocal("v2"), rclocal("d"));
@@ -1017,9 +899,6 @@ mod tests {
         );
     }
 
-    // Using the raw condition (not reduce_condition) keeps De Morgan chains clean:
-    // `(not a and not b) or d` reduces to `not (a or b) or d`, not the verbose
-    // `not (a or b or (a or b)) or d` an `X and X` collapse would leave behind.
     #[test]
     fn de_morgan_chain_stays_clean() {
         let (a, b, d) = (rclocal("a"), rclocal("b"), rclocal("d"));
@@ -1030,9 +909,6 @@ mod tests {
         );
     }
 
-    // GUARD: a side-effecting condition (a global read can fire __index) must NOT
-    // collapse even when it equals the then-value — `if g then g else d` is kept,
-    // because `g or d` would evaluate `g` once instead of twice.
     #[test]
     fn side_effecting_condition_does_not_collapse() {
         let d = rclocal("d");
@@ -1040,8 +916,6 @@ mod tests {
         assert_eq!(run(glob(), glob(), lv(&d)), None);
     }
 
-    // The then-value unrelated to the condition (and a non-truthy else) is left
-    // untransformed — the early-return must not misfire.
     #[test]
     fn unrelated_then_value_is_not_transformed() {
         let (v0, v1, v2, e, d) = (
@@ -1055,10 +929,6 @@ mod tests {
         assert_eq!(run(chain, lv(&e), lv(&d)), None);
     }
 
-    // A local condition is safe to reuse. Equality is deliberately kept when it
-    // would be evaluated twice: `__eq` may be a metamethod with side effects or
-    // a changing result, so `if a == b then a == b else e end` cannot become
-    // `(a == b) or e` without changing observable behaviour.
     #[test]
     fn single_local_and_comparison_conditions_collapse() {
         let (v, d) = (rclocal("v"), rclocal("d"));
@@ -1069,28 +939,21 @@ mod tests {
         assert_eq!(run(eq(), eq(), lv(&e)), None);
     }
 
-    // The expression keeps an eager snapshot instead of exposing a borrowed local.
     #[test]
     fn then_condition_and_else_all_equal_keep_logical_snapshot() {
         let v = rclocal("v");
         assert_eq!(run(lv(&v), lv(&v), lv(&v)), Some("v or v".to_string()));
     }
 
-    // No-regression boundary: matching only the right operand (v2, not the whole
-    // chain) must still go through the legacy path, not be swallowed by the
-    // early-return (which fires only on whole-condition equality).
     #[test]
     fn right_operand_match_uses_legacy_path() {
         let (v0, v1, v2) = (rclocal("v0"), rclocal("v1"), rclocal("v2"));
         let chain = and(and(lv(&v0), lv(&v1)), lv(&v2));
         let x: RValue = Literal::String(b"X".to_vec()).into();
         let out = run(chain, lv(&v2), x).unwrap();
-        // still references the full chain, i.e. not wrongly collapsed to `v2 or "X"`
         assert!(out.contains("v0") && out.contains("v1"));
     }
 
-    // Symmetric case: else-value == condition -> `condition and then_value`.
-    // `if (a and b) then c else (a and b)` => `a and b and c`.
     #[test]
     fn else_equals_condition_collapses_to_and() {
         let (a, b, c) = (rclocal("a"), rclocal("b"), rclocal("c"));
@@ -1104,12 +967,9 @@ mod tests {
     #[test]
     fn else_equals_condition_single_local() {
         let (a, x) = (rclocal("a"), rclocal("x"));
-        // `if a then x else a` => `a and x` (x need not be truthy)
         assert_eq!(run(lv(&a), lv(&x), lv(&a)), Some("a and x".to_string()));
     }
 
-    // GUARD (symmetric): a side-effecting condition equal to the else-value must
-    // NOT collapse (`g and x` would read `g` once instead of twice).
     #[test]
     fn side_effecting_else_condition_does_not_collapse() {
         let x = rclocal("x");
@@ -1136,8 +996,6 @@ mod edge_argument_regressions {
             for (local, value) in expected { assert_eq!(actual[&local], &value); }
         }
 
-        // A repeated destination must use the final value when checking the
-        // second conditional's transport, exactly as the old owned map did.
         for matching_last in [false, true] {
             let mut function = Function::new(0);
             let [first, second, short, other] = std::array::from_fn(|_| function.new_block());
@@ -1200,8 +1058,6 @@ mod edge_argument_regressions {
 
     #[test]
     fn review_nonliteral_edge_argument() {
-        // Valid SSA: if a then t=b; if t then return 99 else return t
-        //            else return x. x is not the first condition a.
         let [a, b, x, t, p] = std::array::from_fn::<_, 5, _>(|_| ast::RcLocal::default());
         let mut f = Function::new(0);
         f.parameters = vec![a.clone(), b.clone(), x.clone()];
@@ -1275,9 +1131,6 @@ mod self_capture_collapses {
         ast::Closure { node_origin: Default::default(), function: Default::default(), upvalues }.into()
     }
 
-    /// `if c then d = <value> end` (the else arm when `in_else`) joining into
-    /// `return phi`, where the skipped edge passes `other`. Returns whether
-    /// the head took the collapsed value `c and <value> or other`.
     fn collapses(in_else: bool, value: impl FnOnce(&ast::RcLocal) -> ast::RValue) -> bool {
         let [condition, other, d, phi] = std::array::from_fn::<_, 4, _>(|_| ast::RcLocal::default());
         let value = value(&d);
@@ -1305,8 +1158,6 @@ mod self_capture_collapses {
         function.block(entry).unwrap().iter().any(|statement| statement.as_assign().is_some())
     }
 
-    /// `local function f() ... f ... end` in one arm: its closure is the only
-    /// definition of `f`, so the arm stays a block of its own.
     #[test]
     fn self_capturing_closure_arm_stays_in_its_block() {
         for in_else in [false, true] {
@@ -1314,7 +1165,6 @@ mod self_capture_collapses {
         }
     }
 
-    /// An ordinary closure arm still becomes `c and function() ... end or y`.
     #[test]
     fn closure_capturing_another_local_still_collapses() {
         for in_else in [false, true] {

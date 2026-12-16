@@ -18,7 +18,6 @@ fn folded_arguments_are_passed_again() {
         "near(data.y, 2, 0.5)",
         "connect(data, nil, false)",
         "connect(data, 443, true)",
-        // `value and tonumber(value)` reads the argument it tests.
         "store(\"7\")",
         "data.use(tag(\"a\"), tag(\"b\"))",
     ] {
@@ -26,9 +25,6 @@ fn folded_arguments_are_passed_again() {
     }
 }
 
-/// `checkArgs(name, kind, v)` leaves its flag out: Luau folds `(v == nil and
-/// optional) or type(v) == kind` to `type(v) == kind` for a `nil` one, which
-/// the copy keeps alone, and the flag only admits more.
 #[test]
 fn an_optional_flag_left_out_is_left_out_again() {
     const FLAG: &[u8] = include_bytes!("fixtures/deinline_optional_flag.luaubc");

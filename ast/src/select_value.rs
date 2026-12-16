@@ -8,10 +8,8 @@
 
 use crate::{Binary, BinaryOperation, Literal, RValue, Reduce, Unary, UnaryOperation};
 
-/// Whether `value` is known truthy (`Some(true)`), known falsy, or unknown.
 fn is_truthy(value: RValue) -> Option<bool> {
     match value.reduce_condition() {
-        // __len has to return number, but __unm can return any value
         RValue::Unary(Unary {
             operation: UnaryOperation::Length,
             ..
@@ -26,7 +24,6 @@ fn is_truthy(value: RValue) -> Option<bool> {
         | RValue::Table(_)
         | RValue::Closure(_) => Some(true),
         RValue::Literal(Literal::Nil | Literal::Boolean(_)) => Some(false),
-        // `x or k` is `k` wherever `x` is falsy.
         RValue::Binary(Binary { operation: BinaryOperation::Or, left, right, .. }) => {
             match (is_truthy(*left), is_truthy(*right)) {
                 (Some(true), _) | (_, Some(true)) => Some(true),
@@ -103,8 +100,6 @@ fn select(
     assumed: &dyn Fn(&RValue) -> bool,
     expressions: bool,
 ) -> Option<RValue> {
-    // An operand takes one value, so a one-result call arm (`return (f())`)
-    // reads as the plain call a caller's copy of the same select holds.
     let mut then_value = crate::untruncated(then_value);
     let mut else_value = crate::untruncated(else_value);
     if let RValue::Literal(Literal::Boolean(then_bool)) = then_value
@@ -122,42 +117,14 @@ fn select(
         };
         return Some(cond.reduce());
     }
-    // If the then-value is exactly the condition, the whole select collapses to
-    // `condition or else_value`: when the condition is truthy it evaluates to
-    // then_value (which *is* the condition), so the result is then_value;
-    // otherwise it is else_value. This is the clean form for
-    // `x = (a and b and c) or d`-style code, and it handles whole `and`-chains
-    // that the right-operand-only check below misses.
-    //
-    // The condition is used here in value position (exactly as the original
-    // then-branch used it), so it stays a plain value-preserving `reduce()`,
-    // never `reduce_condition()`. Emitting `condition or else_value` directly
-    // (rather than routing it through the `then_truthy` path, which would build
-    // `not(cond) and X or cond` and lean on the `X and X` collapse rule) keeps
-    // De Morgan chains clean: `(not a and not b) or d` reduces to
-    // `not (a or b) or d`, not the verbose `not (a or b or (a or b)) or d`.
-    //
-    // The cheap discriminant/id `==` is tested before the recursive
-    // `has_side_effects` walk so the common non-matching call short-circuits
-    // without walking. The guard ensures the condition (== then_value) is
-    // effect-free, so evaluating it once here matches the original.
     if *condition == then_value && crate::is_total_pure(&then_value) {
         let condition = std::mem::replace(condition, Literal::Nil.into());
         return Some(Binary::new(condition, else_value, BinaryOperation::Or).reduce());
     }
-    // Symmetric case: when the else-value is the condition, `if c then X else c`
-    // collapses to `c and X` (c truthy -> X; c falsy -> short-circuits to c).
-    // Unlike the then-case, X need not be truthy — `and` yields its right
-    // operand verbatim when c is truthy. Same value-position / effect-free
-    // reasoning as above (the original evaluates c twice on the falsy path, this
-    // once), and the cheap `==` gates the recursive side-effect walk.
     if *condition == else_value && crate::is_total_pure(&else_value) {
         let condition = std::mem::replace(condition, Literal::Nil.into());
         return Some(Binary::new(condition, then_value, BinaryOperation::And).reduce());
     }
-    // The same two selects under a negated condition, as a guard lays them
-    // out: `if not x then b else x` is `x or b`, `if not x then x else b` is
-    // `x and b`.
     if let RValue::Unary(Unary {
         box value,
         operation: UnaryOperation::Not,
@@ -173,9 +140,6 @@ fn select(
             return Some(Binary::new(then_value, else_value, BinaryOperation::And).reduce());
         }
     }
-    // `if c then b or k else k` is `c and b or k`, and `if c then k else b or
-    // k` is `not c and b or k`: the operands run in the same order, and
-    // whichever is falsy gives `k`. A boolean reads as a guard's.
     let falls_back = |value: &RValue, fallback: &RValue| {
         !matches!(fallback, RValue::Literal(Literal::Boolean(_)))
             && matches!(value, RValue::Binary(Binary { operation: BinaryOperation::Or, right, .. }) if **right == *fallback)
@@ -191,10 +155,6 @@ fn select(
         let chosen = Binary::new(condition.reduce_condition(), *left, BinaryOperation::And);
         return Some(Binary::new(chosen.into(), *right, BinaryOperation::Or).reduce());
     }
-    // TODO: for `v0 and v1 and v2` only the right operand v2 (and the whole
-    // chain, handled above) is recognised as truthy; inner left operands are
-    // intentionally not — `(a and b) and a or c` would not collapse and reads
-    // worse than the original if/else.
     let then_truthy = match is_truthy(then_value.clone()) {
         Some(truthy) => truthy,
         None if assumed(&then_value) => true,
@@ -218,7 +178,6 @@ fn select(
         }
         return Some(crate::IfExpression::new(condition, then_value, else_value).into());
     }
-    // TODO: if condition is `and not else_value` or `not else_value` then truthy?
     let else_truthy = is_truthy(else_value.clone()).unwrap_or_else(|| assumed(&else_value));
     let cond = if !then_truthy && !else_truthy {
         return None;
@@ -232,9 +191,6 @@ fn select(
     } else if !else_truthy {
         std::mem::replace(condition, Literal::Nil.into()).reduce_condition()
     } else {
-        // Both arms are truthy, so either polarity is exact: take the positive
-        // one (no outer `not`, `==` rather than `~=`). The select then reads
-        // the same whichever way round its branches were laid out.
         let cond = std::mem::replace(condition, Literal::Nil.into()).reduce_condition();
         match cond {
             RValue::Unary(Unary {
@@ -285,7 +241,6 @@ mod tests {
         let table = || RValue::Table(crate::Table::default());
         assert_eq!(select(global("x"), table()), "if c then x else {}");
         assert_eq!(select(table(), RValue::Literal(Literal::Nil)), "if c then {} else nil");
-        // Luau only jumps past a constant too.
         assert_eq!(select(string("x"), global("y")), "c and \"x\" or y");
         assert_eq!(select_value(&mut global("c"), table(), global("y")).unwrap().to_string(), "c and {} or y");
     }
@@ -311,8 +266,6 @@ mod tests {
 
     #[test]
     fn an_or_ending_in_a_truthy_value_is_truthy_and_folds_into_the_select() {
-        // `if not s then 0 else (f(s) or 0)`, as SSA lays out a copy of
-        // `s and f(s) or 0`, is that select again.
         let call = || RValue::Call(crate::Call::new(global("f"), vec![global("s")]));
         let zero = || RValue::Literal(Literal::Number(0.0));
         let mut condition: RValue = Unary::new(global("s"), UnaryOperation::Not).into();
@@ -328,7 +281,6 @@ mod tests {
         assert_eq!(select_value(&mut condition, Literal::Nil.into(), read()).unwrap().to_string(), "x or nil");
         let mut condition: RValue = Unary::new(read(), UnaryOperation::Not).into();
         assert_eq!(select_value(&mut condition, read(), string("b")).unwrap().to_string(), "x and \"b\"");
-        // A global read may run `__index`: it is not repeated or dropped.
         let mut condition: RValue = Unary::new(global("g"), UnaryOperation::Not).into();
         assert!(select_value(&mut condition, Literal::Nil.into(), global("g")).is_none());
     }

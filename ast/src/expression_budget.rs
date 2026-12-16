@@ -144,8 +144,6 @@ mod tests {
             global("fallback"),
         );
 
-        // Seven nodes + two for the and/or transition + three for the nested
-        // comparison.
         assert_eq!(expression_cost(&expression), 12);
         assert!(expression_cost(&expression) < MAX_COLLAPSED_EXPRESSION_COST);
     }

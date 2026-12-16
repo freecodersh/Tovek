@@ -177,8 +177,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     };
     let x = Inputs::new();
-    // A synthesized storage local for an existing closure can be emitted as
-    // `local function`; the local producer does not own the closure prototype.
     add("closure_callee_snapshot", &x, Block(vec![ret(vec![Call::new(
         closure(vec![], Block(vec![ret(vec![number(7.)])]), &[]), vec![x.choice()]
     ).into()])]), false, None)?;
@@ -526,7 +524,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         false,
         Some("local_budget"),
     )?;
-    // A nested parameter/global name may not be shadowed by an outer temporary.
     let collision = local("selectedValue1");
     add(
         "name_collision",

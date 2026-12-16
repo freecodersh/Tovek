@@ -20,7 +20,6 @@ use crate::{functions, Assign, Block, LValue, Literal, RValue, RcLocal, Statemen
 
 pub(crate) type Kept = FxHashMap<RcLocal, Literal>;
 
-/// `local v = <constant>`, as the source did not declare it.
 fn constant(statement: &Statement) -> Option<(&RcLocal, &Literal)> {
     let Statement::Assign(assign) = statement else { return None };
     match (assign.left.as_slice(), assign.right.as_slice()) {
@@ -30,8 +29,6 @@ fn constant(statement: &Statement) -> Option<(&RcLocal, &Literal)> {
     }
 }
 
-/// Whether the statements after `local`'s declaration use it only as a copy
-/// the closures in the first of them capture.
 fn captured_only(after: &[Statement], local: &RcLocal) -> bool {
     let Some(at) = after.iter().position(|statement| constant(statement).is_none()) else { return false };
     let holder = &after[at];

@@ -71,7 +71,7 @@ fn fixture(seed: usize) -> Fixture {
         assign(object, Table::default().into()),
         assign(counter, number(0.0)),
         assign(typed, Index::new(global("configuration"), string("Width")).into()),
-        assign(&local(), number(5.0)), // no retained test owner: must still become `_`.
+        assign(&local(), number(5.0)),
         assign(helper, closure(&child, vec![Upvalue::Copy(object.clone())])),
         assign(alias, Index::new(global("UI"), string("Children")).into()),
         empty_decl.into(),
@@ -138,7 +138,6 @@ type OriginSnapshot = Option<(Vec<std::sync::Arc<crate::node_origins::Input>>, b
 struct Snapshot {
     origins: Vec<OriginSnapshot>, bits: Vec<u64>, locals: Vec<u64>,
     closure_aliases: Vec<usize>, events: Vec<u32>,
-    // Kept outside PartialEq: only the occurrence classes above are compared.
     functions: Vec<usize>,
 }
 impl Snapshot {
@@ -192,8 +191,6 @@ fn snapshot(block: &Block) -> Snapshot {
     result.functions.clear();
     result
 }
-// Independent fixtures have different addresses. Number addresses by first
-// occurrence to retain the complete identity/alias pattern in the Debug shape.
 fn shape(block: &Block) -> String {
     let debug = format!("{block:?}");
     let mut remaining = debug.as_str();
@@ -211,8 +208,6 @@ fn shape(block: &Block) -> String {
     result.push_str(remaining);
     result
 }
-
-
 
 #[test]
 fn fused_facts_and_usage_match_independent_censuses_without_owners() {
@@ -279,7 +274,6 @@ fn closure_domain_masks_keep_lhs_marker_alias_order_and_duplicate_definitions() 
         vec![number(0.0)]).into()]);
     let actual = NamingPreparation::for_naming(&only_lhs, true);
     compare_preparation(&actual, &reference::prepare(&only_lhs, true));
-    // A closure in a store address runs like any other: its body counts.
     assert_eq!(actual.field_aliases[&local_ptr(&alias)], "Shared");
     assert_eq!(actual.counts[&local_ptr(&alias)].writes, 1);
     assert!(actual.definitions.contains_key(&local_ptr(&binder)));

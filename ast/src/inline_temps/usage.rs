@@ -19,7 +19,6 @@ struct Occurrence {
 }
 
 enum Occurrences {
-    // Most locals occur in only one block. Keep this case allocation-free.
     One(Occurrence),
     Many { entries: Vec<Occurrence>, next: Vec<usize> },
 }
@@ -45,7 +44,6 @@ impl Occurrences {
 
     fn finish(&mut self) {
         let Self::Many { entries, next } = self else { return; };
-        // A parent can have direct reads both before and after a child block.
         entries.sort_unstable_by_key(|entry| entry.scope);
         let mut write = 0;
         for read in 0..entries.len() {
@@ -71,8 +69,6 @@ impl Occurrences {
                 while let Some(entry) = entries.get(index).filter(|entry| entry.scope < scope.end) {
                     reads += entry.reads;
                     writes += entry.writes;
-                    // Every live entry contains a read or write, so at most
-                    // three entries can be examined before returning.
                     if reads > 1 || writes > 1 { return false; }
                     index = live(next, index + 1);
                 }
@@ -98,8 +94,6 @@ impl Occurrences {
     }
 }
 
-/// Successor deletion with path compression skips emptied descendant scopes.
-/// It never revisits a growing run of dead occurrences at every ancestor.
 fn live(next: &mut [usize], mut index: usize) -> usize {
     let mut root = index;
     while next[root] != root {
@@ -152,9 +146,6 @@ impl SubtreeUsage {
     fn block(&mut self, block: &Block) -> bool {
         let identity = block as *const Block as usize;
         let start = self.scopes.len();
-        // Shared bodies can change through an earlier sibling occurrence.
-        // Decline the index before mutating anything; retain the exact legacy
-        // traversal/counting path for such graphs.
         if self.scopes.insert(identity, Scope { start, end: start }).is_some() { return false; }
         for statement in &block.0 {
             let mut lhs_closure = false;
@@ -162,8 +153,6 @@ impl SubtreeUsage {
                 left.traverse_rvalues_ref(&mut |value| lhs_closure |= matches!(value, RValue::Closure(_)));
                 !lhs_closure
             });
-            // Mutation traverses indexed-LHS closures; the legacy usage census
-            // counts their capture operands but intentionally not their bodies.
             if lhs_closure { return false; }
             statement.visit_local_reads(&mut |local| { self.record(local, start, false); true });
             statement.visit_local_writes(&mut |local| { self.record(local, start, true); true });

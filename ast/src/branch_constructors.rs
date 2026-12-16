@@ -51,8 +51,6 @@ pub fn rebuild_branch_constructors(block: &mut Block) -> Report {
         Ok(None) => return report,
         Err(_) => return Report { budget_exhausted: true, ..report },
     };
-    // Numeric IDs retain no owners. A capture anywhere in the original tree is
-    // enough to refuse moving the table's initialization.
     let mut state = State {
         report, reserved: inventory.reserved, captured: inventory.captured,
         next_name: 0, visited: FxHashSet::default(),
@@ -71,7 +69,6 @@ struct State {
 
 impl State {
     fn function(&mut self, block: &mut Block, parameters: &[RcLocal]) {
-        // One new local plus a literal-key/local-value pair in the constructor.
         let mut frame = local_rewrite_frame(block, parameters, 2);
         self.block(block, &mut frame);
     }
@@ -119,7 +116,7 @@ impl State {
             }
             self.report.candidate_regions += 1;
             match self.rewrite(block, index, frame) {
-                Ok(inserted) => index += inserted - 1, // Reconsider the moved constructor.
+                Ok(inserted) => index += inserted - 1,
                 Err(reason) => {
                     *self.report.refused_regions.entry(reason).or_default() += 1;
                     index += 1;
@@ -156,9 +153,6 @@ impl State {
         let (key, then_value) = property_arm(&then_block, &object).ok_or("branch_shape")?;
         let (other_key, else_value) = property_arm(&else_block, &object).ok_or("branch_shape")?;
         if key != other_key || !total_literal_key(key) { return Err("branch_key"); }
-        // Pulling anonymous handlers out of dispatch/props tables creates weak
-        // helper aliases and hides their field context. Keep that layout; this
-        // is a readability refusal, not a claim that closures are effectful.
         if contains_closure(then_value) || contains_closure(else_value) {
             return Err("callback_property_layout");
         }
@@ -173,9 +167,6 @@ impl State {
         if table.0.iter().any(|(key, _)| !key.as_ref().is_none_or(total_literal_key)) {
             return Err("initializer_key");
         }
-        // The constructor already sets the property the branches overwrite:
-        // the source assigned it there, and moving the choice into the
-        // constructor would repeat the key (`{ Value = a, ..., Value = v1 }`).
         if table.0.iter().any(|(existing, _)| existing.as_ref() == Some(key)) {
             return Err("initialized_property");
         }
@@ -195,8 +186,6 @@ impl State {
         drop(then_block);
         drop(else_block);
 
-        // A fresh presentation local carries no recorded source, close or
-        // ownership evidence from the table or either selected expression.
         let selected = self.fresh(frame, Role::ConstructorPropertyValue);
         let mut declaration = Assign::new(vec![LValue::Local(selected.clone())], vec![]);
         declaration.prefix = true;
@@ -214,7 +203,6 @@ impl State {
             self.report.initializer_snapshots += 1;
         }
         constructor.right[0].as_table_mut().unwrap().0.push((Some(key), RValue::Local(selected.clone())));
-        // Fresh arm blocks avoid mutating an Arc-backed branch shared elsewhere.
         replacement.extend([declaration.into(), new_branch.into(), constructor.into()]);
         let inserted = replacement.len();
         block.0.splice(index..index + 1, replacement);
@@ -373,7 +361,6 @@ mod tests {
                 body.0[0].as_assign_mut().unwrap().right[0].as_table_mut().unwrap().0[0].1 = input.clone().into();
                 body.0.insert(0, decl(&input, Literal::Number(1.0).into()));
             }
-            // This closure exists only in an LHS address, not an assignment RHS.
             body.0.insert(body.0.len() - 1, Assign::new(vec![Index::new(
                 Call::new(captured(if capture_table { &object } else { &input }), vec![]).into(), string("X")
             ).into()], vec![Literal::Nil.into()]).into());
@@ -386,7 +373,6 @@ mod tests {
             } else {
                 assert_eq!(report.rebuilt_regions, 1);
                 assert_eq!(report.initializer_snapshots, 1);
-                // Freeze the captured read before condition() can change it.
                 assert!(body.0[1].to_string().contains("= input"));
             }
         }

@@ -64,9 +64,6 @@ pub fn one_result_builtin(id: u8) -> bool {
     id <= 131 && !matches!(id, 0 | 1 | 14 | 20 | 41 | 52 | 53 | 57 | 67 | 70 | 73 | 75 | 77)
 }
 
-/// The parameter count of every non-variadic local function whose binder
-/// is written only by its declaration, and those of them each path of
-/// which returns exactly one value.
 fn local_functions(stmts: &[Statement], writes: &FxHashMap<RcLocal, usize>, out: &mut FxHashMap<RcLocal, usize>,
     one_valued: &mut FxHashSet<RcLocal>) {
     for statement in stmts {
@@ -96,9 +93,6 @@ fn block(stmts: &mut [Statement], arity: &impl Fn(&RValue) -> Option<usize>, one
                 untruncate(call, arity);
             }
             Statement::MethodCall(call) => one_valued_last(&mut call.arguments, one),
-            // A fixed-result FASTCALL can run its fallback when the
-            // environment changes. Preserve its arity at the return boundary
-            // even if a different optimization level would spread that call.
             Statement::Return(ret) => one_valued_last(&mut ret.values, &|call| {
                 one(call) && !matches!(call.builtin_fastcall, Some((_, 2)))
             }),
@@ -122,8 +116,6 @@ fn block(stmts: &mut [Statement], arity: &impl Fn(&RValue) -> Option<usize>, one
     }
 }
 
-/// The last of `values`, where all of a call's results spread, without the
-/// parentheses adjusting it to one where it gives exactly one.
 fn one_valued_last(values: &mut [RValue], one: &impl Fn(&Call) -> bool) {
     if let Some(last) = values.last_mut()
         && let RValue::Select(Select::Call(call)) = last
@@ -135,7 +127,6 @@ fn one_valued_last(values: &mut [RValue], one: &impl Fn(&Call) -> bool) {
 }
 
 fn untruncate(call: &mut crate::Call, arity: &impl Fn(&RValue) -> Option<usize>) {
-    // A call or `...` left last would spread into the parameters the `nil`s fill.
     while call.is_inferred()
         && arity(&call.value).is_some()
         && call.arguments.len() > 1
@@ -146,8 +137,6 @@ fn untruncate(call: &mut crate::Call, arity: &impl Fn(&RValue) -> Option<usize>)
     }
     let Some(last) = call.arguments.len().checked_sub(1) else { return };
     let argument = &call.arguments[last];
-    // Only parentheses that print are dropped; a format call that prints as
-    // a backtick string is the one form adjusted.
     let interpolates = matches!(argument, RValue::MethodCall(format) if crate::formatter::prints_as_interpolation(format));
     if !(interpolates || crate::formatter::needs_truncation_parens(argument))
         || !arity(&call.value).is_some_and(|parameters| last + 1 >= parameters)
@@ -284,8 +273,6 @@ mod tests {
                 "pair((g()))",
                 "pair(a, g())",
                 "rest((g()))",
-                // A library function counts its arguments: `type()` raises
-                // where `type(nil)` is `"nil"`.
                 "type((g()))",
                 "math.abs((g()))",
                 "tonumber((g()))",
@@ -308,9 +295,7 @@ mod tests {
             inferred(vec![global("a"), nil(), nil()]),
             inferred(vec![nil(), global("b"), nil()]),
             inferred(vec![nil(), nil()]),
-            // `g()` left last would fill the parameters the `nil` fills.
             inferred(vec![global("a"), Call::new(global("g"), Vec::new()).into(), nil()]),
-            // A call the bytecode makes passes its `nil`.
             Call::new(RValue::Local(show.clone()), vec![global("a"), nil()]).into(),
         ]);
         let calls: Vec<&str> = output.lines().filter(|line| line.starts_with("show(")).collect();
@@ -332,10 +317,8 @@ mod tests {
         let emit = local("emit");
         let output = run(vec![
             declare(function(&emit, 1, false)),
-            // `emit` is written again: the call may reach another function.
             function(&emit, 3, false),
             call(RValue::Local(emit.clone()), Vec::new()),
-            // The script assigns `type`.
             Assign::new(vec![LValue::Global(Global::from("type"))], vec![global("print")]).into(),
             call(global("type"), Vec::new()),
         ]);
@@ -343,8 +326,6 @@ mod tests {
         assert!(output.contains("type((g()))"), "{output}");
     }
 
-    /// A `%*` format call passed where the callee drops the rest prints as a
-    /// backtick string; elsewhere it spreads and keeps `:format`.
     #[test]
     fn a_format_call_the_callee_truncates_prints_as_a_backtick_string() {
         let emit = local("emit");

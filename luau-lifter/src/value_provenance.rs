@@ -42,8 +42,6 @@ pub fn report(traces: &[Box<FunctionTrace>], locals: &BTreeMap<u64, RcLocal>, ma
             dependencies.entry(definition.id).or_default().extend(&definition.dependencies);
             if trace.dropped_records != 0 { incomplete_ids.insert(definition.id); }
         }
-        // Mapping is ancestry, not equality: keep both contributors even when
-        // register reuse made their values or source declarations different.
         for event in &trace.maps {
             dependencies.entry(event.to).or_default().insert(event.from);
         }

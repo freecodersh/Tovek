@@ -36,7 +36,6 @@ impl Registers {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Access {
     Read,
-    /// By a MOVE: copy propagation makes the copy's readers read the original.
     Copy,
     Write,
 }
@@ -121,7 +120,6 @@ pub(crate) fn accesses(
                 visit(Read, a);
                 visit(Read, right);
             }
-            // The control registers, and what the loop writes. They end their block.
             LOP_FORNPREP | LOP_FORGPREP | LOP_FORGPREP_INEXT | LOP_FORGPREP_NEXT | LOP_FORNLOOP | LOP_FORGLOOP => {
                 let results = if op_code == LOP_FORGLOOP { (aux & 0xff) as usize } else { 0 };
                 let Ok(last) = u8::try_from(usize::from(a) + 2 + results) else { return false };
@@ -163,8 +161,6 @@ pub(crate) fn updates_in_place(instructions: &[Instruction]) -> bool {
     false
 }
 
-/// The registers from `first` of an operand that counts one more than its
-/// values, or 0 for all up to the open ones.
 fn values(access: Access, first: u8, count: u8, open: Option<u8>, visit: &mut impl FnMut(Access, u8)) -> bool {
     let first = usize::from(first);
     let end = match (count, open) {
@@ -175,7 +171,6 @@ fn values(access: Access, first: u8, count: u8, open: Option<u8>, visit: &mut im
     (first..end).all(|register| u8::try_from(register).map(|register| visit(access, register)).is_ok())
 }
 
-/// The arguments of a call on `base`, after the `fixed` registers of its function.
 fn arguments(base: u8, fixed: u8, count: u8, open: Option<u8>, visit: &mut impl FnMut(Access, u8)) -> bool {
     let Some(first) = base.checked_add(fixed) else { return false };
     match count {
@@ -192,7 +187,6 @@ pub(crate) fn unit_length(instruction: &Instruction) -> usize {
     }
 }
 
-/// The call of a NAMECALL, or the instruction itself.
 fn call(instructions: &[Instruction], pc: usize) -> Instruction {
     let instruction = instructions[pc];
     *instructions.get(pc + unit_length(&instruction) - 1).unwrap_or(&instruction)
@@ -212,8 +206,6 @@ fn reads_open(instructions: &[Instruction], pc: usize) -> bool {
         | Instruction::BC { op_code: LOP_SETLIST, c: 0, .. })
 }
 
-/// Whether a block this is lifted into keeps a statement after copy propagation
-/// (unless its values stay open for another).
 fn keeps_statement(instruction: &Instruction) -> bool {
     !matches!(instruction,
         Instruction::BC { op_code: LOP_NOP | LOP_MOVE | LOP_PREPVARARGS | LOP_NATIVECALL | LOP_FASTCALL | LOP_FASTCALL1
@@ -262,43 +254,32 @@ pub(crate) fn successors(instructions: &[Instruction], pc: usize, end: usize, vi
 struct Operand {
     access: Access,
     register: u8,
-    /// Of a write: the block reads it twice or more, so it never is a
-    /// temporary of one reader.
     shared: bool,
-    /// Of a write: the one instruction that reads it, if nothing else can.
     reader: Option<NonZeroU32>,
 }
 
-/// The instructions of one lifted statement.
 struct Unit {
     pc: usize,
-    /// Index of its first operand; the next unit's is the end.
     operands: usize,
     nop: bool,
     opens: bool,
     reads_open: bool,
-    /// A CLOSEUPVALS, or a capture by reference.
     cell: bool,
 }
 
 #[derive(Clone, Copy, Default)]
 struct Uses {
     all: u8,
-    /// Not counting MOVEs.
     direct: u8,
     pc: u32,
 }
 
-/// The line of every instruction, and the one the function starts on, above
-/// which are those of inlined copies.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Lines<'a> {
     pub lines: &'a [Option<u32>],
     pub first: u32,
 }
 
-/// As the SSA inliner finds it: the value defined at `pc` was a variable's,
-/// evaluated above the line of its one reader.
 fn evaluated_above(instructions: &[Instruction], lines: Lines, pc: usize, reader: usize) -> bool {
     let (Some(Some(line)), Some(Some(start))) = (lines.lines.get(pc), lines.lines.get(reader)) else { return false };
     line < start && *line >= lines.first
@@ -320,15 +301,10 @@ fn evaluated_above(instructions: &[Instruction], lines: Lines, pc: usize, reader
 pub(crate) struct Plan {
     units: Vec<Unit>,
     operands: Vec<Operand>,
-    /// Of each block: its first unit, and whether no other block's statements
-    /// can come to stand before its own.
     blocks: Vec<(usize, bool)>,
-    /// Captured by reference somewhere.
     captured: Registers,
     written: Registers,
-    /// Registers of variables declared nil: the source may assign them.
     declared: Registers,
-    /// The unit being lifted, and the block's registers written so far.
     cursor: usize,
     defined: Registers,
     shared: Registers,
@@ -345,7 +321,6 @@ impl Plan {
             declared: Registers::default(),
             cursor: 0, defined: Registers::default(), shared: Registers::default(), apart: false,
         };
-        // Read in some block that has not written it yet.
         let mut exposed = Registers::default();
         let mut edges = Vec::new();
         let mut keeps = Vec::new();
@@ -397,13 +372,11 @@ impl Plan {
                 kept |= !unit.opens && keeps_statement(instruction);
                 last = pc;
                 plan.units.push(unit);
-                // The rest of the block is not lifted.
                 if stops { break; }
                 pc += unit_length(instruction);
             }
             if starts.len() > 1 {
                 keeps.push(kept);
-                // Nothing follows a jump that ends the code, but a block.
                 if start < end {
                     successors(instructions, last, end, &mut |target, conditional| {
                         if let Ok(target) = starts.binary_search(&target) { edges.push((block, target, conditional)); }
@@ -419,10 +392,6 @@ impl Plan {
         Some(plan)
     }
 
-    /// The SSA cleanup appends a block to its only predecessor when that one
-    /// leads nowhere else, once blocks without statements are skipped and a
-    /// condition whose two ways became one is gone. So a block stays apart when
-    /// two others that keep statements reach it, or its only way in is conditional.
     fn separate(&mut self, edges: &[(usize, usize, bool)], keeps: &[bool]) {
         let mut reached = vec![false; keeps.len()];
         let mut work = vec![0];
@@ -434,7 +403,6 @@ impl Plan {
         #[derive(Clone, Copy, Default)]
         struct Ways { count: usize, conditional: bool, keeper: Option<usize>, keepers: bool }
         let mut ways = vec![Ways::default(); keeps.len()];
-        // The function's entry is a block of its own, without statements.
         ways[0].count = 1;
         for &(from, target, conditional) in edges.iter().filter(|edge| reached[edge.0]) {
             let ways = &mut ways[target];
@@ -455,12 +423,10 @@ impl Plan {
             if first == end { continue; }
             let returns = matches!(instructions[self.units[end - 1].pc], Instruction::BC { op_code: LOP_RETURN, .. });
             for (register, uses) in uses.iter_mut().enumerate() {
-                // A later block may read it.
                 *uses = Uses { all: if !returns && exposed.contains(register as u8) { 2 } else { 0 }, ..Uses::default() };
             }
             for unit in (first..end).rev() {
                 let pc = self.units[unit].pc as u32;
-                // Reads come before writes.
                 for operand in self.operands[self.units[unit].operands..self.units[unit + 1].operands].iter_mut().rev() {
                     let uses = &mut uses[usize::from(operand.register)];
                     if operand.access == Access::Write {
@@ -560,7 +526,6 @@ impl Plan {
                         defined.insert(operand.register);
                         source != Some(operand.register)
                     }
-                    // A scan from here stays after the definition.
                     Access::Read | Access::Copy => {
                         source.is_some() || defined.contains(operand.register) || self.is_closed(operand.register)
                     }
@@ -574,13 +539,10 @@ impl Plan {
     }
 }
 
-/// Whether the lifter reads `register` here as an ordinary operand (and, for a
-/// `literal`, one whose place and reduction do not depend on the others').
 fn takes_value(instruction: &Instruction, register: u8, literal: bool) -> bool {
     match *instruction {
         Instruction::BC { op_code: LOP_CAPTURE, .. } => false,
         Instruction::BC { op_code: LOP_SETLIST, a, .. } => a != register,
-        // A function stored under its own name may move there (`assignment_preserves_function_name`).
         Instruction::BC { op_code: LOP_SETTABLE, c, .. } => !literal || c != register,
         Instruction::BC { op_code: LOP_MOVE | LOP_AND | LOP_OR | LOP_ANDK | LOP_ORK | LOP_NOT | LOP_MINUS | LOP_LENGTH
             | LOP_NEWCLASSMEMBER, .. } => !literal,
@@ -604,8 +566,6 @@ mod tests {
         Instruction::AD { op_code, a, d, aux: 0 }
     }
 
-    /// The statements lifted from all blocks, how many values moved, and where
-    /// the versions and first reads of those and of the copies are numbered.
     fn lift(instructions: Vec<Instruction>) -> (Vec<String>, usize, Vec<(usize, bool)>) {
         let first = ast::current_local_id();
         let function = Function { max_stack_size: 8, num_parameters: 2, num_upvalues: 0, is_vararg: false, flags: 0,
@@ -627,34 +587,27 @@ mod tests {
 
     #[test]
     fn temporaries_of_one_reader_move_in_order_of_evaluation() {
-        // f(5, t[1])[2], with f and t the parameters.
         let (statements, moved, versions) = lift(vec![
             bc(LOP_MOVE, 2, 0, 0), ad(LOP_LOADN, 3, 5), bc(LOP_GETTABLEN, 4, 1, 0), bc(LOP_CALL, 2, 3, 2),
             bc(LOP_GETTABLEN, 2, 2, 1), bc(LOP_RETURN, 2, 2, 0),
         ]);
         assert_eq!(statements, ["return r0(5, r1[1])[2]"]);
-        // The literal, the two fields and the call; the copy never was one.
         assert_eq!(moved, 4);
-        // f, its copy, the literal, t, its field, the call and its field.
         assert_eq!(versions, [true, false, false, true, false, false, false].map(|read| (0, read)));
     }
 
     #[test]
     fn values_read_again_or_out_of_order_stay_statements() {
-        // Read twice.
         let (statements, moved, _) = lift(vec![bc(LOP_GETTABLEN, 2, 1, 0), bc(LOP_ADD, 2, 2, 2), bc(LOP_RETURN, 2, 2, 0)]);
         assert_eq!((statements.len(), moved), (2, 1));
-        // A register the copy reads is written before its reader.
         let (statements, ..) = lift(vec![
             bc(LOP_MOVE, 2, 0, 0), bc(LOP_GETTABLEN, 0, 1, 0), bc(LOP_CALL, 2, 1, 1), bc(LOP_RETURN, 0, 2, 0),
         ]);
         assert_eq!(statements, ["r2 = r0", "r0 = r1[1]", "r2()", "return r0"]);
-        // Only the last evaluated moves; locals are numbered as they are named.
         let (statements, ..) = lift(vec![
             bc(LOP_GETTABLEN, 3, 0, 0), bc(LOP_GETTABLEN, 2, 1, 0), bc(LOP_CALL, 2, 2, 1), bc(LOP_RETURN, 0, 1, 0),
         ]);
         assert_eq!(statements, ["r2 = r0[1]", "r1[1](r2)", "return"]);
-        // `math.pi` may run code where it prints, so nothing moves past it.
         let (statements, ..) = lift(vec![
             ad(LOP_LOADK, 2, 1), bc(LOP_GETTABLEN, 3, 1, 0), bc(LOP_CALL, 0, 1, 1), bc(LOP_RETURN, 2, 3, 0),
         ]);
@@ -663,21 +616,17 @@ mod tests {
 
     #[test]
     fn copies_and_literals_wait_only_within_their_block_and_cell() {
-        // Captured by reference: the copy is a snapshot of the cell.
         let mut capture = vec![bc(LOP_MOVE, 2, 0, 0), bc(LOP_CALL, 2, 1, 1), bc(LOP_RETURN, 0, 1, 0)];
         assert_eq!(lift(capture.clone()).0, ["r0()", "return"]);
         capture.insert(2, bc(LOP_CAPTURE, 1, 0, 0));
         let plan = super::Plan::new(&capture, Default::default(), &[0], 8).unwrap();
         assert!(plan.is_captured(0) && !plan.is_captured(2));
-        // Read by the other block too.
         let (statements, ..) = lift(vec![
             ad(LOP_LOADN, 2, 7), ad(LOP_JUMPIF, 0, 1), bc(LOP_RETURN, 2, 2, 0), bc(LOP_RETURN, 2, 2, 0),
         ]);
         assert!(statements.contains(&"r2 = 7".to_string()), "{statements:?}");
     }
 
-    /// What SSA construction leaves of a function with one upvalue, versions
-    /// numbered as they appear, and the register of each.
     fn constructed(instructions: &[Instruction], in_versions: bool) -> (Vec<String>, Vec<usize>, usize) {
         use ast::LocalRw;
         ast::reset_local_ids();
@@ -710,11 +659,8 @@ mod tests {
     #[test]
     fn one_block_is_lifted_as_construction_writes_it() {
         for (instructions, statements) in [
-            // A value moved, a copy, an unread
-            // parameter. Updates in place take construction's other way.
             (vec![bc(LOP_GETTABLEN, 2, 1, 0), bc(LOP_MOVE, 3, 1, 0), bc(LOP_CALL, 2, 2, 2), bc(LOP_ADD, 5, 2, 2),
                 bc(LOP_MOVE, 4, 5, 0), bc(LOP_CALL, 4, 1, 1), bc(LOP_RETURN, 5, 3, 0)], 4),
-            // The upvalue read, written and read again.
             (vec![bc(LOP_GETUPVAL, 2, 0, 0), bc(LOP_ADD, 3, 2, 0), bc(LOP_SETUPVAL, 3, 0, 0), bc(LOP_GETUPVAL, 3, 0, 0),
                 bc(LOP_CALL, 3, 1, 1), bc(LOP_RETURN, 0, 1, 0)], 3),
         ] {
@@ -729,7 +675,6 @@ mod tests {
         assert!(super::Plan::new(&[bc(LOP_BREAK, 0, 0, 0)], Default::default(), &[0], 8).is_none());
         assert!(super::Plan::new(&[bc(LOP_MOVE, 8, 0, 0)], Default::default(), &[0], 8).is_none());
         assert!(super::Plan::new(&[bc(LOP_CALL, 0, 0, 1)], Default::default(), &[0], 8).is_none());
-        // The block after a last jump has no instructions.
         assert_eq!(lift(vec![bc(LOP_CALL, 0, 1, 1), ad(LOP_JUMPBACK, 0, -2)]).0, ["r0()"]);
     }
 }

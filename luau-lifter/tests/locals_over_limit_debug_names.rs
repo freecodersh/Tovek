@@ -18,7 +18,6 @@ fn decompile(bytecode: &[u8]) -> String {
         .expect("fixture decompiles")
 }
 
-/// The top-level declarations: those of the `do` blocks are scoped.
 fn top_level_declarations(source: &str) -> usize {
     source.lines().filter(|line| line.starts_with("local ")).count()
 }

@@ -19,7 +19,6 @@ use crate::{
 };
 
 const MIN_OCCURRENCES: usize = 3;
-/// The longest printed number left in place for its length alone.
 const SHORT_NUMBER: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -96,8 +95,6 @@ pub fn rehoist_constants(body: &mut Block) -> usize {
     if !repeats && !crate::functions::any(body, shares_blocks) {
         return 0;
     }
-    // Register estimation recursively examines values. Refuse an oversized
-    // tree before either analysis or mutation, using the shared emitter budget.
     if crate::lower_conditionals::validate_local_rewrite_tree(body).is_err() {
         return 0;
     }
@@ -105,7 +102,6 @@ pub fn rehoist_constants(body: &mut Block) -> usize {
     rehoist_scope_tree(body, &[])
 }
 
-/// Whether `unshare_blocks` changes this function.
 fn shares_blocks(body: &Block) -> bool {
     use triomphe::Arc;
     body.any_statement(&mut |statement| match statement {
@@ -142,7 +138,6 @@ fn reserve_local_name(local: &RcLocal, reserved: &mut FxHashSet<String>) {
         let local = local.0 .0.lock();
         local.0.as_ref().filter(|name| !reserved.contains(name.as_str())).cloned()
     };
-    // Release the local guard before inserting, as in the original collector.
     if let Some(name) = name {
         reserved.insert(name);
     }
@@ -269,10 +264,6 @@ fn rehoist_one_scope(
     if selected.is_empty() {
         return 0;
     }
-    // Local count alone is insufficient: a 180-parameter function with a
-    // 73-argument call compiles at O0, but two extra constants overflow the
-    // compiler's 255 registers. Include hidden loop registers and expression
-    // scratch, and retain the shared margin for later emitter rewrites.
     selected.truncate(crate::lower_conditionals::local_rewrite_frame(body, parameters, 0).headroom);
     if selected.is_empty() {
         return 0;
@@ -536,8 +527,6 @@ mod tests {
         RValue::Literal(Literal::Number(value))
     }
 
-    /// Durations that print long and have no exact fraction: the only
-    /// numbers left to hoist.
     const LONG: f64 = 0.123456789;
     const OTHER: f64 = 2.123456789;
 
@@ -573,7 +562,6 @@ mod tests {
                 if local.0.0.lock().0.as_deref() == Some("WAIT_INTERVAL"))));
     }
 
-    /// `task.wait(7 / 60)` and `task.wait(0.2)` read as well as any name.
     #[test]
     fn short_numbers_and_exact_fractions_stay_inline() {
         for value in [7.0 / 60.0, 0.2, 1e-6, 10.0] {

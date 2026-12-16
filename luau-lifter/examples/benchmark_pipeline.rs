@@ -40,8 +40,6 @@ fn chain(size: usize) -> (Block, Inputs, u64) {
     (body, inputs, locals[0].stable_id())
 }
 
-// Old schedule restricted to this probe's return/closure-only fixture. Every
-// descendant is revisited by replace_locals for every enclosing closure.
 fn old_link(body: &mut Block, inputs: &Inputs) {
     for statement in &mut body.0 {
         statement.traverse_rvalues(&mut |value| {
@@ -83,7 +81,6 @@ fn main() {
     assert!(size > 0 && repeats > 0);
     let ranges = (0..size).map(|i| (0u8, i * 2, i * 2 + 2)).collect::<Vec<_>>();
     let mut rows = Vec::new();
-    // Alternate old/new order each round to avoid systematically favoring one.
     for round in 0..repeats {
         for current in if round % 2 == 0 { [false, true] } else { [true, false] } {
             let mut fixture = (mode == "link").then(|| chain(size));

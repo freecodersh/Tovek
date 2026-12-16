@@ -32,17 +32,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{Binary, BinaryOperation, Block, LValue, Literal, RValue, Select, Statement, Traverse};
 
-/// The largest denominator spelled.
 const MAX_DENOMINATOR: u64 = 1000;
-/// Numerators stay below 2^31.
 const MAX_NUMERATOR: u64 = 1 << 31;
-/// A decimal with fewer significant digits reads as well as any fraction
-/// (`0.35`, `0.125`).
 const MIN_SIGNIFICANT_DIGITS: usize = 10;
-/// Denominators sources divide by for a reason of their own, in order of
-/// preference: frames or seconds per minute, color channels, degrees, screen
-/// sizes. (A denominator of 100 or 1000 never shows: such a fraction is a
-/// short decimal.)
 const PREFERRED_DENOMINATORS: [u64; 5] = [60, 255, 360, 1080, 1920];
 
 /// `(p, q)` with `p / q` bit-equal to `value`, `q <= 1000`, `|p| < 2^31`, in
@@ -58,9 +50,7 @@ pub fn exact_fraction(value: f64) -> Option<(i64, u64)> {
     Some((if value < 0.0 { -(p as i64) } else { p as i64 }, q))
 }
 
-/// [`exact_fraction`] of a magnitude, with the length of its decimal.
 fn lowest_fraction(magnitude: f64) -> Option<(u64, u64, usize)> {
-    // `p >= 1` and `q <= 1000` reach no lower than 1/1000; `p < 2^31` no higher.
     if !(1.0 / MAX_DENOMINATOR as f64..MAX_NUMERATOR as f64).contains(&magnitude) || magnitude.fract() == 0.0 {
         return None;
     }
@@ -77,8 +67,6 @@ fn spelled_length(p: u64, q: u64) -> usize {
     digits(p) + " / ".len() + digits(q)
 }
 
-/// Digits of a shortest decimal (`0.016666666666666666`, `1.5e-7`) from its
-/// first nonzero one, the exponent aside.
 fn significant_digits(decimal: &str) -> usize {
     let mantissa = decimal.split('e').next().unwrap_or(decimal);
     mantissa.bytes().filter(u8::is_ascii_digit).skip_while(|&digit| digit == b'0').count()
@@ -88,10 +76,7 @@ fn digits(value: u64) -> usize {
     value.checked_ilog10().map_or(1, |log| log as usize + 1)
 }
 
-/// The first continued-fraction convergent of `magnitude` (a positive normal
-/// double in range) whose division gives `magnitude` back exactly.
 fn convergent(magnitude: f64) -> Option<(u64, u64)> {
-    // magnitude = mantissa / 2^shift exactly; in range, 22 <= shift <= 62.
     let bits = magnitude.to_bits();
     let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
     let shift = 1075 - (bits >> 52) as u32;
@@ -112,38 +97,11 @@ fn convergent(magnitude: f64) -> Option<(u64, u64)> {
     None
 }
 
-/// The exact fractions of a chunk's number constants, by magnitude. Every
-/// number literal that is not an integer comes from a `NUMBER` constant (an
-/// integer one is `Literal::Integer`, a `LOADN` an integer), so the table
-/// holds every literal the pass can spell, and a chunk with none (most of
-/// them) is not walked at all.
-///
-/// A fraction prints over a multiple `D` of its lowest denominator `q` when
-/// that is the denominator its source most likely divided by. A unit
-/// fraction never moves: `1 / 30` and `1 / 240` are how sources write rates
-/// and steps. Of the others, call a fraction odd when `q` is above 60 or has
-/// a prime factor above 5 (`38 / 51`, `373 / 480`: lowest forms nobody
-/// writes), plain otherwise (`7 / 15`).
-/// 1. An odd fraction takes a [`PREFERRED_DENOMINATORS`] multiple: when `q`
-///    has a prime factor above 5 (`38 / 51` is `190 / 255`), or when at least
-///    two odd fractions of the chunk divide `D` (a layout in 1920x1080
-///    ratios: `373 / 480` is `1492 / 1920` beside `589 / 960`). The most odd
-///    fractions dividing it, then the preferred order, choose among several.
-/// 2. Then a fraction alone with its lowest denominator follows a preferred
-///    or odd denominator at least two other fractions of the chunk now print
-///    with (a cutscene timed in sixtieths: `7 / 15` is `28 / 60` beside
-///    `11 / 60` and `67 / 60`); the most used one wins, then the smaller. A
-///    plain denominator is no source divisor however often it is used:
-///    `2 / 3` beside `1 / 9` and `2 / 9` stays.
-///
-/// The spelling must still be shorter than the decimal. The rationals are
-/// equal, so `p·k / (q·k)` divides to the same double (checked anyway).
 #[derive(Default)]
 pub struct Fractions(FxHashMap<u64, (u64, u64)>);
 
 impl Fractions {
     pub fn of_constants(constants: impl IntoIterator<Item = f64>) -> Self {
-        // (magnitude bits, lowest p, lowest q, decimal length, spelled p, spelled q)
         let mut fractions = Vec::new();
         let mut seen = FxHashSet::default();
         for constant in constants {
@@ -160,9 +118,7 @@ impl Fractions {
         Self(fractions.into_iter().map(|(bits, .., p, q)| (bits, (p, q))).collect())
     }
 
-    /// The two steps of the rule above, in place on `fractions`' spellings.
     fn prefer_source_denominators(fractions: &mut [(u64, u64, u64, usize, u64, u64)]) {
-        // `p·(d/q) / d` when that is a shorter, bit-equal spelling.
         let respelled = |&(bits, p, q, decimal, ..): &(u64, u64, u64, usize, u64, u64), d: u64| {
             let k = d / q;
             (p > 1 && d % q == 0 && k >= 2 && p * k < MAX_NUMERATOR && spelled_length(p * k, d) < decimal
@@ -170,14 +126,12 @@ impl Fractions {
                 .then_some((p * k, d))
         };
         let odd = |q: u64| q > 60 || !five_smooth(q);
-        // The lowest denominators of the odd fractions that may move.
         let mut odd_lowest: FxHashMap<u64, usize> = FxHashMap::default();
         for &(_, p, q, ..) in fractions.iter() {
             if p > 1 && odd(q) {
                 *odd_lowest.entry(q).or_default() += 1;
             }
         }
-        // Step 1.
         for fraction in fractions.iter_mut().filter(|fraction| odd(fraction.2)) {
             let factor_above_5 = !five_smooth(fraction.2);
             let best = PREFERRED_DENOMINATORS
@@ -193,7 +147,6 @@ impl Fractions {
                 (fraction.4, fraction.5) = (p, d);
             }
         }
-        // Step 2.
         let mut used: FxHashMap<u64, usize> = FxHashMap::default();
         for &(.., d) in fractions.iter() {
             *used.entry(d).or_default() += 1;
@@ -203,7 +156,6 @@ impl Fractions {
             .filter(|&(&d, &n)| n >= 2 && (odd(d) || PREFERRED_DENOMINATORS.contains(&d)))
             .map(|(&d, &n)| (n, d))
             .collect();
-        // The most used first, then the smaller.
         denominators.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         for fraction in fractions.iter_mut().filter(|fraction| fraction.5 == fraction.2 && used[&fraction.2] == 1) {
             if let Some((p, d)) = denominators.iter().find_map(|&(_, d)| respelled(fraction, d)) {
@@ -236,7 +188,6 @@ impl Fractions {
         }
     }
 
-    /// Matched out by kind, not through `Traverse`, so a leaf costs no call.
     fn spell_value(&self, value: &mut RValue, visited: &mut FxHashSet<usize>) {
         match value {
             RValue::Literal(Literal::Number(number)) => {
@@ -246,7 +197,6 @@ impl Fractions {
                 }
             }
             RValue::Closure(closure) => {
-                // De-inline copies can share one body: spell it once.
                 if visited.insert(triomphe::Arc::as_ptr(&closure.function.0) as usize) {
                     self.spell_block(&mut closure.function.lock().body, visited);
                 }
@@ -285,7 +235,6 @@ impl Fractions {
         }
     }
 
-    /// A key: a literal names a slot and stays; a computed key is a value.
     fn spell_key(&self, key: &mut RValue, visited: &mut FxHashSet<usize>) {
         if !matches!(key, RValue::Literal(_)) {
             self.spell_value(key, visited);
@@ -293,8 +242,6 @@ impl Fractions {
     }
 }
 
-/// Whether `n` has no prime factor above 5: the denominators people write
-/// (`3`, `12`, `60`), against `51` or `7`.
 fn five_smooth(mut n: u64) -> bool {
     for factor in [2, 3, 5] {
         while n % factor == 0 {
@@ -336,7 +283,6 @@ mod tests {
         assert_eq!(exact_fraction(-fraction(13.0, 60.0)), Some((-13, 60)));
         assert_eq!(exact_fraction(fraction(999.0, 1000.0) + 0.0), None, "0.999 is short");
         assert_eq!(exact_fraction(fraction(1999.0, 997.0)), Some((1999, 997)));
-        // Lowest terms: 22/60 is 11/30.
         assert_eq!(exact_fraction(fraction(22.0, 60.0)), Some((11, 30)));
     }
 
@@ -345,7 +291,6 @@ mod tests {
         assert_eq!(exact_fraction(fraction(1000.0, 1001.0)), None);
         assert_eq!(exact_fraction(fraction(2.0, 1001.0)), None);
         assert_eq!(exact_fraction(fraction(4_294_967_295.0, 7.0)), None);
-        // One ulp away from 8/11 is no fraction.
         assert_eq!(exact_fraction(f64::from_bits(fraction(8.0, 11.0).to_bits() + 1)), None);
     }
 
@@ -356,8 +301,6 @@ mod tests {
         }
     }
 
-    /// A single-precision constant widened to double (a Roblox property set
-    /// from a `float`) has no short exact fraction.
     #[test]
     fn widened_floats_stay_raw() {
         for value in [0.3400000035762787, 0.8705882430076599, f64::from(1.0f32 / 3.0), f64::from(0.1f32)] {
@@ -370,13 +313,10 @@ mod tests {
         assert_eq!(significant_digits("0.016666666666666666"), 17);
         assert_eq!(significant_digits("1.5e-7"), 2);
         assert_eq!(significant_digits("120.25"), 5);
-        // 1/3: "1 / 3" against "0.3333333333333333".
         assert_eq!(exact_fraction(fraction(1.0, 3.0)), Some((1, 3)));
-        // 999.999 with a denominator of 1000 would need "999999 / 1000".
         assert_eq!(exact_fraction(999.999), None);
     }
 
-    /// The fractions of the constants the tests use.
     fn fractions() -> Fractions {
         Fractions::of_constants([8.0 / 11.0, 1.0 / 3.0, 7.0 / 60.0, 0.5, 2.0])
     }
@@ -396,8 +336,6 @@ mod tests {
         local.into()
     }
 
-    /// The spelling groups like any division: `x * (8 / 11)` keeps its
-    /// parentheses, `8 / 11 * x` needs none.
     #[test]
     fn spellings_take_the_parentheses_division_needs() {
         let eight_elevenths = fraction(8.0, 11.0);
@@ -413,8 +351,6 @@ mod tests {
         assert_eq!(spelled(binary(local(), number(eight_elevenths), BinaryOperation::LessThan)), "return x < 8 / 11");
     }
 
-    /// Call arguments and table values are spelled; table keys and index
-    /// keys keep their literal; vector constants and integers are untouched.
     #[test]
     fn values_are_spelled_and_keys_vectors_and_integers_are_not() {
         let third = fraction(1.0, 3.0);
@@ -434,8 +370,6 @@ mod tests {
         Fractions::of_constants(constants.iter().copied()).0.get(&value.to_bits()).copied()
     }
 
-    /// A color channel prints over 255 on its own; a layout ratio over the
-    /// screen size once two odd fractions of the chunk agree on it.
     #[test]
     fn a_lowest_form_nobody_writes_takes_the_preferred_denominator() {
         assert_eq!(spelled_over(&[190.0 / 255.0], 190.0 / 255.0), Some((190, 255)));
@@ -445,21 +379,15 @@ mod tests {
         assert_eq!(spelled_over(&layout, 1178.0 / 1920.0), Some((1178, 1920)));
         assert_eq!(spelled_over(&layout, 814.0 / 1080.0), Some((814, 1080)));
         assert_eq!(spelled_over(&layout, 970.0 / 1080.0), Some((970, 1080)));
-        // ... and a plain fraction beside them follows the most used one.
         assert_eq!(spelled_over(&layout, 13.0 / 60.0), Some((234, 1080)));
-        // Alone, a smooth denominator is as likely the source's own; a unit
-        // fraction never moves, nor counts for another.
         assert_eq!(spelled_over(&[1492.0 / 1920.0], 1492.0 / 1920.0), Some((373, 480)));
         assert_eq!(spelled_over(&[1.0 / 240.0, 7.0 / 120.0], 7.0 / 120.0), Some((7, 120)));
         assert_eq!(spelled_over(&[1.0 / 240.0, 7.0 / 120.0], 1.0 / 240.0), Some((1, 240)));
         assert_eq!(spelled_over(&[1.0 / 51.0], 1.0 / 51.0), Some((1, 51)));
-        // No preferred multiple: the lowest form stays.
         assert_eq!(spelled_over(&[8.0 / 11.0], 8.0 / 11.0), Some((8, 11)));
         assert_eq!(spelled_over(&[1.0 / 7.0], 1.0 / 7.0), Some((1, 7)));
     }
 
-    /// `1 / 3` stays a third unless the chunk divides by one denominator
-    /// again and again.
     #[test]
     fn a_plain_fraction_follows_only_a_denominator_the_chunk_keeps_using() {
         assert_eq!(spelled_over(&[1.0 / 3.0], 1.0 / 3.0), Some((1, 3)));
@@ -469,17 +397,12 @@ mod tests {
         assert_eq!(spelled_over(&cutscene, 2.0 / 3.0), Some((40, 60)));
         assert_eq!(spelled_over(&cutscene, 107.0 / 30.0), Some((214, 60)));
         assert_eq!(spelled_over(&cutscene, 11.0 / 60.0), Some((11, 60)));
-        // Colors in 255ths carry two thirds along, unless a third is there
-        // too (thirds the chunk divides by); a plain denominator others use
-        // is no source divisor.
         let colors = [190.0 / 255.0, 200.0 / 255.0, 2.0 / 3.0];
         assert_eq!(spelled_over(&colors, 2.0 / 3.0), Some((170, 255)));
         assert_eq!(spelled_over(&[190.0 / 255.0, 200.0 / 255.0, 2.0 / 3.0, 1.0 / 3.0], 2.0 / 3.0), Some((2, 3)));
         assert_eq!(spelled_over(&[2.0 / 9.0, 4.0 / 9.0, 2.0 / 3.0], 2.0 / 3.0), Some((2, 3)));
     }
 
-    /// Every respelled fraction is the same double, and shorter than the
-    /// decimal it replaces.
     #[test]
     fn respelled_fractions_stay_exact_and_short() {
         let chunk = [190.0 / 255.0, 254.0 / 255.0, 13.0 / 51.0, 1.0 / 3.0, 1492.0 / 1920.0, 1178.0 / 1920.0, 13.0 / 60.0];
@@ -491,8 +414,6 @@ mod tests {
         }
     }
 
-    /// Spelling twice changes nothing: `8` and `11` are integers. A literal
-    /// that is no constant of the chunk is left alone.
     #[test]
     fn spelling_is_idempotent_and_limited_to_the_chunk_constants() {
         let mut body = Block(vec![Statement::Return(crate::Return::new(vec![number(fraction(8.0, 11.0))]))]);

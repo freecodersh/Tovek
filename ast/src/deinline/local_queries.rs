@@ -131,7 +131,6 @@ mod tests {
             }
             let leaves = vec![
                 Return::new(vec![value.clone()]).into(),
-                // The closure is in an indexed assignment's address, not its RHS.
                 Assign::new(vec![LValue::Index(Index::new(value.clone(), nil()))], vec![nil()]).into(),
                 SetList::new(locals[4].clone(), 1, vec![value.clone()], Some(value)).into(),
             ];

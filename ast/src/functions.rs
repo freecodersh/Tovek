@@ -13,8 +13,6 @@ use crate::{Block, Closure, Function, LValue, RValue, RcLocal, Select, Statement
 
 type Handle = ByAddress<Arc<Mutex<Function>>>;
 
-/// A function below a body, and the one it is created in: its index, or
-/// [`BODY`].
 struct Found {
     function: Handle,
     creator: usize,
@@ -24,12 +22,10 @@ const BODY: usize = usize::MAX;
 
 struct Below {
     functions: Vec<Found>,
-    /// The further places a function is created in: both indices.
     again: Vec<(usize, usize)>,
 }
 
 thread_local! {
-    /// The chunk body [`Chunk`] found the functions of, by address, and them.
     static CHUNK: RefCell<Option<(usize, Rc<Below>)>> = const { RefCell::new(None) };
 }
 
@@ -192,8 +188,6 @@ pub struct Marked {
     around: FxHashMap<usize, Mark>,
 }
 
-/// Whether there is work in a function's `own` body, or one created there or
-/// further `inner`.
 #[derive(Clone, Copy, Default)]
 pub struct Mark {
     pub own: bool,
@@ -443,12 +437,9 @@ mod tests {
         assert_eq!(names(&mut body), [2, 4, 1, 3, 7, 5]);
         let known = Chunk::of(&body);
         assert_eq!(names(&mut body), [2, 4, 1, 3, 7, 5]);
-        // Another body is not the known chunk.
         assert_eq!(names(&mut Block(vec![returning(9.0)])), [9]);
         drop(known);
-        // `shared` is created twice.
         assert!(!unshared(&body));
-        // The chunk's body, and the function creating `return 3`.
         let mut creating = Vec::new();
         each_creating(&body, |body, _| creating.push(body.0.len()));
         assert_eq!(creating, [3, 2]);
@@ -461,14 +452,12 @@ mod tests {
         body.0.pop();
         let deep = marked(&body, |body| matches!(body.0.as_slice(), [Statement::Return(ret)]
             if matches!(ret.values.as_slice(), [RValue::Literal(Literal::Number(name))] if *name == 3.0)));
-        // The function of `return 3` and the one creating it.
         assert!(!deep.is_empty() && !deep.body.own && deep.around.len() == 2);
         let mut visited = Vec::new();
         deep.each_inner_first(&mut body, |body, _| visited.push(body.0.len()));
         marked(&body, |body| body.0.len() == 2).each_inner_first(&mut body, |body, _| visited.push(body.0.len()));
         assert_eq!(visited, [1, 2, 2]);
         assert!(any(&body, |body| body.0.len() == 2) && !any(&body, |body| body.0.len() == 9));
-        // Functions are listed until found anew.
         let _known = Chunk::of(&body);
         assert!(Chunk::unless_known(&body).is_none());
         body.0.remove(0);

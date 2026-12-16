@@ -10,15 +10,11 @@ use crate::{
     RValue, RcLocal, Select, Statement, Table, Traverse, UnaryOperation,
 };
 
-// Lua syntactic keywords. A generated name must never be one of these.
 const RESERVED_KEYWORDS: &[&str] = &[
     "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in",
     "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
 ];
 
-/// Stable identity of a local, based on the address of its backing allocation.
-/// Using the address (instead of cloning the `Arc`) avoids inflating the
-/// strong count, which `name_one` relies on to detect unused locals.
 fn local_ptr(local: &RcLocal) -> usize {
     &*local.0 .0 as *const _ as usize
 }
@@ -44,10 +40,8 @@ struct Hint {
     role: NameRole,
 }
 
-/// Score of a name derived only from the parameter's bytecode type.
 const TYPE_HINT_SCORE: u8 = 20;
 
-/// Score of a name a local takes from the parameter it is passed to.
 const ARGUMENT_HINT_SCORE: u8 = 30;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -57,8 +51,6 @@ pub struct NameLocalOptions {
     pub vector_spelling: crate::materialize_vectors::VectorSpelling,
 }
 
-/// Turn an arbitrary hint string (a field name, service name, type name, ...)
-/// into a valid local identifier, or `None` if it can't be used.
 fn sanitize_with_case(raw: &str, case: IdentifierCase) -> Option<String> {
     let mut chars: Vec<char> = raw
         .chars()
@@ -67,8 +59,6 @@ fn sanitize_with_case(raw: &str, case: IdentifierCase) -> Option<String> {
     if chars.is_empty() {
         return None;
     }
-    // Spelled on the sanitized identifier, so every character considered is
-    // one we can actually emit (see `name_spelling::lower_camel_in_place`).
     match case {
         IdentifierCase::LowerCamel => crate::name_spelling::lower_camel_in_place(&mut chars),
         IdentifierCase::Pascal if chars[0].is_ascii_lowercase() => {
@@ -76,42 +66,24 @@ fn sanitize_with_case(raw: &str, case: IdentifierCase) -> Option<String> {
         }
         _ => {}
     }
-    // identifiers can't start with a digit
     if chars[0].is_ascii_digit() {
         chars.insert(0, '_');
     }
     let name: String = chars.into_iter().collect();
-    // `self` is rejected here (it is not a Lua keyword, so it is not in
-    // RESERVED_KEYWORDS): a local accidentally named `self` (e.g. an
-    // index/field hint on `t.self`, or a global named `self`) would trip
-    // recover_methods' `block_mentions_self_name` guard and the formatter's
-    // colon-method detection, silently suppressing legitimate `T:method()`
-    // recovery (§2.8). `self` is only ever produced deliberately by
-    // recover_methods, never by name inference.
     if name == "_" || name == "self" || RESERVED_KEYWORDS.contains(&name.as_str()) {
         return None;
     }
     Some(name)
 }
 
-/// A name derived from evidence (a field key, a child, a callee's noun):
-/// lowerCamelCase, without the private `_` of the token it was read from. It
-/// keeps the evidence's word even when that spells a builtin (`type`), so
-/// names composed from it read right (`types`, `typeByName`); only the binding
-/// that finally takes it reads the alternative (`kind`, see
-/// [`crate::name_spelling::binding_spelling`]).
 fn sanitize(raw: &str) -> Option<String> {
     sanitize_with_case(crate::name_spelling::strip_private(raw), IdentifierCase::LowerCamel)
 }
 
-/// A local that aliases a global (`local type = type`) is spelled exactly as
-/// the global it holds, builtins included: the namers' reservations keep it
-/// from capturing any read of the global itself.
 fn sanitize_global(raw: &str) -> Option<String> {
     sanitize_with_case(raw, IdentifierCase::LowerCamel)
 }
 
-/// Roblox service/module locals in source are commonly PascalCase.
 fn sanitize_pascal(raw: &str) -> Option<String> {
     sanitize_with_case(raw, IdentifierCase::Pascal)
 }
@@ -130,18 +102,10 @@ fn sanitize_preserve(raw: &str) -> Option<String> {
 /// `sanitize`. NO singularization — `self.items = p` means `p` *is* the
 /// collection, so `items` is the right name.
 pub(crate) fn param_name_from_field_key(key: &str) -> Option<String> {
-    // Keys that carry no more meaning than `p`. `name`/`text`/`parent`/etc. are
-    // deliberately NOT here — a param written to `.Name`/`.Text` is genuinely a
-    // name/text, which is more informative than `p`.
     const GENERIC_FIELD_KEYS: &[&str] = &[
         "value", "val", "v", "data", "item", "key", "index", "self", "type", "result", "arg", "n",
     ];
     let sanitized = sanitize_with_case(key.trim_start_matches('_'), IdentifierCase::LowerCamel)?;
-    // Strip a trailing type/index digit exactly as `constructor_type_name` does
-    // (`BackgroundColor3` -> `backgroundColor`, `Part0` -> `part`): kept, the
-    // digit chains into a misleading doubly-numeric `backgroundColor33` once the
-    // collision disambiguator appends its own counter. Only strip when a
-    // multi-char stem survives, so an all-digit key keeps its sanitized form.
     let trimmed = sanitized.trim_end_matches(|c: char| c.is_ascii_digit());
     let name = if trimmed.len() >= 2 {
         trimmed.to_string()
@@ -151,15 +115,9 @@ pub(crate) fn param_name_from_field_key(key: &str) -> Option<String> {
     if name.len() < 2 || GENERIC_FIELD_KEYS.contains(&name.as_str()) {
         return None;
     }
-    // A key spelling a builtin (`.Shared`, `.Error`) names its value as any
-    // other derived name does: the binding reads the alternative.
     Some(name)
 }
 
-/// A stored signal connection, named after its event when the signal is one
-/// (`part.Touched:Connect(..)` -> `touchedConnection`,
-/// `humanoid:GetPropertyChangedSignal("Health"):Connect(..)` ->
-/// `healthChangedConnection`).
 fn connection_name(signal: &RValue) -> String {
     let event = match signal {
         RValue::Index(index) => index_key(index).map(str::to_string),
@@ -178,16 +136,12 @@ fn connection_name(signal: &RValue) -> String {
         .unwrap_or_else(|| "connection".to_string())
 }
 
-/// The one string literal among `arguments`, if exactly one.
 fn single_string_key(arguments: &[RValue]) -> Option<&str> {
     let mut keys = arguments.iter().filter_map(string_literal);
     let key = keys.next()?;
     keys.next().is_none().then_some(key)
 }
 
-/// A string key read as a name: `"EmitDelay"` -> `emitDelay`,
-/// `"Transparency_Duration"` -> `transparencyDuration`. Keys that name nothing
-/// (`"Value"`) or are not identifiers (`"rbxassetid://1"`) give none.
 fn key_name(key: &str) -> Option<String> {
     if !key.starts_with(|c: char| c.is_ascii_alphabetic())
         || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -207,14 +161,10 @@ fn key_name(key: &str) -> Option<String> {
     param_name_from_field_key(&joined)
 }
 
-/// A name derived from a "base" expression, e.g. the `Instance` in `Instance.new`
-/// or the global in `require(...)`.
 fn base_name_of(rvalue: &RValue) -> Option<String> {
     match rvalue {
         RValue::Global(global) => std::str::from_utf8(&global.0).ok().and_then(sanitize_global),
         RValue::Index(index) => index_hint(index),
-        // require(script.Parent:WaitForChild("Notification")) -> "notification":
-        // the module name lives in the trailing :WaitForChild/:FindFirstChild arg.
         RValue::MethodCall(method_call) | RValue::Select(Select::MethodCall(method_call)) => {
             method_call_hint(method_call)
         }
@@ -222,9 +172,6 @@ fn base_name_of(rvalue: &RValue) -> Option<String> {
     }
 }
 
-/// The module a `require` path names, spelled as the module is: source
-/// binds `require(script.Signal)` to `Signal` and `require(script.nameOf)` to
-/// `nameOf` (97% of public requires use the module name verbatim).
 fn module_name_of(path: &RValue) -> Option<String> {
     let name = match path {
         RValue::Global(global) => std::str::from_utf8(&global.0).ok()?,
@@ -232,7 +179,6 @@ fn module_name_of(path: &RValue) -> Option<String> {
             RValue::Literal(Literal::String(key)) => std::str::from_utf8(key).ok()?,
             _ => return None,
         },
-        // `require("@pkg/React")`, `require("./Util/init.luau")`.
         RValue::Literal(Literal::String(path)) => {
             let mut parts = std::str::from_utf8(path).ok()?.rsplit('/')
                 .map(|part| part.strip_suffix(".luau").or_else(|| part.strip_suffix(".lua")).unwrap_or(part));
@@ -255,10 +201,6 @@ fn module_name_of(path: &RValue) -> Option<String> {
     sanitize_preserve(name)
 }
 
-/// Whether `value` reads a private field (`self._light`, also behind a
-/// default: `self._light or fallback`) whose key spells `name` without its
-/// `_`: the field's own spelling is then the binding's fallback when `name`
-/// is taken (`crate::local::BindingRoles::private_stem`).
 fn reads_private_field(value: &RValue, name: &str) -> bool {
     let value = match value {
         RValue::Binary(binary) if binary.operation == BinaryOperation::Or => &*binary.left,
@@ -273,7 +215,6 @@ fn reads_private_field(value: &RValue, name: &str) -> bool {
 fn index_hint(index: &Index) -> Option<String> {
     if let RValue::Literal(Literal::String(key)) = &*index.right {
         let key = std::str::from_utf8(key).ok()?;
-        // `local create = vector.create`: a bare constructor verb names its library too.
         if let (RValue::Global(library), "create" | "new") = (&*index.left, key)
             && let Ok(library) = std::str::from_utf8(&library.0)
         {
@@ -288,12 +229,7 @@ fn call_hint(call: &Call) -> Option<String> {
     call_hint_of(&call.value, &call.arguments)
 }
 
-/// `call_hint` for a call of `callee`, which may stand in for the local alias
-/// actually called (`assignment_hint`).
 fn call_hint_of(callee: &RValue, arguments: &[RValue]) -> Option<String> {
-    // require(script.Foo) -> "Foo"; require(script.Parent) -> "parentModule"
-    // (the value is a module, not the parent Instance); require(<local>) ->
-    // "module" (the path carries no name, the value is still a module).
     if let RValue::Global(global) = callee
         && global.0.as_slice() == b"require"
         && arguments.len() == 1
@@ -304,15 +240,12 @@ fn call_hint_of(callee: &RValue, arguments: &[RValue]) -> Option<String> {
             None => Some("module".to_string()),
         };
     }
-    // A curried class factory (`scope:New("Frame") { ... }`) is still the class.
     if let RValue::MethodCall(inner) = callee
         && inner.method == "New"
         && let Some(RValue::Literal(Literal::String(arg))) = inner.arguments.first()
     {
         return std::str::from_utf8(arg).ok().and_then(sanitize);
     }
-    // Fusion's `peek` is usually bound to a local (`local peek = Fusion.peek`);
-    // it reads a state as transparently as the global does below.
     if let RValue::Local(local) = callee
         && arguments.len() == 1
         && local.0 .0.lock().0.as_deref() == Some("peek")
@@ -321,8 +254,6 @@ fn call_hint_of(callee: &RValue, arguments: &[RValue]) -> Option<String> {
     }
     if let Some((namespace, member)) = static_callee_of(callee) {
         let argument_count = arguments.len();
-        // A single-argument numeric/string/state transform is transparent for
-        // naming: `math.floor(x.Y)` is still `y`, `peek(state.Key)` is `key`.
         if argument_count == 1
             && matches!(
                 (namespace, member),
@@ -340,7 +271,6 @@ fn call_hint_of(callee: &RValue, arguments: &[RValue]) -> Option<String> {
                 return Some("typeName".to_string());
             }
             (None, "getmetatable") => return Some("metatable".to_string()),
-            // The value checked.
             (None, "assert") => return arguments.first().and_then(rvalue_hint),
             (Some("coroutine"), "running" | "create" | "wrap")
             | (Some("task"), "spawn" | "defer" | "delay") => return Some("thread".to_string()),
@@ -348,10 +278,7 @@ fn call_hint_of(callee: &RValue, arguments: &[RValue]) -> Option<String> {
             (Some("debug"), "traceback") => return Some("traceback".to_string()),
             (Some("vector"), "create") => return Some("vector".to_string()),
             (Some("buffer"), "create") => return Some("buf".to_string()),
-            // Fusion scoping helpers always yield a scope.
             (_, "scoped" | "innerScope" | "deriveScope") => return Some("scope".to_string()),
-            // A keyed getter reads the value stored under its key
-            // (`config.get(instance, "EmitDelay", 0)` -> `emitDelay`).
             (Some(_), "get" | "Get") => {
                 if let Some(name) = single_string_key(arguments).and_then(key_name) {
                     return Some(name);
@@ -359,36 +286,18 @@ fn call_hint_of(callee: &RValue, arguments: &[RValue]) -> Option<String> {
             }
             _ => {}
         }
-        // A transform verb names its product (`utils.merge(a, b)` -> `merged`,
-        // `table.clone(t)` -> `clone`). Library namespaces whose members are
-        // plain operations (`math.max`) carry no such verb and fall through.
         if !matches!(namespace, Some("math" | "string" | "os" | "bit32" | "utf8" | "coroutine"))
             && let Some(result) = verb_result_name(member)
         {
             return Some(result.to_string());
         }
     }
-    // A numeric/string coercion is transparent for naming: the wrapped value
-    // names the local. `tonumber(afkConfig.PlaceId)` -> "placeId",
-    // `tostring(inst:GetAttribute("OwnerId"))` -> "ownerId". Only a single
-    // argument is recursed (a 2-arg `tonumber(v, 16)` base-conversion carries no
-    // name and is left alone); a bare local/literal arg yields None. The local's
-    // OWN RHS is a Call (this `tonumber(..)`), which is non-movable, so naming the
-    // result is sound regardless of what the inner hint resolves to (it may be a
-    // field/method name, or a Global name for `tonumber(SomeGlobal)`).
     if let RValue::Global(global) = callee
         && matches!(global.0.as_slice(), b"tonumber" | b"tostring")
         && arguments.len() == 1
     {
         return rvalue_hint(&arguments[0]);
     }
-    // A bare time read is an instantaneous sample. The whole-tree usage pass
-    // upgrades it to `lastTime` when it is later used as the subtraction base in
-    // `os.clock() - local`; keeping the RHS-only fallback as `now` avoids calling
-    // every unrelated clock sample a persistent timestamp.
-    // The offset form (`os.clock() + delay`) is a `Binary` RHS that never reaches
-    // `call_hint`, so it correctly stays unnamed (source names those
-    // `deadline`/`elapsed`).
     if arguments.is_empty() {
         let is_time = match callee {
             RValue::Global(g) => g.0.as_slice() == b"tick",
@@ -402,8 +311,6 @@ fn call_hint_of(callee: &RValue, arguments: &[RValue]) -> Option<String> {
             return Some("now".to_string());
         }
     }
-    // Constructor-style calls read as their type:
-    //   Instance.new("Part") -> "part" ; Color3.new(...) / Color3.fromRGB(...) -> "color"
     if let RValue::Index(index) = callee
         && let RValue::Literal(Literal::String(method)) = &*index.right
     {
@@ -416,9 +323,6 @@ fn call_hint_of(callee: &RValue, arguments: &[RValue]) -> Option<String> {
             }
             return constructor_type_name(&index.left);
         }
-        // Alternate constructors (`Color3.fromRGB`, `Vector3.fromAxis`, ...) name
-        // the local after the constructor type exactly as `.new` does. Their
-        // arguments are scalars, so only the type-name fallback applies.
         if matches!(
             method,
             b"fromRGB" | b"fromHSV" | b"fromHex" | b"fromName" | b"fromAxis"
@@ -452,9 +356,6 @@ fn is_instance_compatible_placeholder(rvalue: &RValue) -> bool {
     matches!(rvalue, RValue::Literal(Literal::Nil))
 }
 
-/// Whether `name`, the hint of `value`, is only the type a constructor call
-/// builds (`Vector2.new(x, y)` -> `vector2`), not a name it was given
-/// (`Instance.new("Part")` -> `part`).
 fn is_constructor_type_name(value: &RValue, name: &str) -> bool {
     if let RValue::Call(call) | RValue::Select(Select::Call(call)) = value
         && let RValue::Index(index) = &*call.value
@@ -466,13 +367,9 @@ fn is_constructor_type_name(value: &RValue, name: &str) -> bool {
 }
 
 fn constructor_type_name(receiver: &RValue) -> Option<String> {
-    // Vector dimensions distinguish types. Numeric stems already use `_2`
-    // for collisions, so vector3 never becomes the misleading vector32.
     if matches!(global_name(receiver), Some("Vector2" | "Vector3")) {
         return base_name_of(receiver);
     }
-    // `CFrame` lowercases to the conventional `cframe`, not `cFrame` (matches
-    // the bytecode-type hint so the two never produce a `cFrame`/`cframe2` pair).
     if global_name(receiver) == Some("CFrame") {
         return Some("cframe".to_string());
     }
@@ -485,16 +382,6 @@ fn constructor_type_name(receiver: &RValue) -> Option<String> {
     })
 }
 
-/// The descriptive stem of a boolean-predicate function name: `isGraphicsDisabled`
-/// -> `GraphicsDisabled`, `hasOwner` -> `Owner`. Returns `None` unless the name
-/// starts with a recognised predicate verb (`is`/`has`) *immediately followed by an
-/// uppercase letter*, so non-predicates like `island`/`hasher`/`issue` and the bare
-/// verbs `is`/`has` are left alone. The remainder is returned with its original case
-/// for the caller to `sanitize` into lowerCamel (§2.7 Layer A). Only `is`/`has` are
-/// recognised: they strip to a noun/adjective that reads as a boolean
-/// (`graphicsDisabled`), whereas `can`/`should`/`will` would strip to an imperative
-/// verb (`canEdit` -> `edit`) that reads worse than the default `v`, and have zero
-/// corpus sites anyway.
 fn strip_predicate_prefix(name: &str) -> Option<&str> {
     const PREDICATE_PREFIXES: &[&str] = &["is", "has"];
     for prefix in PREDICATE_PREFIXES {
@@ -507,8 +394,6 @@ fn strip_predicate_prefix(name: &str) -> Option<&str> {
     None
 }
 
-/// The one local every `return` of a function body gives (`return roots`),
-/// its nested functions aside; `None` where a return gives anything else.
 fn only_returned_local(body: &Block) -> Option<RcLocal> {
     fn visit(block: &Block, found: &mut Option<RcLocal>) -> bool {
         block.0.iter().all(|statement| {
@@ -561,8 +446,6 @@ fn only_returned_local(body: &Block) -> Option<RcLocal> {
 /// worse than the generic `vN`. Catches the verb+preposition+noun shape the
 /// compound `getOr…`/`findOr…` rule does not.
 pub(crate) fn strip_verb_prefix(name: &str) -> Option<&str> {
-    // Accept a stripped remainder only if it is a noun-like PascalCase word — it
-    // must be uppercase-led AND not begin with a connective word.
     fn noun_like(rest: &str) -> Option<&str> {
         if rest.chars().next().is_some_and(|c| c.is_ascii_uppercase())
             && !starts_with_connective(rest)
@@ -572,9 +455,6 @@ pub(crate) fn strip_verb_prefix(name: &str) -> Option<&str> {
             None
         }
     }
-    // Compound factory verbs first: strip the leading `getOr`/`findOr` AND the
-    // following factory verb (`Create`/`Make`/...) so only the noun survives.
-    // `getOrCreate` (no trailing noun) -> refused (the noun-tail check fails).
     const COMPOUND: &[&str] = &["getOr", "findOr", "getAnd", "findAnd"];
     const SECOND_VERBS: &[&str] = &["Create", "Make", "Build", "Get", "Find", "Spawn"];
     for compound in COMPOUND {
@@ -600,7 +480,6 @@ pub(crate) fn strip_verb_prefix(name: &str) -> Option<&str> {
         "make",
         "normalize",
     ];
-    // No verb has an uppercase letter: one ends where the first is.
     let (verb, rest) = name.split_at(name.find(|c: char| c.is_ascii_uppercase())?);
     if VERBS.contains(&verb) {
         return noun_like(rest);
@@ -608,12 +487,6 @@ pub(crate) fn strip_verb_prefix(name: &str) -> Option<&str> {
     None
 }
 
-/// Whether a PascalCase remainder begins with a preposition/conjunction word
-/// (`FromNode` -> yes via `From`; `AndPosition` -> yes via `And`). Only the
-/// *whole* leading word counts, so genuine nouns that merely start with those
-/// letters are unaffected (`Information` != `In`, `Output` != `Out`,
-/// `Inventory` != `In`). Used to refuse verb-strips that would read as a
-/// qualifier instead of the produced value.
 fn starts_with_connective(rest: &str) -> bool {
     const CONNECTIVES: &[&str] = &[
         "and", "or", "from", "to", "with", "by", "of", "in", "for", "on", "into", "out", "off",
@@ -635,9 +508,6 @@ fn starts_with_connective(rest: &str) -> bool {
 
 fn method_call_hint(method_call: &MethodCall) -> Option<String> {
     let method = method_call.method.as_str();
-    // Lookups carrying the name as a string argument:
-    // obj:GetService("Players"), obj:FindFirstChild("Humanoid"), obj:WaitForChild("Remote")
-    // `Roact.Component:extend("Button")` declares the component `Button`.
     if matches!(method, "GetService" | "extend")
         && let Some(RValue::Literal(Literal::String(arg))) = method_call.arguments.first()
     {
@@ -648,80 +518,45 @@ fn method_call_hint(method_call: &MethodCall) -> Option<String> {
     {
         return std::str::from_utf8(arg).ok().and_then(sanitize);
     }
-    // The ATTRIBUTE KEY names the local (`inst:GetAttribute("OwnerId")` ->
-    // "ownerId"), not the generic "attribute" the `Get`-prefix rule below would
-    // otherwise yield. Must precede the `Get`-prefix strip. A dynamic-key
-    // `:GetAttribute(var)` has no string literal, so it falls through to the
-    // generic getter rule (-> "attribute"), unchanged.
     if method == "GetAttribute"
         && let Some(RValue::Literal(Literal::String(arg))) = method_call.arguments.first()
     {
         return std::str::from_utf8(arg).ok().and_then(sanitize);
     }
-    // Result-of-method idioms with a fixed, near-universal source name. A stored
-    // signal connection reads as `connection`, a played animation as `track`, a
-    // cloned instance as `clone`. (Distinct from the existing event-callback
-    // PARAM naming, which names the closure's arguments, not this result local.)
     match method {
         "Connect" | "Once" | "ConnectParallel" | "connect" => return Some(connection_name(&method_call.value)),
         "LoadAnimation" => return Some("track".to_string()),
         "Clone" => return Some("clone".to_string()),
-        // A `:Raycast(...)` result is a `RaycastResult` regardless of the receiver
-        // (Workspace/WorldRoot), so the type-accurate name is unconditional. Source
-        // commonly names it `result`; `raycastResult` is the unambiguous, never-
-        // misleading form (it *is* a RaycastResult) and avoids colliding with the
-        // generic `result` minted by the pcall-tuple / loop-fill hints.
         "Raycast" => return Some("raycastResult".to_string()),
         _ => {}
     }
-    // A keyed getter reads the value stored under its key
-    // (`cache:Get("Coins")` -> `coins`).
     if matches!(method, "Get" | "get")
         && let Some(name) = single_string_key(&method_call.arguments).and_then(key_name)
     {
         return Some(name);
     }
-    // Getter-style methods: obj:GetChildren() -> "children", obj:GetMouse() -> "mouse"
     if let Some(rest) = method.strip_prefix("Get")
         && !rest.is_empty()
     {
         return sanitize(rest);
     }
-    // A class-name factory (`scope:New("Frame")`, Fusion's `New`) names its
-    // result after the class exactly as `Instance.new("Frame")` does.
     if method == "New"
         && let Some(RValue::Literal(Literal::String(arg))) = method_call.arguments.first()
     {
         return std::str::from_utf8(arg).ok().and_then(sanitize);
     }
-    // A relation lookup keyed by a literal source identifier
-    // (`state:KeyOf(t, "InputType")`, `t:PropertyOf(x, "Size")`) is named after
-    // that identifier, like `GetAttribute("Key")`.
     if (method.ends_with("Of") || method.ends_with("By"))
         && method.len() > 2
         && let Some(key) = first_string_argument(&method_call.arguments)
     {
         return sanitize(key);
     }
-    // A case fold is transparent for naming: `name:lower()` is still the name.
     if matches!(method, "lower" | "upper") && method_call.arguments.is_empty() {
         return rvalue_hint(&method_call.value);
     }
     None
 }
 
-/// The instance-lookup `MethodCall` at the heart of a nil-guarded lookup, looking
-/// through both the `and` guard and a trailing `... or default`:
-///   `X and X:FindFirstChild("Name")`              -> the `:FindFirstChild` call
-///   `X and X:FindFirstChild("Name") or default`   -> same
-///   `X:FindFirstChild("Name") or fallback`        -> same (bare primary)
-///
-/// Luau emits these short-circuit forms pervasively: the `and` only nil-guards
-/// `X`, and the local stores the *lookup result*, so it deserves the same name a
-/// bare `X:FindFirstChild("Name")` gets. `and` names from its right operand (the
-/// guarded access); `or` names from its left operand (the primary), never the
-/// fallback. Returns `None` for anything that isn't such a lookup. Both naming
-/// layers route through this one function so they can never drift apart.
 fn binary_lookup_method_call(binary: &Binary) -> Option<&MethodCall> {
     match binary.operation {
         BinaryOperation::And => match &*binary.right {
@@ -741,24 +576,15 @@ fn binary_lookup_method_call(binary: &Binary) -> Option<&MethodCall> {
     }
 }
 
-/// A dynamic child-name lookup cannot recover the concrete source name, but its
-/// assigned result is still unambiguously a child Instance. Kept outside
-/// [`rvalue_hint`] for two reasons: path expressions passed to `require` yield a
-/// module export, not the child itself; and the generic `child` hypernym must use
-/// a lower score than concrete body evidence such as `result:IsA("BasePart")`.
 fn dynamic_child_lookup_rvalue_hint(rvalue: &RValue) -> Option<String> {
     fn lookup(rvalue: &RValue) -> Option<&MethodCall> {
         match rvalue {
             RValue::MethodCall(method_call) | RValue::Select(Select::MethodCall(method_call)) => {
                 Some(method_call)
             }
-            // `receiver and receiver:FindFirstChild(name)` only nil-guards the
-            // receiver; the yielded truthy value is still the lookup result.
             RValue::Binary(binary) if binary.operation == BinaryOperation::And => {
                 lookup(&binary.right)
             }
-            // An `or nil` tail preserves the child-or-nil domain. Any other
-            // fallback may change the value's type and must not inherit `child`.
             RValue::Binary(binary)
                 if binary.operation == BinaryOperation::Or
                     && matches!(&*binary.right, RValue::Literal(Literal::Nil)) =>
@@ -776,20 +602,6 @@ fn dynamic_child_lookup_rvalue_hint(rvalue: &RValue) -> Option<String> {
     .then(|| "child".to_string())
 }
 
-/// Name a local after the operand its short-circuit expression *yields*: `A or B`
-/// evaluates to its LEFT (primary) operand when truthy, `A and B` to its RIGHT
-/// (guarded) operand. The chosen operand is named through the general
-/// [`rvalue_hint`], so a field-access primary names uniformly
-/// (`localPlayer.Character or localPlayer.CharacterAdded:Wait()` -> `character`),
-/// a global names after the global, and a nested short-circuit chain recurses —
-/// while the nil-guard `inst and inst:FindFirstChild("X")` keeps the method-call
-/// name it always had (`rvalue_hint` routes the `MethodCall` operand through
-/// `method_call_hint`, a strict superset of the old method-call-only behaviour).
-///
-/// `binary_lookup_method_call` above is intentionally kept: it is still used by
-/// `guarded_lookup_qualified_hint`, which needs the `&MethodCall` itself to
-/// parent-qualify a generic child lookup. Recursion terminates because each step
-/// descends into a strictly smaller `Box<RValue>` subtree of a finite AST.
 fn binary_value_hint(binary: &Binary) -> Option<String> {
     match binary.operation {
         BinaryOperation::Or => rvalue_hint(&binary.left),
@@ -798,11 +610,6 @@ fn binary_value_hint(binary: &Binary) -> Option<String> {
     }
 }
 
-/// The descriptive key of a boolean test's subject: a field access names after its
-/// last key (`X.HideBaseParts` -> `HideBaseParts`), an attribute read after its
-/// literal name (`X:GetAttribute("IsPlanted")` -> `IsPlanted`). Restricted to these
-/// two shapes — a bare local / computed index `X[expr]` / arbitrary call carries no
-/// reliable name.
 fn boolean_subject_key(rvalue: &RValue) -> Option<&str> {
     match rvalue {
         RValue::Index(index) => index_key(index),
@@ -823,49 +630,26 @@ fn bool_literal(rvalue: &RValue) -> Option<bool> {
     }
 }
 
-/// Name a local bound to a boolean field/attribute test (§2.7 Layer B):
-/// `local v = X.Field == true` -> `field`, `local v = inst:GetAttribute("Planted")
-/// == true` -> `planted`. A leading `_` (private marker) is dropped so `_isOpen`
-/// reads as `isOpen`; the attribute key is NOT stem-stripped, so `IsPlanted` ->
-/// `isPlanted` matches source.
-///
-/// Two soundness constraints, both essential to avoid a misleading name:
-/// - The other operand must be a *boolean literal*, so `X.Field ~= nil` is excluded
-///   by construction — its value is a boolean, not the field (source calls
-///   `Parent ~= nil` `hadParent`, never `parent`).
-/// - Only *positive-polarity* tests are named — `X == true` and `X ~= false`, where
-///   the result tracks the field's truthiness. A negated test (`X == false`,
-///   `X ~= true`) yields the OPPOSITE boolean, so naming after the field misleads
-///   (source calls `IsFavorite ~= true` `newState`, not `isFavorite`).
 fn boolean_compare_hint(rvalue: &RValue) -> Option<String> {
     let RValue::Binary(binary) = rvalue else {
         return None;
     };
-    // `positive` is true for `==` (result == field-truthiness) and false for `~=`.
     let positive = match binary.operation {
         BinaryOperation::Equal => true,
         BinaryOperation::NotEqual => false,
         _ => return None,
     };
-    // Exactly one operand must be a boolean literal; name after the other. (Corpus
-    // always has the literal on the right; the left case is handled defensively.)
     let (subject, literal) = match (bool_literal(&binary.left), bool_literal(&binary.right)) {
         (None, Some(b)) => (&*binary.left, b),
         (Some(b), None) => (&*binary.right, b),
         _ => return None,
     };
-    // Name only when the result equals the field's truthiness: `== true` / `~= false`.
     if positive != literal {
         return None;
     }
     sanitize(boolean_subject_key(subject)?.trim_start_matches('_'))
 }
 
-/// Lookup child names that carry little information on their own and, when several
-/// siblings look one up, collide into `client`/`client2`. These get qualified with
-/// the receiver's name (`plantedSeeds` + `Client` -> `plantedSeedsClient`). Kept
-/// small and structural on purpose: a specific child (`PlantedSeeds`, `Humanoid`)
-/// is informative alone and must stay bare.
 fn is_generic_lookup_child(name: &str) -> bool {
     matches!(
         name,
@@ -885,8 +669,6 @@ fn is_generic_lookup_child(name: &str) -> bool {
     )
 }
 
-/// A generated default name (`v`, `p`, `v2`, `p3`, ...). A receiver named only by
-/// such a default is no better than the bare child, so qualification is refused.
 fn is_default_name(name: &str) -> bool {
     let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
     stem == "v" || stem == "p"
@@ -918,18 +700,12 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
-/// Whether `parent` already ends with `child` (case-insensitive), so qualifying
-/// would only stutter — `clientModel` + `Model` -> `clientModelModel`, or the
-/// degenerate `client` + `Client`. In that case the bare child name is kept.
 fn name_ends_with_word(parent: &str, child: &str) -> bool {
     parent
         .to_ascii_lowercase()
         .ends_with(&child.to_ascii_lowercase())
 }
 
-/// Best-effort meaningful name for the value assigned to a local.
-/// Score of the lowest-tier fallback that names a stored call result after
-/// the callee's own noun-like name (`state:Computed(...)` -> `computed`).
 const METHOD_NOUN_SCORE: u8 = 24;
 
 /// The static callee of a call: `(None, "require")` for a global function,
@@ -957,18 +733,12 @@ pub(crate) fn state_value_name(state: &str) -> Option<String> {
     {
         return sanitize(stem);
     }
-    // A state already named for its current value (`currentServerTime`)
-    // reads as the quantity itself, never `currentCurrentServerTime`.
     match base.strip_prefix("current") {
         Some(rest) if rest.starts_with(|c: char| c.is_ascii_uppercase()) => sanitize(rest),
         _ => sanitize(&format!("current{}", capitalize_first(base))),
     }
 }
 
-/// The callee a `local floor = math.floor` / `local innerScope =
-/// Fusion.innerScope` / `local require = require` declaration binds, rebuilt
-/// so a call through the alias reads as a call of the member itself. A local
-/// namespace reads as an unknown one, as in `static_callee`.
 fn alias_callee(value: &RValue) -> Option<RValue> {
     match value {
         RValue::Global(global) => Some(RValue::Global(Global::new(global.0.clone()))),
@@ -1023,7 +793,6 @@ pub(crate) fn type_call_name(callee: &str) -> Option<String> {
     sanitize(noun)
 }
 
-/// Lowercase-first copy of an identifier (`NextNumber` -> `nextNumber`).
 fn lower_first(name: &str) -> String {
     let mut name = name.to_string();
     if let Some(first) = name.get_mut(..1) {
@@ -1032,12 +801,6 @@ fn lower_first(name: &str) -> String {
     name
 }
 
-/// A transform verb whose call RESULT reads as a fixed noun: the past
-/// participle for a value-producing transform (`merge(a, b)` -> `merged`,
-/// `table.freeze(t)` -> `frozen`), the verb itself when it already names the
-/// product (`clone`, `copy`, `hash`, `sum`). Case-insensitive on the first
-/// letter so `:Lerp(...)` and `lerp(...)` agree. Only verbs whose participle
-/// unambiguously denotes the produced value are listed.
 fn verb_result_name(name: &str) -> Option<&'static str> {
     Some(match lower_first(name).as_str() {
         "merge" | "deepMerge" | "shallowMerge" => "merged",
@@ -1104,9 +867,6 @@ fn verb_result_name(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Bare action verbs (and string-library verbs) whose stored result must NOT
-/// be named after them: `x:Fire()` does not produce "a fire", `t:Add(v)` not
-/// "an add". Compared against the lowercase-first form of the method name.
 fn is_action_verb(name: &str) -> bool {
     const VERBS: &[&str] = &[
         "invoke", "fire", "destroy", "set", "add", "remove", "update", "apply", "play", "stop",
@@ -1138,10 +898,6 @@ fn is_action_verb(name: &str) -> bool {
     SET.contains(name)
 }
 
-/// Verb prefixes stripped from a method name before its noun fallback
-/// (`NextNumber` -> `number`, `ToObjectSpace` -> `objectSpace`,
-/// `RequestData` -> `data`); the remainder must be a noun-like PascalCase
-/// word exactly as in [`strip_verb_prefix`].
 fn strip_method_verb_prefix(name: &str) -> Option<&str> {
     const VERBS: &[&str] = &[
         "next", "to", "compute", "calculate", "load", "fetch", "read", "parse", "render",
@@ -1150,21 +906,14 @@ fn strip_method_verb_prefix(name: &str) -> Option<&str> {
         "measure", "sample", "allocate", "register", "compose", "new", "open", "acquire",
         "obtain", "retrieve", "wrap", "as",
     ];
-    // No verb has an uppercase letter: one ends where the first is.
     let (verb, rest) = name.split_at(name.find(|c: char| c.is_ascii_uppercase())?);
     (VERBS.contains(&verb) && !starts_with_connective(rest)).then_some(rest)
 }
 
-// Query qualifiers describe how a result is found, not the result itself:
-// `PlayerFromCharacter` -> `Player`, `PartOnRayWithIgnoreList` -> `Part`.
-// Apply only to weak get/find result hints, with whole PascalCase word
-// boundaries. Strong getter/key hints and recorded identifiers are untouched.
 fn query_result_noun(name: &str) -> &str {
     for (index, character) in name.char_indices().skip(1) {
         if !character.is_ascii_uppercase() { continue; }
         for qualifier in ["From", "With", "By", "On"] {
-            // A location alone is useful (`ClosestPointOnPath`). Only
-            // discard `On` when the query also spells out a `With` filter.
             if qualifier == "On" && !name[index..].match_indices("With").any(|(offset, _)|
                 name[index + offset + 4..].chars().next().is_some_and(|c| c.is_ascii_uppercase()))
             { continue; }
@@ -1187,25 +936,13 @@ pub(crate) fn helper_result_noun(callee: &str) -> Option<String> {
     let lowered = lower_first(crate::name_spelling::strip_private(callee));
     let rest = strip_verb_prefix(&lowered).or_else(|| strip_method_verb_prefix(&lowered))?;
     let noun = if lowered.starts_with("get") || lowered.starts_with("find") { query_result_noun(rest) } else { rest };
-    // An acronym left alone (`toCF` -> `CF`) would read as a constant.
     if noun.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
         return sanitize(&noun.to_ascii_lowercase());
     }
     sanitize(noun)
 }
 
-/// Lowest-tier fallback: a stored method/function result reads as the callee's
-/// own name when that name is noun-like — `state:Computed(fn)` -> `computed`,
-/// `rng:NextNumber(a, b)` -> `number`, `p:Length(x)` -> `length`,
-/// `v:IsValid(x)` -> `valid`, `cf:ToObjectSpace(o)` -> `objectSpace`. Verb-led
-/// names are stripped to their subject, transform verbs yield their result
-/// participle, and bare action verbs are refused (their result is not "an
-/// invoke"). Names starting with a connective (`andThen`, `OrElse`) are
-/// refused too. The caller applies this only to a call RHS (non-movable, so
-/// naming never suppresses an inline) and only when nothing better exists.
 fn callee_noun_hint(name: &str) -> Option<String> {
-    // A private member (`self:_getLogStats()`) names its result as the public
-    // one would.
     let name = crate::name_spelling::strip_private(name);
     if name.is_empty() {
         return None;
@@ -1225,7 +962,6 @@ fn callee_noun_hint(name: &str) -> Option<String> {
     if let Some(result) = verb_result_name(name) {
         return Some(result.to_string());
     }
-    // `InvokeSelf`/`fireAll`: the leading camel word is the verb.
     let leading_word: String = lowered
         .chars()
         .take_while(|c| !c.is_ascii_uppercase())
@@ -1237,9 +973,6 @@ fn callee_noun_hint(name: &str) -> Option<String> {
     {
         return None;
     }
-    // A trailing `Of`/`By` names a relation, not the value (`KeyOf` with a
-    // literal argument is handled by `method_call_hint`; a bare `ChildOf`
-    // reads as the noun `child`).
     let trimmed = name
         .strip_suffix("Of")
         .or_else(|| name.strip_suffix("By"))
@@ -1250,8 +983,6 @@ fn callee_noun_hint(name: &str) -> Option<String> {
     sanitize(trimmed)
 }
 
-/// The first string literal among a call's arguments, looking one level into
-/// a single-string table (`{ "DisplayName" }`).
 fn first_string_argument(arguments: &[RValue]) -> Option<&str> {
     arguments.iter().find_map(|argument| match argument {
         RValue::Literal(Literal::String(_)) => string_literal(argument),
@@ -1271,17 +1002,7 @@ pub(crate) fn rvalue_hint(rvalue: &RValue) -> Option<String> {
             method_call_hint(method_call)
         }
         RValue::Global(global) => std::str::from_utf8(&global.0).ok().and_then(sanitize_global),
-        // A short-circuit value expression is named after the operand it yields:
-        // `A or B` -> A (primary), `A and B` -> B (guarded). So the nil-guard
-        // `folder and folder:FindFirstChild("Client")` is named after its lookup,
-        // and `localPlayer.Character or localPlayer.CharacterAdded:Wait()` after
-        // its primary field (`character`).
         RValue::Binary(binary) => binary_value_hint(binary),
-        // Luau bytecode keeps a debug name for each function (e.g. the name a
-        // `local function isGroundHit` was defined with). The lifter stores it in
-        // `Function::name`; prefer it so a closure-valued local reads as its real
-        // name instead of a generic `fn`. Falls back to `fn` when absent
-        // (anonymous closures) or unusable.
         RValue::Closure(closure) => closure
             .function
             .lock()
@@ -1301,9 +1022,6 @@ fn assignment_hint(rvalue: &RValue, aliases: &FxHashMap<usize, RValue>) -> Optio
     })
 }
 
-// A transform result such as `serialized` describes a value; it does not
-// identify the noun a collection contains. Keep that distinction through local
-// hints and collection consensus, rather than banning suffixes on source names.
 fn rvalue_name_role(value: &RValue, name: &str, depth: usize) -> NameRole {
     if depth >= 32 { return NameRole::Description; }
     let (member, arguments) = match value {
@@ -1461,7 +1179,6 @@ pub(crate) fn module_table_hint(table: &Table) -> Option<String> {
         if callee.0 != b"require" {
             return None;
         }
-        // The folders above the module, outermost first.
         let mut folders = Vec::new();
         let mut node = path;
         while let RValue::Index(index) = node {
@@ -1506,7 +1223,6 @@ fn strip_script_suffixes(mut name: &str) -> &str {
     }
 }
 
-/// Whether a returned local of that value is the module.
 fn makes_module(value: &RValue) -> bool {
     match value {
         RValue::Table(_) => true,
@@ -1563,7 +1279,6 @@ pub fn script_module_hint(script_name: &str) -> Option<String> {
             first.to_ascii_uppercase().to_string() + chars.as_str()
         })
         .collect::<String>();
-    // `1`: a script of a series says what it is by its folder.
     if compound.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -1607,7 +1322,6 @@ fn protected_call_result_hint(rvalue: &RValue) -> Option<String> {
     sanitize(getter_name)
 }
 
-// Naming can see a saved iterator without moving its lookup past the argument.
 fn iterator_global<'a>(rvalue: &'a RValue, aliases: &'a FxHashMap<usize, RValue>) -> Option<&'a [u8]> {
     let callee = match rvalue {
         RValue::Local(local) => aliases.get(&local_ptr(local))?,
@@ -1619,7 +1333,6 @@ fn iterator_global<'a>(rvalue: &'a RValue, aliases: &'a FxHashMap<usize, RValue>
     }
 }
 
-/// Names for the variables of a generic `for`, inferred from the iterator.
 fn iterator_names(right: &[RValue], aliases: &FxHashMap<usize, RValue>) -> Option<Vec<&'static str>> {
     fn generator_global<'a>(rvalue: &'a RValue, aliases: &'a FxHashMap<usize, RValue>) -> Option<&'a [u8]> {
         match rvalue {
@@ -1675,14 +1388,7 @@ const IRREGULAR_PLURALS: &[(&str, &str)] = &[
     ("feet", "foot"), ("teeth", "tooth"), ("mice", "mouse"), ("geese", "goose"),
 ];
 
-/// Singular form of a (presumed) plural collection identifier, used to name a
-/// generic-for element variable after the collection it iterates
-/// (`crops` -> `crop`, `MAIL_BODY_KEYS`/`keys` -> `key`). Returns `None` when the
-/// word is not a clear plural so the caller falls back to the default iterator
-/// name rather than inventing a non-word (`status` -> never `statu`).
 fn singularize(name: &str) -> Option<String> {
-    // Non-ASCII identifiers can't be cleanly singularized, and the byte slicing
-    // below assumes 1 byte == 1 char — guarding here keeps it panic-safe.
     if !name.is_ascii() {
         return None;
     }
@@ -1690,11 +1396,7 @@ fn singularize(name: &str) -> Option<String> {
     if let Some((_, singular)) = IRREGULAR_PLURALS.iter().find(|(plural, _)| *plural == lower) {
         return Some((*singular).to_string());
     }
-    // Words that LOOK plural (end in `s`) but aren't, or whose singular our rules
-    // would mangle into a non-word (Latin irregulars, `consonant+ie+s`). Refusing
-    // them falls back to the default iterator name rather than inventing junk.
     const NON_PLURAL: &[&str] = &[
-        // singular nouns ending in s/is/us/ss
         "status",
         "data",
         "address",
@@ -1727,10 +1429,8 @@ fn singularize(name: &str) -> Option<String> {
         "index",
         "this",
         "kudos",
-        // Ambiguous: axes can mean axe or axis; bases can mean base or basis.
         "axes",
         "bases",
-        // singular ends in `ie`, so `ies`->`y` is wrong (movie -> "movy")
         "movies",
         "cookies",
         "zombies",
@@ -1747,8 +1447,6 @@ fn singularize(name: &str) -> Option<String> {
     let n = name.len();
     let bytes = name.as_bytes();
     let singular = if let Some(stem) = name.strip_suffix("ies") {
-        // entries -> entry, but only `consonant + ies` and a stem >= 3 chars
-        // (rejects ties/dies/lies/pies and the like).
         let prev = stem.chars().last();
         if stem.len() < 3 || prev.is_some_and(|c| "aeiou".contains(c.to_ascii_lowercase())) {
             return None;
@@ -1760,15 +1458,10 @@ fn singularize(name: &str) -> Option<String> {
         || lower.ends_with("ches")
         || lower.ends_with("shes")
     {
-        // boxes -> box, matches -> match.
         name[..n - 2].to_string()
     } else if lower.ends_with("oes") {
-        // heroes->hero needs drop-`es` but shoes->shoe needs drop-`s`; ambiguous,
-        // so refuse rather than risk a non-word.
         return None;
     } else if name.ends_with('s') {
-        // crops -> crop, lines -> line, markers -> marker. Reject `ss`/`is`/`us`,
-        // which are almost never plural markers (address, axis, bonus, ...).
         if n < 2 {
             return None;
         }
@@ -1787,12 +1480,7 @@ fn singularize(name: &str) -> Option<String> {
     sanitize(&singular)
 }
 
-/// The name of one element of a collection named `collection`: its
-/// singular (`parts` -> `part`), what a map by a key holds (`modulesByName`
-/// -> `module`, `zoneIdToZoneObj` -> `zoneObj`), or the noun a container
-/// word follows (`pointList` -> `point`).
 fn element_name(collection: &str) -> Option<String> {
-    // `CHANNEL_NAMES` -> `channelName`.
     if is_constant_identifier(collection) {
         let mut words = collection.split('_').filter(|word| !word.is_empty()).map(str::to_ascii_lowercase);
         let name = words.next()? + &words.map(|word| capitalize_first(&word)).collect::<String>();
@@ -1802,7 +1490,6 @@ fn element_name(collection: &str) -> Option<String> {
         return Some(singular);
     }
     let base = collection.trim_end_matches(|c: char| c.is_ascii_digit());
-    // A camel-case word boundary at `at`: an upper-case letter after a lower-case one.
     let boundary = |at: usize| {
         at > 0
             && base.as_bytes().get(at).is_some_and(u8::is_ascii_uppercase)
@@ -1827,7 +1514,6 @@ fn element_name(collection: &str) -> Option<String> {
     None
 }
 
-/// The collection a getter hands out: `players` of `Players:GetPlayers()`.
 fn fetched_collection(value: &RValue) -> Option<String> {
     let getter = match value {
         RValue::MethodCall(call) | RValue::Select(Select::MethodCall(call)) => call.method.as_str(),
@@ -1836,15 +1522,12 @@ fn fetched_collection(value: &RValue) -> Option<String> {
         _ => return None,
     };
     let name = ["GetAll", "getAll", "Get", "get"].iter().find_map(|prefix| getter.strip_prefix(prefix))?;
-    // `iterator_names` names those, as the context an `IsA` check can refine.
     if matches!(name, "Children" | "Descendants") {
         return None;
     }
     name.starts_with(|c: char| c.is_ascii_uppercase()).then(|| lower_first(name))
 }
 
-/// A collection named for being one alone (`list`, `array2`): its element
-/// is an `item`, a name any usage evidence outranks.
 fn bare_collection(name: &str) -> bool {
     matches!(name.trim_end_matches(|c: char| c.is_ascii_digit()), "list" | "List" | "array" | "Array")
 }
@@ -1889,8 +1572,6 @@ fn pluralize(name: &str) -> Option<String> {
     Some(format!("{name}s"))
 }
 
-/// `pairs(x)`/`ipairs(x)`/`next(x)` -> `x`; anything else is returned unchanged.
-/// Used to look through a generic-for iterator wrapper at the real collection.
 fn unwrap_iter_arg<'a>(rvalue: &'a RValue, aliases: &FxHashMap<usize, RValue>) -> &'a RValue {
     if let RValue::Call(call) | RValue::Select(Select::Call(call)) = rvalue
         && let Some(global) = iterator_global(&call.value, aliases)
@@ -1902,9 +1583,6 @@ fn unwrap_iter_arg<'a>(rvalue: &'a RValue, aliases: &FxHashMap<usize, RValue>) -
     rvalue
 }
 
-/// `react.createElement(...)` / `React.createElement(...)` / `e(...)` where `e`
-/// is a local aliased to `*.createElement`. The React element constructor is the
-/// signal that a filled table is a `children` map and a function is a component.
 fn is_create_element_call(rvalue: &RValue, aliases: &FxHashSet<usize>) -> bool {
     let call = match rvalue {
         RValue::Call(call) | RValue::Select(Select::Call(call)) => call,
@@ -1918,7 +1596,6 @@ fn is_create_element_call(rvalue: &RValue, aliases: &FxHashSet<usize>) -> bool {
     }
 }
 
-/// `react.useRef(...)` / `React.useRef(...)` / `Roact.createRef()`.
 fn is_use_ref_call(rvalue: &RValue) -> bool {
     let call = match rvalue {
         RValue::Call(call) | RValue::Select(Select::Call(call)) => call,
@@ -1931,9 +1608,6 @@ fn is_use_ref_call(rvalue: &RValue) -> bool {
     }
 }
 
-/// `onClose`, `onActivated`, `setVisible`, ... — a React callback/handler prop
-/// key. The name itself is the source string, so a local stored under such a key
-/// can safely take that name.
 fn is_callback_key(key: &str) -> bool {
     ["on", "set"].iter().any(|prefix| {
         key.strip_prefix(prefix)
@@ -1942,15 +1616,11 @@ fn is_callback_key(key: &str) -> bool {
     })
 }
 
-/// Does an rvalue (not descending into closures) contain a `createElement` call?
 fn rvalue_contains_create_element(rvalue: &RValue, aliases: &FxHashSet<usize>) -> bool {
     is_create_element_call(rvalue, aliases)
         || !rvalue.visit_rvalues(&mut |child| !rvalue_contains_create_element(child, aliases))
 }
 
-/// Does a function body render a React element (call `createElement` in its own
-/// body, excluding nested closures)? Marks the enclosing function as a component,
-/// which gates the `props` parameter heuristic.
 fn uses_create_element(block: &Block, aliases: &FxHashSet<usize>) -> bool {
     block.0.iter().any(|statement| {
         !statement.visit_rvalues(&mut |rvalue| !rvalue_contains_create_element(rvalue, aliases))
@@ -1972,14 +1642,6 @@ fn uses_create_element(block: &Block, aliases: &FxHashSet<usize>) -> bool {
     })
 }
 
-/// Locals carrying an OOP "class" signal: the 2nd argument of
-/// `setmetatable(_, X)`, or the receiver of a
-/// colon method-call `X:method(...)`. The `collect` table-arm combines this with
-/// an empty-table declaration `local X = {}` to name the class table `class`.
-///
-/// Each signal alone is too broad (every instance is colon-called), so the
-/// empty-table-decl gate is what makes the pair sound: a bare `{}` that is later
-/// used as a metatable or colon-invoked can only be a class/object table.
 #[cfg(test)]
 fn collect_class_signals(block: &mut Block, out: &mut FxHashSet<usize>) {
     fn note_setmetatable(call: &Call, out: &mut FxHashSet<usize>) {
@@ -1996,7 +1658,6 @@ fn collect_class_signals(block: &mut Block, out: &mut FxHashSet<usize>) {
     }
 
     for statement in &mut block.0 {
-        // Nested rvalues: `setmetatable(_, X)` calls and colon-calls `X:m()`.
         let mut functions = Vec::new();
         statement.post_traverse_values(&mut |value| -> Option<()> {
             match value {
@@ -2013,7 +1674,6 @@ fn collect_class_signals(block: &mut Block, out: &mut FxHashSet<usize>) {
             }
             None
         });
-        // Top-level call / method-call statements are not exposed above.
         match &*statement {
             Statement::Call(call) => note_setmetatable(call, out),
             Statement::MethodCall(method_call) => note_colon_receiver(method_call, out),
@@ -2041,8 +1701,6 @@ fn collect_class_signals(block: &mut Block, out: &mut FxHashSet<usize>) {
     }
 }
 
-/// Locals declared as `local x = <something>.createElement`, so a later `x(...)`
-/// can be recognised as a React element constructor.
 #[cfg(test)]
 fn collect_create_element_aliases(block: &mut Block, aliases: &mut FxHashSet<usize>) {
     for statement in &mut block.0 {
@@ -2091,135 +1749,65 @@ fn collect_create_element_aliases(block: &mut Block, aliases: &mut FxHashSet<usi
     }
 }
 
-/// Per-local usage facts gathered in one whole-tree pass before naming, so the
-/// scoring heuristics (props/children/result/ref/callback/iterator) can consult
-/// complete information regardless of statement order.
 #[derive(Default, Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct LocalUsage {
-    /// Literal string repetition uses this number as its repeat count.
     repetition_count: bool,
-    /// A simple copy/default/constant offset preserves a scalar count role.
     count_role_source: Option<usize>,
     buffer_size: bool,
     size_role_source: Option<usize>,
-    /// Function/table alternatives can share a callable role; scalar
-    /// alternatives cannot be named from a call made in only one branch.
     typeof_non_callable: bool,
-    /// Distinct string field keys read as `local.Field` / `local["Field"]`.
     string_fields_read: FxHashSet<String>,
-    /// Invoked directly: `local(...)`.
     used_as_callee: bool,
-    /// Indexed by a non-string-literal key (`local[i]`), i.e. array/map access.
     dynamic_indexed: bool,
-    /// Iterated over by a generic-for.
     iterated: bool,
-    /// Some `local.Field = ...` write (a mutated record is `state`, not `props`).
     field_written: bool,
-    /// `local[k] = ...` keyed write occurred inside a loop (an accumulator fill).
     keyed_assign_in_loop: bool,
-    /// How many fills store a `createElement(...)` value (`local[k] = e(...)` or
-    /// `table.insert(local, e(...))`) — a React children map needs >=2, or >=1 in
-    /// a loop. Counting elements (not total assigns) avoids mislabeling a config
-    /// table that merely holds one nested element as `children`.
     create_element_fill_count: u32,
     create_element_fill_in_loop: bool,
-    /// `table.insert(local, ...)` inside a loop.
     table_insert_in_loop: bool,
-    /// Homogeneous collection fills whose values are RBXScriptConnections.
-    /// Unknown/mixed fills conflict so a table is never optimistically called
-    /// `connections` after also storing unrelated values.
     connection_fills: u32,
     unknown_collection_fill: bool,
-    /// Semantic sources written into an array/map container. Local sources are
-    /// stored by address (never as `RcLocal`) so the census cannot perturb the
-    /// Arc-count based unused-local test. They are resolved after the naming
-    /// collector has seen the whole tree.
     collection_value_sources: FxHashSet<FillSource>,
-    /// Semantic sources used as dynamic map keys (`map[key] = value`). These are
-    /// optional: a unanimous value can still name a collection when its keys are
-    /// opaque, while a unanimous key upgrades `models` to `modelsByPlayer`.
     collection_key_sources: FxHashSet<FillSource>,
     unknown_collection_key: bool,
-    /// At least one fill had no trustworthy semantic source. A mixed/unknown
-    /// collection is deliberately left at its existing name.
     unknown_semantic_fill: bool,
-    /// Exact update-shape facts for otherwise mute numeric/boolean state.
     counter_updates: u32,
     counter_invalid_write: bool,
     boolean_writes: u32,
     boolean_invalid_write: bool,
     boolean_guarded: bool,
-    /// Used as the saved side of `os.clock() - local` / `tick() - local`.
     elapsed_clock_base: bool,
     clock_writes: u32,
     clock_invalid_write: bool,
-    /// A multi-result/vararg assignment may write this slot without an explicit
-    /// one-to-one RHS node. Such a write invalidates every value-shape consensus.
     unknown_value_write: bool,
-    /// RHS names must agree before traversal can publish one to other locals.
     assignment_name: Option<String>,
     assignment_name_conflict: bool,
     assignment_sources: u8,
     incoming_parameter: bool,
     object_name: Option<String>,
     object_name_conflict: bool,
-    /// Returned from its enclosing block/function.
     returned: bool,
-    /// Stored as the value of a callback-shaped table field (`onClose = local`).
     callback_field_name: Option<String>,
     callback_name_conflict: bool,
-    /// Implied type from a `typeof(x)`/`type(x)` guard, collapsed to a small
-    /// stable tag (see [`type_tag`]). `None` until a guard is seen.
     typeof_type: Option<&'static str>,
-    /// Two *different* type guards were seen on this local — it is genuinely
-    /// polymorphic, so the namer refuses to name it from a type.
     typeof_conflict: bool,
-    /// Used as the receiver of an instance-shaped method call (see
-    /// [`INSTANCE_METHODS`]).
     instance_method_seen: bool,
-    /// String-literal field KEY this local was stored INTO (`obj.Key = local`):
-    /// a setter/ctor writes a param's value into a named field, so the field
-    /// names the param (`self.range = p2` -> `range`). A direct dataflow fact,
-    /// not a guess. `None` until a store is seen.
     field_store_key: Option<String>,
-    /// The same local was stored into two *different* fields — ambiguous, so the
-    /// namer refuses rather than pick one (mirrors `typeof_conflict`).
     field_store_conflict: bool,
-    /// What argument checks on the local call it.
     checked_as: Agreed,
-    /// The `ClassName` the table is given.
     class_name: Agreed,
-    /// `setmetatable` gives it a metatable.
     given_metatable: bool,
-    /// How many locals are declared as a field of it.
     fields_declared: usize,
-    /// Indexes a table.
     used_as_key: bool,
-    /// Every value assigned is the result of a call of a plain function.
     call_results: u8,
-    /// Used as the receiver of a string method (`local:gsub(...)`) — the local is
-    /// a string (see [`STRING_METHODS`]).
     string_method_seen: bool,
-    /// A known name-string API slot this local fills as an ARGUMENT
-    /// (`x:FindFirstChild(local)` -> `"childName"`; `x:GetAttribute(local)` ->
-    /// `"attributeName"`). `None` until such a use is seen.
     api_slot: Option<&'static str>,
-    /// The local fills two *different* API slots — ambiguous, refuse.
     api_slot_conflict: bool,
-    /// Literal attribute key this local sets (`x:SetAttribute("Key", local)` ->
-    /// `"Key"`): the key is a source identifier naming the value. `None` until
-    /// seen.
     attr_key: Option<String>,
-    /// The local set two *different* attribute keys — ambiguous, refuse.
     attr_key_conflict: bool,
-    /// Type implied by a `local or DEFAULT` fallback whose LEFT operand is this
-    /// local (`number`/`string`/`table`). Reinforces a missing `typeof` guard.
     or_default_type: Option<&'static str>,
-    /// Two *different* default types were seen — refuse.
     or_default_conflict: bool,
-    /// `local = local + <non-unit>` running-sum updates (a `total`), with the
-    /// invalidating write flag mirroring the counter facts.
     accumulator_updates: u32,
     accumulator_seed: Option<usize>,
     closure_assignment: bool,
@@ -2229,11 +1817,6 @@ struct LocalUsage {
     reads_by_index: bool,
     indexed_source: bool,
     accumulator_invalid_write: bool,
-    /// `local = math.max(local, E)` (or `min`) updates, a running extremum
-    /// ([`extremum_update`]): which one, the noun of every `E` where they
-    /// agree, and the invalidating write flag.
-    /// Writes of the local that are an empty table, and stores into it of
-    /// `true` (a set) or of anything else.
     empty_table_writes: u32,
     true_fills: u32,
     other_fill: bool,
@@ -2241,21 +1824,11 @@ struct LocalUsage {
     extremum_noun: Option<String>,
     extremum_noun_conflict: bool,
     extremum_invalid_write: bool,
-    /// Some write starts it at a zero vector ([`is_zero_vector`]).
     zero_vector_start: bool,
-    /// Written `sum / #list`, by the local divided: a mean when that local
-    /// is a running sum.
     mean_of: Option<usize>,
-    /// `#local` was taken — the local is a sequence.
     length_taken: bool,
-    /// `local[<number literal>]` / `local[<numeric-for counter>]` — indexed
-    /// like an array.
     numeric_indexed: bool,
-    /// Indexed by a Fusion special key (`local[Children]`,
-    /// `local[OnEvent("Activated")]`): a component's `props` table.
     props_key_indexed: bool,
-    /// Receiver of a method that is neither a string nor an Instance method
-    /// (`local:PauseRender()`): a user object.
     custom_method_seen: bool,
 }
 
@@ -2375,11 +1948,6 @@ fn is_counter_update(local: &RcLocal, value: &RValue) -> bool {
                 if local_ptr(source) == local_ptr(local)))
 }
 
-/// `local = local + X` (either side) where `X` is not the unit literal a
-/// counter adds: a running sum. `X` may be any expression, including another
-/// numeric literal (`elapsed = elapsed + 0.1`).
-/// `math.max(local, E)` / `math.min(E, local)` (a local alias of either
-/// too): `"max"` or `"min"`, and `E`.
 fn extremum_update<'a>(local: &RcLocal, value: &'a RValue, aliases: &'a FxHashMap<usize, RValue>) -> Option<(&'static str, &'a RValue)> {
     let (RValue::Call(call) | RValue::Select(Select::Call(call))) = value else { return None };
     let callee = match call.value.as_ref() {
@@ -2398,7 +1966,6 @@ fn extremum_update<'a>(local: &RcLocal, value: &'a RValue, aliases: &'a FxHashMa
     }
 }
 
-/// A start a running extremum takes: a number, or `math.huge` either way.
 fn extremum_start(value: &RValue) -> bool {
     match value {
         RValue::Literal(Literal::Number(_)) => true,
@@ -2422,9 +1989,6 @@ fn is_accumulator_update(local: &RcLocal, value: &RValue) -> bool {
         || (binary.operation == BinaryOperation::Add && is_self(&binary.right) && !is_number(&binary.left, 1.0))
 }
 
-/// A zero vector (`Vector3.zero`, `vector.create(0, 0, 0)`, `Vector3.new()`,
-/// through a local alias too, or the constant Luau folds it to): a sum
-/// starts from it as from `0`.
 fn is_zero_vector(value: &RValue, aliases: &FxHashMap<usize, RValue>) -> bool {
     const VECTORS: [(Option<&str>, &str); 3] = [(Some("Vector3"), "new"), (Some("Vector2"), "new"), (Some("vector"), "create")];
     match value {
@@ -2453,7 +2017,6 @@ fn keeps_assignment_role(local: &RcLocal, value: &RValue) -> bool {
             BinaryOperation::Add | BinaryOperation::Sub | BinaryOperation::Mul | BinaryOperation::Div
             | BinaryOperation::IDiv | BinaryOperation::Mod | BinaryOperation::Pow)
             && (is_self(&binary.left) || is_self(&binary.right)),
-        // `x = lerp(x, goal, t)`, `s = s:lower()`: the value transformed in place.
         RValue::Call(call) | RValue::Select(Select::Call(call)) => call.arguments.iter().any(is_self),
         RValue::MethodCall(call) | RValue::Select(Select::MethodCall(call)) => {
             is_self(&call.value) || call.arguments.iter().any(is_self)
@@ -2468,15 +2031,12 @@ fn note_field_declaration(assign: &crate::Assign, usage: &mut FxHashMap<usize, L
     }
 }
 
-/// What a module is loaded by: `require(script.Maid)`, or roblox-ts'
-/// `TS.import(script, script.Parent, "maid")` and the path it names.
 fn module_load(value: &RValue) -> Option<Option<&str>> {
     let (RValue::Call(call) | RValue::Select(Select::Call(call))) = value else { return None };
     if global_name(&call.value) == Some("require") { return Some(None); }
     let RValue::Index(callee) = &*call.value else { return None };
     let script = call.arguments.first().is_some_and(|first| global_name(first) == Some("script"));
     if !script || !matches!(&*callee.left, RValue::Local(_)) || index_key(callee) != Some("import") { return None; }
-    // A package is `TS.getModule(script, "@rbxts", "react").out`.
     let mut path = call.arguments.last()?;
     while let RValue::Index(index) = path { path = &index.left; }
     Some(match path {
@@ -2498,7 +2058,6 @@ fn note_local_write(local: &RcLocal, value: &RValue, aliases: &FxHashMap<usize, 
             entry.empty_table_writes += 1;
         }
     }
-    // An in-place arithmetic update retains the noun; this is no type/effect proof.
     if matches!(value, RValue::Call(_) | RValue::Select(Select::Call(_))) {
         entry.call_results = entry.call_results.saturating_add(1);
     }
@@ -2526,7 +2085,6 @@ fn note_local_write(local: &RcLocal, value: &RValue, aliases: &FxHashMap<usize, 
         entry.mean_of = Some(local_ptr(sum));
     }
     match extremum_update(local, value, aliases) {
-        // Against a constant it is a bound (`math.max(v, 0)`), not the largest seen.
         Some((kind, other)) if entry.extremum.is_none_or(|seen| seen == kind) && !matches!(other, RValue::Literal(_)) => {
             entry.extremum = Some(kind);
             match (rvalue_hint(other), &entry.extremum_noun) {
@@ -2569,13 +2127,10 @@ fn note_local_write(local: &RcLocal, value: &RValue, aliases: &FxHashMap<usize, 
 
     match value {
         RValue::Literal(Literal::Boolean(_)) => entry.boolean_writes += 1,
-        // A nil declaration is an uninitialized boolean cell, not evidence of a
-        // second semantic type. Every concrete write still has to be boolean.
         RValue::Literal(Literal::Nil) => {}
         _ => entry.boolean_invalid_write = true,
     }
 
-    // `local lastUse = 0` before `lastUse = os.clock()`: a number start is "never yet".
     if is_time_read(value) {
         entry.clock_writes += 1;
     } else if !matches!(value, RValue::Literal(Literal::Nil | Literal::Number(_))) {
@@ -2675,16 +2230,12 @@ fn note_call_usage(
             .is_some_and(|value| is_create_element_call(value, aliases));
         let entry = usage.entry(local_ptr(local)).or_default();
         entry.table_insert_in_loop |= in_loop;
-        // `table.insert(children, e(...))` in a loop is an array-style children map.
         if in_loop && pushes_element {
             entry.create_element_fill_count += 1;
             entry.create_element_fill_in_loop = true;
         }
     }
 
-    // Stable standard-library argument slots (§2.C). These are positional API
-    // contracts, not guesses from surrounding syntax, and disagreement is
-    // handled by the same conflict-on-consensus gate as other slots.
     if let RValue::Index(callee) = callee
         && let RValue::Global(namespace) = &*callee.left
         && let Some(member) = string_literal(&callee.right)
@@ -2696,8 +2247,6 @@ fn note_call_usage(
             (b"task", "delay") => &["duration", "callback"],
             (b"task", "spawn" | "defer") | (b"coroutine", "wrap" | "create") => &["callback"],
             (b"string", "format") => &["formatString"],
-            // The sequence-taking `table` operations: the first argument is an
-            // array (`list`), never a record.
             (
                 b"table",
                 "insert" | "remove" | "sort" | "concat" | "unpack" | "find" | "clear" | "freeze"
@@ -2706,8 +2255,6 @@ fn note_call_usage(
             (b"Instance", "new") => &["className", "parent"],
             (b"CFrame", "new") if call.arguments.len() == 1 => &["position"],
             (b"TweenInfo", "new") => &["duration"],
-            // Naming metadata only; syntactic globals do not prove runtime
-            // API identity, purity, totality, or author-written annotations.
             (b"buffer", member) => crate::naming_api::buffer_arguments(member),
             _ => &[],
         };
@@ -2716,7 +2263,6 @@ fn note_call_usage(
                 note_api_slot(local, slot, usage);
             }
         }
-        // `string.sub(local, ...)` is the dot-call twin of `local:sub(...)`.
         if namespace == b"string"
             && STRING_METHODS.contains(&member)
             && let Some(RValue::Local(local)) = call.arguments.first()
@@ -2724,13 +2270,8 @@ fn note_call_usage(
             usage.entry(local_ptr(local)).or_default().string_method_seen = true;
         }
     }
-    // Fusion scope plumbing (`innerScope(outerScope, ...)`, `doCleanup(scope)`)
-    // and state reads (`peek(state)`), whether called bare, through the
-    // library table (`Fusion.peek(state)`) or through a local alias of it.
     if let Some(member) = callable_static_name(callee) {
         let slot = match member {
-            // Fusion's docs name the scope an inner scope is made from
-            // `outerScope`; the inner one is the `scope`.
             "innerScope" => Some("outerScope"),
             "deriveScope" | "doCleanup" => Some("scope"),
             "peek" => Some("state"),
@@ -2742,7 +2283,6 @@ fn note_call_usage(
             note_api_slot(local, slot, usage);
         }
     }
-    // Global builtins with one stable positional contract.
     if let RValue::Global(global) = callee {
         let slots: &[&str] = match global.0.as_slice() {
             b"ipairs" | b"unpack" => &["list"],
@@ -2765,11 +2305,6 @@ fn note_call_usage(
     }
 }
 
-/// Roblox/Lua `typeof`/`type` strings collapsed to a small stable tag. Only
-/// `string`, `number`, `Instance` and `function` are nameable; every other
-/// recognised type (and anything unrecognised) collapses to `"other"`, so two
-/// *different* type guards on the same local register as a conflict without us
-/// having to store arbitrary strings.
 fn type_tag(type_name: &str) -> &'static str {
     match type_name {
         "string" => "string",
@@ -2783,9 +2318,6 @@ fn type_tag(type_name: &str) -> &'static str {
     }
 }
 
-/// The `RcLocal` of a bare `typeof(x)` / `type(x)` call, or `None`. Requires
-/// exactly one argument that is a plain local, so `typeof(x.Field)`,
-/// `typeof(f())` and `typeof(a) == typeof(b)` are all rejected.
 fn typeof_call_local(rvalue: &RValue) -> Option<&RcLocal> {
     let call = match rvalue {
         RValue::Call(call) | RValue::Select(Select::Call(call)) => call,
@@ -2806,10 +2338,6 @@ fn typeof_call_local(rvalue: &RValue) -> Option<&RcLocal> {
     }
 }
 
-/// `typeof(x) == "T"` / `typeof(x) ~= "T"` (either operand order) -> `(x, "T")`.
-/// Both `==` and `~=` are read as "x is intended to be of type T": a `~=` guard
-/// is the idiomatic early-return form (`if typeof(x) ~= "string" then return end`)
-/// and still tells us the param's type.
 fn type_guard_parts(binary: &Binary) -> Option<(&RcLocal, &str)> {
     if let Some(local) = typeof_call_local(&binary.left)
         && let Some(type_name) = string_literal(&binary.right)
@@ -2824,9 +2352,6 @@ fn type_guard_parts(binary: &Binary) -> Option<(&RcLocal, &str)> {
     None
 }
 
-/// Instance-shaped methods: a local used as the receiver of one of these is very
-/// likely a Roblox `Instance`. `IsA` is deliberately excluded — it routes through
-/// `set_isa_hint`, which yields the more specific class word at a higher score.
 const INSTANCE_METHODS: &[&str] = &[
     "FindFirstChild",
     "FindFirstChildOfClass",
@@ -2856,18 +2381,11 @@ const INSTANCE_METHODS: &[&str] = &[
     "FindFirstAncestorWhichIsA",
 ];
 
-/// String methods: a local used as the receiver of one of these is a string.
-/// Kept strictly disjoint from [`INSTANCE_METHODS`] so the two never both fire on
-/// one local (a string is not an Instance). Only the unambiguous `string` library
-/// methods are listed.
 const STRING_METHODS: &[&str] = &[
     "sub", "gsub", "gmatch", "match", "find", "lower", "upper", "split", "rep", "byte", "len",
     "format",
 ];
 
-/// Methods of the Roblox value types (Vector3/CFrame/Color3/UDim2/...): a
-/// receiver of one is a value, not a user object, so they are excluded from
-/// the `object` hypernym evidence.
 const VALUE_TYPE_METHODS: &[&str] = &[
     "Lerp", "Dot", "Cross", "Unit", "FuzzyEq", "Angle", "Max", "Min", "Abs", "Ceil", "Floor",
     "Sign", "ToObjectSpace", "ToWorldSpace", "PointToObjectSpace", "PointToWorldSpace",
@@ -2875,14 +2393,8 @@ const VALUE_TYPE_METHODS: &[&str] = &[
     "ToEulerAnglesYXZ", "ToAxisAngle", "ToOrientation", "Orthonormalize", "ToHSV", "ToHex",
 ];
 
-/// Instance lookups whose first ARGUMENT is a child NAME string. Restricted to the
-/// two that genuinely take a name (`FindFirstChildOfClass`/`WhichIsA` take a class
-/// name, not a child name, so they are excluded — naming their arg `childName`
-/// would mislead).
 const CHILD_LOOKUP_METHODS: &[&str] = &["FindFirstChild", "WaitForChild"];
 
-/// Record method-call facts: receiver-side (instance/string shape) and
-/// argument-side (a bare-local argument is named after the API slot it fills).
 fn note_method_usage(method_call: &MethodCall, usage: &mut FxHashMap<usize, LocalUsage>) {
     let method = method_call.method.as_str();
     if let RValue::Local(local) = &*method_call.value {
@@ -2921,10 +2433,6 @@ fn note_method_usage(method_call: &MethodCall, usage: &mut FxHashMap<usize, Loca
     note_method_arg_usage(method_call, usage);
 }
 
-/// Name a bare-local ARGUMENT from the API slot it fills. The argument is a
-/// *different* local from the receiver, so this never collides with the
-/// receiver's instance hint. Only bare `RValue::Local` args qualify (a `p.Field`
-/// or `p:Method()` arg is an `Index`/`MethodCall` node and is skipped).
 fn note_method_arg_usage(method_call: &MethodCall, usage: &mut FxHashMap<usize, LocalUsage>) {
     let method = method_call.method.as_str();
     let args = &method_call.arguments;
@@ -2944,7 +2452,6 @@ fn note_method_arg_usage(method_call: &MethodCall, usage: &mut FxHashMap<usize, 
     {
         note_api_slot(arg, "attributeName", usage);
     }
-    // Roblox instance methods whose FIRST argument has one documented role.
     let first_slot = match method {
         "FireClient" | "InvokeClient" => Some("player"),
         "GetPlayerFromCharacter" => Some("character"),
@@ -2959,8 +2466,6 @@ fn note_method_arg_usage(method_call: &MethodCall, usage: &mut FxHashMap<usize, 
         "FindFirstAncestor" => Some("ancestorName"),
         "GetService" => Some("serviceName"),
         "JSONDecode" => Some("json"),
-        // `Instance:HasTag(tag)` (one arg) vs `CollectionService:HasTag(instance,
-        // tag)` (two args): the arity tells the receiver kind apart.
         "HasTag" | "AddTag" | "RemoveTag" if args.len() == 1 => Some("tag"),
         "GetTagged" => Some("tag"),
         _ => None,
@@ -2970,7 +2475,6 @@ fn note_method_arg_usage(method_call: &MethodCall, usage: &mut FxHashMap<usize, 
     {
         note_api_slot(arg, slot, usage);
     }
-    // Roblox methods whose every argument has one documented role.
     let receiver_tweens = match method_call.value.as_ref() {
         RValue::Local(receiver) => current_name(receiver)
             .or_else(|| usage.get(&local_ptr(receiver)).and_then(|entry| entry.assignment_name.clone()))
@@ -2997,8 +2501,6 @@ fn note_method_arg_usage(method_call: &MethodCall, usage: &mut FxHashMap<usize, 
             note_api_slot(arg, "tag", usage);
         }
     }
-    // `x:SetAttribute("Key", local)` — the literal key is a source identifier
-    // naming the value being written.
     if method == "SetAttribute"
         && let Some(key) = args.first().and_then(string_literal)
         && let Some(RValue::Local(arg)) = args.get(1)
@@ -3012,7 +2514,6 @@ fn note_method_arg_usage(method_call: &MethodCall, usage: &mut FxHashMap<usize, 
     }
 }
 
-/// Record (with conflict-on-disagreement) that `arg` fills the given API slot.
 fn note_api_slot(arg: &RcLocal, slot: &'static str, usage: &mut FxHashMap<usize, LocalUsage>) {
     let entry = usage.entry(local_ptr(arg)).or_default();
     match entry.api_slot {
@@ -3034,8 +2535,6 @@ fn count_role_source(value: &RValue, depth: usize) -> Option<usize> {
     }
 }
 
-// Scaling a byte capacity by a positive constant keeps its size role. This is
-// naming context only: it proves neither a numeric value nor arithmetic purity.
 fn size_role_source(value: &RValue, depth: usize) -> Option<usize> {
     if depth >= 8 { return None; }
     match value {
@@ -3049,7 +2548,6 @@ fn size_role_source(value: &RValue, depth: usize) -> Option<usize> {
     }
 }
 
-/// The one name every witness gives, if they agree.
 #[derive(Default, Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum Agreed {
@@ -3076,21 +2574,16 @@ impl Agreed {
     }
 }
 
-/// What a setter sets: `color` of `SetColor`.
 fn set_name(function: &str) -> Option<String> {
     let name = function.strip_prefix("Set").or_else(|| function.strip_prefix("set"))?;
     (name.starts_with(|c: char| c.is_ascii_uppercase()) && crate::valid_source_name(name)).then(|| lower_first(name))
 }
 
-/// What an argument check says it checks: `serviceBag` of "No serviceBag",
-/// `player` of "Bad player".
 fn checked_name(message: &str) -> Option<String> {
     let (complaint, name) = message.split_once(' ')?;
     (matches!(complaint, "Bad" | "No" | "Missing" | "Invalid") && crate::valid_source_name(name)).then(|| lower_first(name))
 }
 
-/// The local an argument check tests: the only one among the operands and
-/// arguments of its condition.
 fn checked_local(condition: &RValue) -> Option<&RcLocal> {
     fn visit<'a>(value: &'a RValue, found: &mut Option<&'a RcLocal>) -> bool {
         match value {
@@ -3110,7 +2603,6 @@ fn checked_local(condition: &RValue) -> Option<&RcLocal> {
     visit(condition, &mut found).then_some(found).flatten()
 }
 
-/// `local` of `assert(local, message)`, or the local itself.
 fn asserted_local(value: &RValue) -> Option<&RcLocal> {
     match value {
         RValue::Local(local) => Some(local),
@@ -3121,14 +2613,11 @@ fn asserted_local(value: &RValue) -> Option<&RcLocal> {
     }
 }
 
-/// The name of a class or a module: `Maid`, `RxBinderUtils`.
 fn pascal_name(name: &str) -> Option<&str> {
     (crate::valid_source_name(name) && name.len() >= 2 && name.starts_with(|c: char| c.is_ascii_uppercase())
         && name.contains(|c: char| c.is_ascii_lowercase())).then_some(name)
 }
 
-/// The name a class gives of itself: `setmetatable({}, { __tostring =
-/// function() return "Maid" end })`, as roblox-ts writes one.
 fn metatable_name(value: &RValue) -> Option<String> {
     let (RValue::Call(call) | RValue::Select(Select::Call(call))) = value else { return None };
     let Some(RValue::Table(metatable)) = call.arguments.get(1).filter(|_| global_name(&call.value) == Some("setmetatable")) else { return None };
@@ -3158,8 +2647,6 @@ fn note_object_name(key: &RValue, value: Option<&RValue>, entry: &mut LocalUsage
     }
 }
 
-/// A direct store, assertion or literal fallback can name its source.
-/// Refuse dynamic keys, computed arguments and conflicting destinations.
 fn note_field_store(lvalue: &LValue, rvalue: Option<&RValue>, usage: &mut FxHashMap<usize, LocalUsage>) {
     let LValue::Index(index) = lvalue else {
         return;
@@ -3195,9 +2682,6 @@ fn note_parameter_key(local: &RcLocal, key: &str, usage: &mut FxHashMap<usize, L
     }
 }
 
-/// Record the implied type of a `param or DEFAULT` fallback (LEFT operand is the
-/// param). Only literal/empty-table defaults are classified — they are
-/// unambiguous. Two different default types flag a conflict (refuse).
 fn note_or_default(binary: &Binary, usage: &mut FxHashMap<usize, LocalUsage>) {
     if binary.operation != BinaryOperation::Or {
         return;
@@ -3219,9 +2703,6 @@ fn note_or_default(binary: &Binary, usage: &mut FxHashMap<usize, LocalUsage>) {
     }
 }
 
-/// Record a `typeof(x)`/`type(x)` guard's implied type for `x`, flagging a
-/// conflict if a different type was already seen (so the namer refuses rather
-/// than guess).
 fn note_type_guard(binary: &Binary, usage: &mut FxHashMap<usize, LocalUsage>) {
     if !matches!(
         binary.operation,
@@ -3233,7 +2714,6 @@ fn note_type_guard(binary: &Binary, usage: &mut FxHashMap<usize, LocalUsage>) {
         return;
     };
     let tag = type_tag(type_name);
-    // Absence makes a role optional; it is not a competing value shape.
     if tag == "nil" { return; }
     let entry = usage.entry(local_ptr(local)).or_default();
     entry.typeof_non_callable |= !matches!(tag, "function" | "table");
@@ -3244,16 +2724,11 @@ fn note_type_guard(binary: &Binary, usage: &mut FxHashMap<usize, LocalUsage>) {
     }
 }
 
-/// Whether an index key is a Fusion special key: a local/global named
-/// `Children`/`children`, or a call to `OnEvent`/`OnChange`/`Out`/`Ref`/
-/// `Attribute*` (any case), all of which only ever key a props table.
 fn is_props_special_key(key: &RValue, aliases: &FxHashMap<usize, String>) -> bool {
     const KEY_LOCALS: &[&str] = &["Children"];
     const KEY_CALLS: &[&str] = &[
         "OnEvent", "OnChange", "Out", "Ref", "Attribute", "AttributeChange", "AttributeOut",
     ];
-    // `local Children = Fusion.Children` binds the special key to a local whose
-    // NAME is not assigned yet; its declaration field key is the identity.
     let local_key = |local: &RcLocal| aliases.get(&local_ptr(local)).cloned();
     match key {
         RValue::Local(local) => local_key(local).is_some_and(|name| KEY_LOCALS.contains(&name.as_str())),
@@ -3269,8 +2744,6 @@ fn is_props_special_key(key: &RValue, aliases: &FxHashMap<usize, String>) -> boo
     }
 }
 
-/// `local x = Y.Key` declarations anywhere in the tree, keyed by the local:
-/// the field key a module-level alias was bound to (`Children`, `OnEvent`).
 fn gather_usage(
     block: &mut Block,
     in_loop: bool,
@@ -3288,19 +2761,13 @@ fn gather_usage(
     gather_usage_in(block, in_loop, &mut context, usage);
 }
 
-/// Read-only census context: the React `createElement` aliases, the
-/// `local x = Y.Key` field aliases, and the stack of enclosing numeric-for
-/// counters (for `t[i]` array-shape detection).
 struct UsageContext<'a> {
     aliases: &'a FxHashSet<usize>,
     field_aliases: &'a FxHashMap<usize, String>,
-    /// What the single-write `local floor = math.floor` aliases call.
     callee_aliases: &'a FxHashMap<usize, RValue>,
     counters: Vec<usize>,
 }
 
-/// A string-dispatch arm can name a local helper only when the entire arm
-/// forwards its result. A call somewhere in a larger block is not evidence.
 fn note_dispatch(node: &crate::If, usage: &mut FxHashMap<usize, LocalUsage>) {
     let RValue::Binary(test) = &node.condition else {
         return;
@@ -3348,8 +2815,6 @@ fn gather_usage_in(
 ) {
     let aliases = context.aliases;
     for statement in &mut block.0 {
-        // Complete this statement's facts before processing the collected child
-        // functions, exactly as before, but discover them in the same traversal.
         let mut functions = Vec::new();
         statement.post_traverse_values(&mut |value| -> Option<()> {
             #[cfg(test)]
@@ -3369,8 +2834,6 @@ fn gather_usage_in(
                                 }
                             }
                             None => {
-                                // Reading only the last element via sequence[#sequence]
-                                // is stack-like, not evidence for an indexed record set.
                                 if !matches!(&*index.right, RValue::Unary(u) if u.operation == UnaryOperation::Length) {
                                     entry.reads_by_index = true;
                                 }
@@ -3498,7 +2961,6 @@ fn gather_usage_in(
             }
             Statement::Return(ret) => {
                 for value in &ret.values {
-                    // `return self:constructor(...) or self` returns it too.
                     let value = match value {
                         RValue::Binary(Binary { left: box RValue::MethodCall(call) | box RValue::Select(Select::MethodCall(call)),
                             right, operation: BinaryOperation::Or, .. }) if call.value == *right => &**right,
@@ -3535,7 +2997,6 @@ fn gather_usage_in(
             _ => {}
         }
 
-        // Recurse: closures reset the loop context; loops set it.
         for function in functions {
             let mut function = function.lock();
             for parameter in &function.parameters {
@@ -3567,9 +3028,6 @@ fn gather_usage_in(
     }
 }
 
-/// The local of a `local v` / `local v = nil` empty declaration (the shape a
-/// `conditional_expressions` diamond temp is declared with). Mirrors that pass's
-/// `candidate_decl` (conditional_expressions.rs:141).
 fn empty_decl_local(statement: &Statement) -> Option<RcLocal> {
     let Statement::Assign(assign) = statement else {
         return None;
@@ -3585,9 +3043,6 @@ fn empty_decl_local(statement: &Statement) -> Option<RcLocal> {
     assign.left[0].as_local().cloned()
 }
 
-/// Whether `block` is exactly `[local? assigned-to `local`]` — one non-prefix
-/// single assignment to `local` (an `if`/`else` arm of a diamond). Mirrors
-/// `single_local_assignment_value` (conditional_expressions.rs:165).
 fn arm_assigns_only(block: &Block, local: &RcLocal) -> bool {
     let [Statement::Assign(assign)] = block.0.as_slice() else {
         return false;
@@ -3599,24 +3054,6 @@ fn arm_assigns_only(block: &Block, local: &RcLocal) -> bool {
         && assign.left[0].as_local() == Some(local)
 }
 
-/// Collect the locals that look like `conditional_expressions` ternary-collapse
-/// candidates: a `local v` empty decl, an `if` immediately after whose then/else
-/// arms each *solely* assign `v`, and a use of `v` in the *immediately* following
-/// statement. Naming such a temp from an arm RHS would make `is_generated_temp(v)`
-/// false and suppress the collapse (+lines), so it must keep its generated name.
-/// The strict adjacency is what keeps a 3-write/1-read temp whose use is NOT
-/// adjacent (so it never collapses) nameable — e.g.
-/// `local cFrame; if .. end; local a; local b; use(cFrame*a*b)`.
-///
-/// This is a deliberately CONSERVATIVE SUPERSET of what the pass actually
-/// collapses: it does not mirror the pass's `replaceable_direct_rvalue_read_count
-/// == 1` / `classify_replaceable_use` / `contains_unsupported_value` /
-/// `complexity_allowed` gates (conditional_expressions.rs:110-124). So a few
-/// adjacent-but-non-collapsible shapes (an `if v then`/`v.f = x` use, a
-/// Closure/VarArg or over-complex arm) are over-matched: naming is suppressed and
-/// the local keeps its `vN` name even though it survives. That is a pure
-/// readability trade (never a semantic change, never +lines) on the safe side —
-/// suppressing a name can only ever ENABLE a collapse, never break one.
 #[cfg(test)]
 fn collect_collapse_candidates(block: &mut Block, out: &mut FxHashSet<usize>) {
     let len = block.0.len();
@@ -3631,8 +3068,6 @@ fn collect_collapse_candidates(block: &mut Block, out: &mut FxHashSet<usize>) {
             out.insert(local_ptr(&local));
         }
     }
-    // Recurse into every nested block (the diamond may sit inside a branch,
-    // loop, or closure body).
     for statement in &mut block.0 {
         let mut functions = Vec::new();
         statement.post_traverse_values(&mut |value| -> Option<()> {
@@ -3660,8 +3095,6 @@ fn collect_collapse_candidates(block: &mut Block, out: &mut FxHashSet<usize>) {
     }
 }
 
-/// Parameter metadata stays unchanged until naming applies its results. Keep
-/// identities instead of owners, including through call-site consensus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParameterIdentity { ptr: usize, stable_id: u64 }
 impl ParameterIdentity {
@@ -3669,8 +3102,6 @@ impl ParameterIdentity {
 }
 type FunctionDefinitions = FxHashMap<usize, Vec<ParameterIdentity>>;
 
-/// The parameters of each function stored under a field name; `None` for a
-/// name stored under twice.
 type Methods = FxHashMap<Vec<u8>, Option<Vec<ParameterIdentity>>>;
 
 fn define_method(methods: &mut Methods, key: &RValue, value: &RValue) {
@@ -3680,16 +3111,9 @@ fn define_method(methods: &mut Methods, key: &RValue, value: &RValue) {
     }
 }
 
-// Distinct historical selectors are deliberately kept distinct. The usage and
-// field-alias censuses enter every closure, store addresses included
-// (`t[function() x = 1 end] = v` reads and writes `x`), while definition
-// discovery excludes internal loop markers.
 #[derive(Clone, Copy)]
 struct PreparationDomains { usage: bool, reads: bool, definitions: bool }
 
-/// One read-only occurrence walk for naming prerequisites. The explicit domains
-/// preserve historical selector differences; no fact survives this naming call.
-/// All retained identities are numeric, so unused-local ownership stays exact.
 #[derive(Default)]
 struct NamingPreparation {
     create_element_aliases: FxHashSet<usize>,
@@ -3701,12 +3125,8 @@ struct NamingPreparation {
     identities: Option<FxHashMap<usize, u64>>,
     definitions: FunctionDefinitions,
     invalid_definitions: FxHashSet<usize>,
-    /// The statements creating closures, by address, which stay in place
-    /// while locals are named: few do, and nothing else is asked of the rest.
     creating: Option<FxHashSet<usize>>,
-    /// Whether some call was rebuilt from inlined code.
     rebuilt: Option<bool>,
-    /// Where each function is created in one place, as this walk meets it.
     methods: Option<Methods>,
     created: bool,
 }
@@ -3757,8 +3177,6 @@ impl NamingPreparation {
                         usage.captured = true;
                     }
                 }
-                // No deduplication: shared bodies contribute once per occurrence,
-                // and an indexed-LHS occurrence can have different active domains.
                 self.block(&closure.function.lock().body, domains);
             }
             RValue::Call(call) | RValue::Select(Select::Call(call)) => self.call(call),
@@ -3805,7 +3223,6 @@ impl NamingPreparation {
         for statement in block.iter() {
             let marker = matches!(statement, Statement::NumForInit(_) | Statement::NumForNext(_)
                 | Statement::GenericForInit(_) | Statement::GenericForNext(_));
-            // The other statements read the locals in their expressions alone.
             let reads = !marker && !matches!(statement, Statement::SetList(_));
             if domains.usage {
                 if !reads {
@@ -3843,9 +3260,6 @@ impl NamingPreparation {
             }
             let created = std::mem::take(&mut self.created);
             let rhs_domains = PreparationDomains { usage: domains.usage, reads, definitions: domains.definitions && !marker };
-            // This one marker's old alias/capture selector intentionally differs
-            // from Traverse. Keep its counter/limit/step order, including aliases
-            // overwritten by closure bodies in either operand.
             if let Statement::NumForNext(next) = statement {
                 self.expression(&next.counter.1, rhs_domains);
                 self.expression(&next.limit, rhs_domains);
@@ -3882,8 +3296,6 @@ fn rewind_scope_suffixes(cursors: &mut FxHashMap<String, usize>, released: &str)
     let mut split = bytes.len();
     while split > 0 && bytes[split - 1].is_ascii_digit() {
         split -= 1;
-        // `name_spelling::suffixed` never produces a leading zero, and
-        // separates the counter of a base ending in a digit with `_`.
         if bytes[split] != b'0'
             && let Ok(suffix) = released[split..].parse::<usize>()
             && suffix >= 2
@@ -3900,99 +3312,37 @@ fn rewind_scope_suffixes(cursors: &mut FxHashMap<String, usize>, released: &str)
 }
 
 struct Namer {
-    /// [`NamingPreparation::creating`].
     creating: Option<FxHashSet<usize>>,
     rename: bool,
     dont_reuse_var: bool,
-    /// The global vector constants print through (`vector` or `Vector3`).
     vector_global: &'static str,
     module_hint: Option<String>,
-    /// Names that may not currently be assigned to a local: every global
-    /// referenced in the program (added once in `collect`, kept reserved
-    /// program-wide so a referenced global is never shadowed) plus the names of
-    /// every local that is CURRENTLY in scope. Lexically scoped names are added
-    /// when a scope is entered and released (via `release`) when it ends, so two
-    /// locals in disjoint/sibling scopes may reuse the same base name while two
-    /// simultaneously-visible locals never collide.
     reserved: FxHashSet<String>,
-    /// Names already assigned in this file when `dont_reuse_var` is enabled.
-    /// Regular locals consult this set. Loop header locals add to it, but do not
-    /// consult it, so sibling `for i` / `for k, v` loops stay idiomatic while
-    /// later regular locals still avoid those names.
     used_file_names: FxHashSet<String>,
-    /// Next suffix to try for a base in `dont_reuse_var` mode, avoiding repeated
-    /// scans through `v2`, `v3`, ... in large files.
     next_file_suffix: FxHashMap<String, usize>,
-    /// Scope-reusable suffix cursors; releasing a spelling restores every
-    /// matching base's cursor, including bases that themselves end in digits.
     next_scope_suffix: FxHashMap<String, usize>,
-    /// Preferred base name for a local, keyed by `local_ptr`.
     hints: FxHashMap<usize, Hint>,
     evidence: Option<crate::naming_evidence::Collector>,
     evidence_rule: &'static str,
-    /// Broader context names that are safer than a narrow type name when usage
-    /// proves the same local may hold several unrelated Instance classes.
     context_hints: FxHashMap<usize, String>,
-    /// Class families observed through `:IsA(...)`, used to avoid naming a
-    /// mixed-class local after only the first branch that inspected it.
     isa_families: FxHashMap<usize, String>,
     isa_conflicts: FxHashSet<usize>,
     isa_derived_hints: FxHashMap<usize, String>,
-    /// Exact `Instance.new("Class")` assignment consensus. This is gathered
-    /// across all writes before any class hint is applied, so branch traversal
-    /// order cannot choose a misleading first class.
     instance_assignment_hints: FxHashMap<usize, String>,
     instance_assignment_conflicts: FxHashSet<usize>,
-    /// Root locals declared from a table literal. A root-level final return of
-    /// one of these locals can safely use the script/module name.
     module_table_locals: FxHashSet<usize>,
-    /// Locals holding a loaded module.
     loaded: FxHashSet<usize>,
-    /// Locals that have already been named.
     named: FxHashSet<usize>,
-    /// Locals bound to a closure. Such a local keeps its (function-derived) name
-    /// even when unused, so a recovered local function whose calls were inlined
-    /// away by the Luau -O2 compiler reads as itself rather than `_`.
     closure_locals: FxHashSet<usize>,
-    /// Per-local usage facts gathered before naming (see `LocalUsage`).
     usage: FxHashMap<usize, LocalUsage>,
-    /// Locals aliased to `*.createElement` (see `collect_create_element_aliases`).
     create_element_aliases: FxHashSet<usize>,
-    /// What the single-write `local floor = math.floor` aliases call.
     callee_aliases: FxHashMap<usize, RValue>,
-    /// Read/write/capture counts, preserving the exact selectors and occurrence
-    /// semantics of `inline_temps::collect_usage`, so `is_collapse_candidate`
-    /// agrees bit-for-bit with the gate the elimination passes apply. Keyed by `local_ptr` (the
-    /// Arc *address*), NOT `RcLocal` — holding an `RcLocal` here would keep a
-    /// strong Arc clone alive for every local, inflating `Arc::count` and
-    /// breaking `name_one`'s unused-local detection (`Arc::count == 1` -> `_`).
-    /// See the note on `local_ptr`.
     counts: FxHashMap<usize, Usage>,
-    /// Declaration temps with a MOVABLE RHS in exactly the single-use shape the
-    /// later temp-inline / copy-cleanup passes fold away. Naming one of these
-    /// from whole-tree facts (a collection fill, a counter) would keep it alive
-    /// (+1 line), so `usage_based_hints` skips them — the fact then lands on
-    /// nothing, and the copy disappears as before.
     movable_temp_locals: FxHashSet<usize>,
-    /// How many enclosing functions (innermost first) have a first parameter
-    /// used like an object (`p.field`, `p:method()`): a method candidate whose
-    /// `p0` the later `recover_methods` pass may rename to `self`. Declaring a
-    /// `local self` inside such a body would defeat that recovery, so the
-    /// constructor `self` name is only minted at depth 0.
     receiver_like_depth: usize,
-    /// Whether `collect` is currently walking the chunk's root block.
     at_root: bool,
-    /// Locals matching the EXACT structural shape `conditional_expressions`
-    /// collapses (`local v; if c then v=A else v=B end; use(v)` — adjacent).
-    /// See `collect_collapse_candidates`.
     collapse_candidates: FxHashSet<usize>,
-    /// Chunk-root aliases of a handle's PascalCase member: the name the member
-    /// derives and its source spelling (see `root_alias_spelling`).
     root_spellings: FxHashMap<usize, (String, String)>,
-    /// Locals carrying an OOP "class" signal (`setmetatable(_, X)`
-    /// or a colon-call `X:m()`). Combined with an empty-
-    /// table declaration `local X = {}` to name the class table `class`.
-    /// See `collect_class_signals`.
     class_signal_locals: FxHashSet<usize>,
 }
 
@@ -4008,34 +3358,15 @@ enum ReusePolicy {
     LoopReusable,
 }
 
-/// The spelling of a declared local nothing reads. Its value is still
-/// evaluated, so a name with strong evidence says what was read, as source
-/// does: `local _player = data.Player`, or for a chunk's header import
-/// exactly the source spelling (`local OnEvent = Fusion.OnEvent`, unused).
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum UnusedSpelling {
-    /// `_`: parameters, loop variables, tuple slots, weak evidence.
     Underscore,
-    /// `_` and the hint: `local _contentScale = merged.ContentScale or 1`.
     Hinted,
-    /// The hint as is, for a chunk-root `require`, `GetService` or field alias.
     SourceSpelled,
 }
 
 impl Namer {
-    /// Whether `local` is a `conditional_expressions` ternary-collapse candidate
-    /// — the exact gate that pass applies (`reads == 1 && writes == 3 &&
-    /// !captured`, conditional_expressions.rs:99). Such a temp (`local v; if c
-    /// then v = A else v = B end; use(v)`) must keep its generated `vN` name so
-    /// `is_generated_temp(v)` stays true and the collapse fires; naming it from
-    /// an arm RHS would suppress the collapse and leave the expanded if-else
-    /// (+lines). Counts are stable between here and that pass (only recover_methods
-    /// and a movable-temp inline run in between, neither of which alters a
-    /// 3-write temp's read/write counts).
     fn is_collapse_candidate(&self, ptr: usize) -> bool {
-        // Both the count gate (what the pass tests) AND the exact adjacency
-        // structure must hold. The structural set keeps a 3-write/1-read temp
-        // whose use is NOT adjacent (so it never actually collapses) nameable.
         self.collapse_candidates.contains(&ptr)
             && self
                 .counts
@@ -4136,8 +3467,6 @@ impl Namer {
                 if let Some(fallback) = self.context_hints.get(&ptr).cloned() {
                     self.set_hint(local, fallback, 56);
                 } else {
-                    // Checked against unrelated classes: still certainly an
-                    // Instance, so say exactly that.
                     self.set_hint_str(local, "instance", 41);
                 }
                 return;
@@ -4147,9 +3476,6 @@ impl Namer {
                 .get(&ptr)
                 .is_some_and(|existing| existing != &hint)
             {
-                // Several concrete classes from one semantic family should use
-                // the honest family name (`ParticleEmitter|Beam` -> `effect`),
-                // never whichever `:IsA` happened to be visited first.
                 self.set_isa_derived_hint(local, family.clone(), 56);
                 return;
             }
@@ -4179,8 +3505,6 @@ impl Namer {
     }
 
     fn unanimous_fill_name(&self, sources: &FxHashSet<FillSource>) -> Option<Hint> {
-        // A constructed object's name (`self`/`object`) says nothing about
-        // the collection it is pushed into (`selfs` is not a word).
         let mut result: Option<Hint> = None;
         for source in sources {
             let hint = self.resolve_fill_source(source)?;
@@ -4195,9 +3519,6 @@ impl Namer {
         result
     }
 
-    /// Apply whole-tree state/container facts after `collect` has populated every
-    /// RHS-derived hint. Deferring this step lets `map[k] = valueLocal` resolve
-    /// `valueLocal` even when its declaration appears later in traversal order.
     fn usage_based_hints(&mut self) {
         let mut candidates = Vec::new();
         let ambiguous_instances: Vec<usize> = self
@@ -4207,9 +3528,6 @@ impl Namer {
             .filter(|ptr| self.instance_assignment_conflicts.contains(ptr))
             .collect();
         for ptr in ambiguous_instances {
-            // A lookup-derived class word (score 60) is no more trustworthy than
-            // the conflicting constructor class. Remove it instead of letting
-            // traversal order choose either concrete class.
             if self.hints.get(&ptr).is_some_and(|hint| hint.score <= 60) {
                 self.hints.remove(&ptr);
                 if let Some(evidence) = &mut self.evidence {
@@ -4260,9 +3578,6 @@ impl Namer {
                 && usage.collection_value_sources.iter().any(|source|
                     self.resolve_fill_source(source).is_some_and(|hint| hint.role == NameRole::Description))
             {
-                // We know these are collected values, without inventing a noun
-                // from a transform adjective. A returned loop result (35), API
-                // slot or source role still outranks this neutral fallback.
                 candidates.push((ptr, "values".to_string(), 30, "collection_transform_values"));
             }
             if usage.dispatch_arms >= 2 && usage.incoming_parameter {
@@ -4293,19 +3608,15 @@ impl Namer {
             if usage.counter_updates > 0 && !usage.counter_invalid_write {
                 candidates.push((ptr, "count".to_string(), 46, "counter_updates"));
             }
-            // A numeric cell that only ever accumulates (`v = v + dt`) is a
-            // running sum; a unit-step-only cell stays `count` (above).
             if usage.accumulator_updates > 0 && !usage.accumulator_invalid_write
                 && usage.accumulator_seed.is_none_or(|id| self.usage.get(&id).is_some_and(|src| src.incoming_parameter))
             {
                 if let Some(seed) = usage.accumulator_seed {
                     candidates.push((seed, "initial".to_string(), 33, "accumulator_seed"));
                 }
-                // `Vector3.zero` names only a type; summing into it names the role.
                 let score = if usage.zero_vector_start { 61 } else { 40 };
                 candidates.push((ptr, "total".to_string(), score, "accumulator_updates"));
             }
-            // `local seen = {}` stored only `seen[child] = true`: a set.
             if usage.true_fills > 0
                 && !usage.other_fill
                 && usage.empty_table_writes > 0
@@ -4315,7 +3626,6 @@ impl Namer {
                 let key = (!usage.unknown_collection_key)
                     .then(|| self.unanimous_fill_name(&usage.collection_key_sources))
                     .flatten();
-                // A bare `set` yields to a role (`result`, returned).
                 let (name, score) = match key {
                     Some(key) => (format!("{}Set", key.name), 44),
                     None => ("set".to_string(), 34),
@@ -4324,7 +3634,6 @@ impl Namer {
                     candidates.push((ptr, name, score, "boolean_set"));
                 }
             }
-            // `best = math.max(best, lifetime(p))`: the largest seen.
             if let Some(kind) = usage.extremum
                 && !usage.extremum_invalid_write
                 && !usage.incoming_parameter
@@ -4374,8 +3683,6 @@ impl Namer {
             .is_some_and(|name| name == "useState")
     }
 
-    // Yield receives the arguments passed by the next resume. The first
-    // value can be arbitrary data, even when there are multiple results.
     fn apply_yield_tuple_hints(&mut self, assign: &crate::Assign, call: &Call, start: usize) {
         if assign.left.len() <= start + 1
             || static_callee_of(&call.value) != Some((Some("coroutine"), "yield"))
@@ -4392,8 +3699,6 @@ impl Namer {
         }
     }
 
-    /// `local success, result = pcall(f, ...)`, and the same for `xpcall`, whose
-    /// handler argument comes before the callee's own arguments.
     fn apply_pcall_tuple_hints(&mut self, assign: &crate::Assign, call: &Call, left_start: usize) {
         let first_argument = match self.callable_name(&call.value).as_deref() {
             Some("pcall") => 1,
@@ -4474,28 +3779,18 @@ impl Namer {
                     self.set_isa_hint(local, class_name);
                 }
             }
-            // The receiver of Fusion's scoped constructors (`scope:Computed(fn)`,
-            // `scope:ForPairs(...)`, `scope:New("Frame")`) is universally named
-            // `scope` in source. The distinctive members are required; a bare
-            // `:Value(...)`/`:New(x)` is too generic on its own.
             "Computed" | "ForPairs" | "ForValues" | "ForKeys" | "Observer"
             | "deriveScope" | "Hydrate" | "Spring" | "Tween" => {
                 self.set_hint_str(local, "scope", 50)
             }
-            // `outerScope:innerScope(...)` makes the `scope` (Fusion's docs),
-            // which outranks the receiver's own constructor calls.
             "innerScope" => self.set_hint_str(local, "outerScope", 51),
             "New" if method_call.arguments.first().and_then(string_literal).is_some() => {
                 self.set_hint_str(local, "scope", 50)
             }
-            // Cmdr's registry callback (`return function(registry)
-            // registry:RegisterType(...) end`).
             "RegisterType" | "RegisterCommand" | "RegisterHook" | "RegisterTypePrefix"
             | "RegisterTypeAlias" | "RegisterCommandsIn" | "RegisterTypesIn" => {
                 self.set_hint_str(local, "registry", 45)
             }
-            // A Maid/Janitor: `maid:GiveTask(x)`, `maid:Add(function() ... end)`
-            // (a closure task is what only a cleanup container accepts).
             "GiveTask" => self.set_hint_str(local, "maid", 41),
             "Add" if matches!(
                 method_call.arguments.first(),
@@ -4507,36 +3802,19 @@ impl Namer {
             {
                 self.set_hint_str(local, "maid", 41)
             }
-            // CFrame-only, Vector-only and connection-only methods name the
-            // receiver by type.
             "ToObjectSpace" | "ToWorldSpace" | "PointToObjectSpace" | "PointToWorldSpace"
             | "VectorToObjectSpace" | "VectorToWorldSpace" | "Inverse" | "GetComponents"
             | "ToEulerAnglesXYZ" | "ToEulerAnglesYXZ" | "toEulerAnglesYXZ" | "ToAxisAngle"
             | "ToOrientation" | "Orthonormalize" => self.set_hint_str(local, "cframe", 45),
             "Dot" | "Cross" | "FuzzyEq" | "Angle" => self.set_hint_str(local, "vector", 41),
             "Disconnect" => self.set_hint_str(local, "connection", 45),
-            // `:LoadAnimation` lives on Animator (and the deprecated Humanoid path).
             "LoadAnimation" => self.set_hint_str(local, "animator", 42),
             _ => {}
         }
     }
 
-    /// A chunk-root alias of a handle's PascalCase member keeps the member's
-    /// spelling, as source writes its header (`local Children =
-    /// Fusion.Children`, `local Shared = ReplicatedStorage:WaitForChild(
-    /// "Shared")`, `local KeyCode = Enum.KeyCode`). The base or receiver must
-    /// be a handle: a global, a PascalCase-named local (a module or service),
-    /// or a PascalCase path down from one. Values of ordinary locals and all
-    /// locals inside functions stay camelCase (`local humanoid =
-    /// character:WaitForChild("Humanoid")`).
-    ///
-    /// Returns the name the member alone derives (`children`) and its source
-    /// spelling (`Children`): only a local whose winning name is the derived
-    /// one is respelled, so stronger or conflicting evidence still decides.
     fn root_alias_spelling(&self, value: &RValue) -> Option<(String, String)> {
         let key = match value {
-            // `script.Parent.Parent` navigates and `.Value` reads a property:
-            // neither names a member.
             RValue::Index(index) => index_key(index)
                 .filter(|&key| !matches!(key, "Parent" | "Value" | "Name" | "ClassName") && self.is_handle_path(&index.left, 0))?,
             RValue::MethodCall(call) | RValue::Select(Select::MethodCall(call))
@@ -4547,8 +3825,6 @@ impl Namer {
             }
             _ => return None,
         };
-        // A PascalCase word, not SCREAMING_CASE, and never a builtin global
-        // (`local CFrame = Types.CFrame` would capture the library).
         let word = key.starts_with(|c: char| c.is_ascii_uppercase())
             && key.contains(|c: char| c.is_ascii_lowercase())
             && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -4558,10 +3834,6 @@ impl Namer {
         Some((sanitize(key)?, sanitize_preserve(key)?))
     }
 
-    /// The spelling of `base`, the winning name of the local at `ptr`: the
-    /// source spelling of a chunk-root alias (see `root_alias_spelling`),
-    /// unless that is taken or the module's own name (`local crab =
-    /// Mounts.Crab` in the module `Crab` reads better than `Crab2`).
     fn spelled(&self, ptr: usize, base: String) -> String {
         match self.root_spellings.get(&ptr) {
             Some((derived, spelling))
@@ -4577,7 +3849,6 @@ impl Namer {
 
     fn is_handle_path(&self, value: &RValue, depth: usize) -> bool {
         match value {
-            // Roblox's handle globals, or a PascalCase one (`Enum`).
             RValue::Global(global) => matches!(global.0.as_slice(), b"game" | b"workspace" | b"script" | b"shared" | b"plugin" | b"_G")
                 || global.0.first().is_some_and(u8::is_ascii_uppercase),
             RValue::Local(local) => {
@@ -4594,28 +3865,15 @@ impl Namer {
         }
     }
 
-    /// Parent-qualified name for a *generic* guarded lookup
-    /// (`folder and folder:FindFirstChild("Client")`, where `folder` is already
-    /// named `plantedSeeds`, yields `plantedSeedsClient`). Returns the qualified
-    /// name and its score, or `None` to fall back to the bare child name. Mirrors
-    /// how the original source disambiguates colliding generic children
-    /// (ground truth: `plantClientFolder`/`potClientFolder`). Score 63 sits just
-    /// above the bare lookup (60) and the callback hint (62) and below every
-    /// string-anchored hint (70+).
     fn guarded_lookup_qualified_hint(&self, rvalue: &RValue) -> Option<(String, u8)> {
         let RValue::Binary(binary) = rvalue else {
             return None;
         };
-        // Same lookup extraction as Layer 1, so an `... or default` tail is peeled
-        // here too (`placedPots and placedPots:FindFirstChild("Server") or nil`
-        // still qualifies to `placedPotsServer`).
         let method_call = binary_lookup_method_call(binary)?;
         let child = method_call_hint(method_call)?;
         if !is_generic_lookup_child(&child) {
             return None;
         }
-        // The receiver must be a plain local with a real (non-default) name that
-        // doesn't already carry the child word, else qualifying adds nothing.
         let RValue::Local(receiver) = &*method_call.value else {
             return None;
         };
@@ -4627,14 +3885,6 @@ impl Namer {
         Some((qualified, 63))
     }
 
-    /// A local bound to a boolean-predicate call (`local v = isGraphicsDisabled(x)`)
-    /// reads as the predicate's subject (`graphicsDisabled`), matching how source
-    /// names such results (§2.7 Layer A). Only a direct call (not a method call)
-    /// whose callee resolves to an `is`/`has` predicate name qualifies; non-predicate
-    /// calls and a multi-return call's extra slots fall through untouched. The callee
-    /// is usually a recovered `local function isX` reference, so resolution needs
-    /// `callable_name` (its name lives on the closure hint set earlier in this
-    /// top-down collect); a callee whose name isn't yet known is a safe no-op.
     fn predicate_call_hint(&self, rvalue: &RValue) -> Option<String> {
         let (RValue::Call(call) | RValue::Select(Select::Call(call))) = rvalue else {
             return None;
@@ -4643,14 +3893,6 @@ impl Namer {
         sanitize(strip_predicate_prefix(crate::name_spelling::strip_private(&name))?)
     }
 
-    /// A local bound to a factory/getter call reads as the call's subject:
-    /// `local v = getOwnPlot()` -> `ownPlot`, `local v = createButton(...)` ->
-    /// `button`, `local v = getOrCreateFXPart(...)` -> `fxPart`. The callee is
-    /// resolved exactly as `predicate_call_hint` does (`callable_name` — a local
-    /// function, a global, or an indexed method), then an allow-listed verb prefix
-    /// is stripped (see `strip_verb_prefix`). The RHS is a `Call` (non-movable,
-    /// `is_movable_single_value` = false), so the local is a guaranteed survivor of
-    /// the inline/collapse passes — naming it can never suppress one (+lines-safe).
     fn verb_call_hint(&self, rvalue: &RValue) -> Option<String> {
         let (RValue::Call(call) | RValue::Select(Select::Call(call))) = rvalue else {
             return None;
@@ -4659,9 +3901,6 @@ impl Namer {
         sanitize(strip_verb_prefix(crate::name_spelling::strip_private(&name))?)
     }
 
-    /// Fusion's `use(state)` and `peek(state)` read a state object's current
-    /// value, which reads as the field the state came from (`use(props.Size)`
-    /// -> `size`), also behind a default (`use(stats.Level) or 1`).
     fn state_read_hint(&self, rvalue: &RValue) -> Option<String> {
         let value = match rvalue {
             RValue::Binary(binary) if binary.operation == BinaryOperation::Or => &*binary.left,
@@ -4683,9 +3922,6 @@ impl Namer {
         self.callable_name(&call.value).is_some_and(|name| is_state_reader(&name))
     }
 
-    /// The value read from a named state object: `use(textState)` -> `text`,
-    /// `use(deviceScale)` -> `currentDeviceScale`. A generic state name
-    /// (`value`, `computed`) says nothing about its value.
     fn state_value_hint(&self, rvalue: &RValue) -> Option<String> {
         let value = match rvalue {
             RValue::Binary(binary) if binary.operation == BinaryOperation::Or => &*binary.left,
@@ -4703,11 +3939,6 @@ impl Namer {
         state_value_name(&self.local_known_name(state)?)
     }
 
-    /// A stored `TweenService:Create(...)` result reads as `tween` (the near-
-    /// universal source name). Gated on the receiver actually being TweenService —
-    /// `method == "Create"` alone is ambiguous (a custom class can define a
-    /// `:Create()` constructor, e.g. `EmiliaFBXTalkFX:Create()`, which must NOT be
-    /// named `tween`).
     fn tween_create_hint(&self, rvalue: &RValue) -> Option<String> {
         let (RValue::MethodCall(method_call) | RValue::Select(Select::MethodCall(method_call))) =
             rvalue
@@ -4721,9 +3952,6 @@ impl Namer {
             .then(|| "tween".to_string())
     }
 
-    /// Whether `receiver` denotes the TweenService — either a local resolving to
-    /// the name `TweenService` (the GetService-preserved header local) or the
-    /// inline `_:GetService("TweenService")` call.
     fn is_tween_service(&self, receiver: &RValue) -> bool {
         match receiver {
             RValue::Local(local) => self.local_known_name(local).as_deref() == Some("TweenService"),
@@ -4736,11 +3964,6 @@ impl Namer {
         }
     }
 
-    /// Singularize a generic-for element variable after the collection it
-    /// iterates (`for index, crop in crops`). Higher priority (47) than the
-    /// hardcoded `child`/`descendant` context names because it is derived from a
-    /// real source identifier rather than guessed.
-    /// Whether the loop iterates a collection named `list` alone ([`bare_collection`]).
     fn iterates_bare_collection(&self, right: &[RValue]) -> bool {
         right.first().is_some_and(|value| match unwrap_iter_arg(value, &self.callee_aliases) {
             RValue::Local(local) => self.local_known_name(local).as_deref().is_some_and(bare_collection),
@@ -4765,8 +3988,6 @@ impl Namer {
         None
     }
 
-    /// A local initialized to a table literal that is filled with React elements
-    /// (`children`, score 48) or filled in a loop and returned (`result`, 35).
     fn children_or_result_hint(&mut self, local: &RcLocal) {
         let (children, result, connections) = match self.usage.get(&local_ptr(local)) {
             Some(usage) => (
@@ -4785,18 +4006,12 @@ impl Namer {
         }
     }
 
-    /// A local assigned from `useRef`/`createRef` reads as `ref`. Source type
-    /// annotations that would yield `frameRef`/`mountedRef` are gone in bytecode,
-    /// so we emit the honest generic name rather than guess a stem.
     fn ref_hint(&mut self, local: &RcLocal, rvalue: &RValue) {
         if is_use_ref_call(rvalue) {
             self.set_hint_str(local, "ref", 50);
         }
     }
 
-    /// A local stored under a callback-shaped table field (`onClose = local`)
-    /// takes that key as its name (score 62). The key is a literal source string,
-    /// so this is safe; it still yields to `useState` (95) and friends.
     fn callback_hint(&mut self, local: &RcLocal) {
         let key = self.usage.get(&local_ptr(local)).and_then(|usage| {
             (!usage.callback_name_conflict)
@@ -4810,22 +4025,12 @@ impl Namer {
         }
     }
 
-    /// Whether `local` is exactly the single-use temp shape the later
-    /// `inline_single_use_temps` pass folds away (`reads == 1 && writes == 1 &&
-    /// !captured`). Naming such a temp makes `is_generated_temp` false and
-    /// suppresses that inline (+1 line), so movable-RHS rules must skip it.
     fn is_inlinable_temp(&self, local: &RcLocal) -> bool {
         self.counts
             .get(&local_ptr(local))
             .is_some_and(|u| u.reads == 1 && u.writes == 1 && !u.captured)
     }
 
-    /// Declaration-only naming rules that need whole-tree facts or serve as a
-    /// last resort. All are `+lines`-safe: every movable RHS shape is gated on
-    /// the local NOT being an inlinable temp; a call/index/binary RHS is never
-    /// inlined by the AST temp pass, so naming it is unconditional.
-    /// `Maid` of `load("Maid")`, where `load` is itself the result of a call
-    /// (`require(script.Parent.loader).load(script)`): a module loader.
     fn loaded_module_name(&self, value: &RValue) -> Option<String> {
         let (RValue::Call(call) | RValue::Select(Select::Call(call))) = value else { return None };
         let (RValue::Local(loader), [RValue::Literal(Literal::String(_))]) = (&*call.value, call.arguments.as_slice()) else {
@@ -4836,7 +4041,6 @@ impl Namer {
             .then(|| string_literal(&call.arguments[0]).and_then(pascal_name).map(str::to_string))?
     }
 
-    /// `maid` of `Maid.new()`, the class a local named here by its own evidence.
     fn constructed_name(&self, value: &RValue) -> Option<String> {
         let (RValue::Call(call) | RValue::Select(Select::Call(call))) = value else { return None };
         let RValue::Index(callee) = &*call.value else { return None };
@@ -4844,8 +4048,6 @@ impl Namer {
         (index_key(callee) == Some("new")).then(|| self.hint_name(class).and_then(pascal_name).and_then(sanitize))?
     }
 
-    /// The name of a module's field, which sources keep (`Fusion.New`), and of
-    /// what roblox-ts loads: a module it takes apart has an underscore.
     fn import_name(&self, local: &RcLocal, value: &RValue, is_root: bool) -> Option<String> {
         if let RValue::Index(index) = value {
             if global_name(&index.left) == Some("_G") && global_name(&index.right) == Some("script") { return Some("TS".to_string()); }
@@ -4864,8 +4066,6 @@ impl Namer {
         sanitize_pascal(&path.split(|c: char| !c.is_ascii_alphanumeric()).map(capitalize_first).collect::<String>())
     }
 
-    /// A function stored in a field whose first parameter has private fields
-    /// is a method spelled with a dot.
     fn receiver_hint(&mut self, function: &crate::Function) {
         if let Some(receiver) = function.parameters.first()
             && self.usage.get(&local_ptr(receiver)).is_some_and(|usage| usage.string_fields_read.iter()
@@ -4884,9 +4084,6 @@ impl Namer {
             self.set_hint(local, name, 53);
         }
         match rvalue {
-            // `local v = setmetatable({}, Class)`: the constructed object. A
-            // returned one is the idiomatic `self` of a constructor; otherwise
-            // the honest `object`.
             RValue::Call(call) | RValue::Select(Select::Call(call))
                 if global_name(&call.value) == Some("setmetatable") =>
             {
@@ -4894,9 +4091,6 @@ impl Namer {
                     .usage
                     .get(&local_ptr(local))
                     .is_some_and(|usage| usage.returned);
-                // A captured `self` would be an upvalue named `self` inside the
-                // nested closures, which blocks their own `p0 -> self` method
-                // recovery; a chunk-level object is a module, not a `self`.
                 let captured = self
                     .counts
                     .get(&local_ptr(local))
@@ -4909,14 +4103,11 @@ impl Namer {
                 };
                 self.set_hint_str(local, name, 58);
             }
-            // `local v = #x`: a length. Movable (Unary), so temp-gated.
             RValue::Unary(unary) if unary.operation == UnaryOperation::Length => {
                 if !inlinable_temp {
                     self.set_hint_str(local, "count", 30);
                 }
             }
-            // `local v = items[i]`: one element of a named collection. An Index
-            // RHS is never folded by the temp pass, so this is unconditional.
             RValue::Index(index) if string_literal(&index.right).is_none() => {
                 let collection = match &*index.left {
                     RValue::Local(collection) => self.local_known_name(collection),
@@ -4939,15 +4130,12 @@ impl Namer {
             }
             _ => {}
         }
-        // Lowest tier: the callee's own noun. Static callees only — a local
-        // callee is usually a generically named parameter (`callback(...)`).
         let callee_noun = match rvalue {
             RValue::MethodCall(method_call) | RValue::Select(Select::MethodCall(method_call)) => {
                 callee_noun_hint(&method_call.method)
             }
             RValue::Call(call) | RValue::Select(Select::Call(call)) => {
                 match static_callee(call) {
-                    // Library operations (`math.max`) are not nouns.
                     Some((Some("math" | "string" | "table" | "os" | "bit32" | "utf8" | "coroutine" | "task" | "debug" | "buffer" | "vector"), _))
                     | Some((None, _)) => None,
                     Some((Some(_), member)) => callee_noun_hint(member),
@@ -4962,8 +4150,6 @@ impl Namer {
                 RValue::Call(call) | RValue::Select(Select::Call(call)) => static_callee(call).map(|(_, member)| member),
                 _ => None,
             };
-            // An explicit getter/factory subject carries more evidence than a
-            // bare callee noun, while IsA/literal-child evidence still wins.
             let score = if member.is_some_and(|member| !CHILD_LOOKUP_METHODS.contains(&member)
                 && strip_verb_prefix(&lower_first(member)).is_some()) {
                 54
@@ -4974,8 +4160,6 @@ impl Namer {
             }
             self.set_hint_ptr_with_role(local_ptr(local), name, score, role);
         }
-        // Bytecode type hint: the weakest evidence of all, and skipped on an
-        // inlinable movable temp so it can never cost a line.
         let type_hint = local.0 .0.lock().type_hint().map(str::to_string);
         if let Some(hint) = type_hint
             && !(inlinable_temp && is_movable_single_value(rvalue))
@@ -4992,8 +4176,6 @@ impl Namer {
             },
             _ => rvalue_hint(value).map(|name| {
                 let role = rvalue_name_role(value, &name, 0);
-                // `Vector2.new(x, y)` names only its type: that is no stronger
-                // than the parameter's own type annotation (`point: Vector2`).
                 let score = if is_constructor_type_name(value, &name) { TYPE_HINT_SCORE } else { 60 };
                 Hint { name, score, role }
             }),
@@ -5001,10 +4183,6 @@ impl Namer {
         (!is_default_name(&hint.name) && hint.name != "_").then_some(hint)
     }
 
-    /// Name local-function parameters from unanimous semantic call-site sources
-    /// (`render(petData)` / `render(record.PetData)` -> `petData`). Definitions
-    /// come from the immutable preparation; call sites are read after hints are
-    /// complete. Any unknown or disagreeing site invalidates that slot.
     fn interprocedural_param_hints(&mut self, block: &Block, definitions: &FunctionDefinitions) {
         if definitions.is_empty() {
             return;
@@ -5033,18 +4211,10 @@ impl Namer {
         }
     }
 
-    /// Name a parameter passed to a rebuilt helper call after the parameter it
-    /// fills: `_texProp(p2)` of `local function _texProp(instance)` names `p2`
-    /// `instance`. The inlined copy's uses of `p2` named it, and rebuilding
-    /// the call moved them into the helper, whose parameter kept that name.
-    /// Weaker than any evidence about `p2` itself: it names only a local that
-    /// is never assigned (a parameter or loop variable, with no value of its
-    /// own to be named after) and has no hint, when every such use agrees.
     fn argument_hints_from_parameters(&mut self, block: &Block, definitions: &FunctionDefinitions) {
         if definitions.is_empty() {
             return;
         }
-        // Numeric identities only: no `RcLocal` clone may outlive this pass.
         let mut arguments = FxHashMap::<usize, Option<(u64, Hint)>>::default();
         visit_local_function_calls(block, definitions, &mut |call, _, parameters, _| {
             if call.rebuilt.is_none() {
@@ -5078,9 +4248,6 @@ impl Namer {
         }
     }
 
-    /// What the calls in the chunk pass to the parameters of a method stored
-    /// under a name of its own (`Module.Init = function(self, bag)`), where
-    /// every call agrees.
     fn method_param_hints(&mut self, block: &Block, methods: Option<Methods>) {
         let mut methods = methods.unwrap_or_else(|| {
             let mut methods = Methods::default();
@@ -5105,8 +4272,6 @@ impl Namer {
         if methods.is_empty() {
             return;
         }
-        // Per method, the name each parameter is passed under: `None` once
-        // two calls disagree or one shows none.
         let mut passed = FxHashMap::<&[u8], Vec<Option<Hint>>>::default();
         let mut call = |name: &[u8], receiver: usize, arguments: &[RValue]| {
             let Some((name, Some(parameters))) = methods.get_key_value(name) else { return };
@@ -5169,12 +4334,6 @@ impl Namer {
         self.set_hint_ptr_with_role(parameter.ptr, hint.name, 49.min(hint.score), hint.role);
     }
 
-    /// A component parameter read as a record of named fields reads as `props`
-    /// (score 50). Gated hard: the enclosing function must render an element, and
-    /// the param must look like a read-only record (>=3 distinct string fields,
-    /// never invoked, indexed, iterated, mutated, or `self`-like).
-    /// A component's parameter read as a plain record: `props`, when the
-    /// function also renders an element.
     fn props_param_qualifies(&self, param: &RcLocal) -> bool {
         match self.usage.get(&local_ptr(param)) {
             Some(usage) => {
@@ -5195,19 +4354,10 @@ impl Namer {
         }
     }
 
-    /// Low-confidence presentational names inferred from how a *parameter* is used
-    /// (§2.1). Every score sits below `props`/`callback`/`isa`, so these only fill
-    /// a slot that would otherwise default to `p`, and a neutral hypernym is
-    /// preferred over a guess — the goal is "better than `p`, never misleading".
-    /// Signals are applied in strict precedence; the first match returns and the
-    /// rest are skipped, so no two ever race on the same param.
     fn usage_param_hint(&mut self, param: &RcLocal) {
         let Some(usage) = self.usage.get(&local_ptr(param)) else {
             return;
         };
-        // `.UserId` alone is common on plain data records and must not turn a
-        // pet/user entry into `player`. `.Character` is Player-specific; the
-        // UserId+DisplayName pair is also strong enough when Character is absent.
         let is_player = usage.string_fields_read.contains("Character")
             || (usage.string_fields_read.contains("UserId")
                 && usage.string_fields_read.contains("DisplayName"));
@@ -5215,8 +4365,6 @@ impl Namer {
         let typeof_conflict = usage.typeof_conflict;
         let typeof_type = usage.typeof_type;
 
-        // Different type branches describe a polymorphic input. A property or
-        // loop in just one branch must not name the whole parameter's type.
         if typeof_conflict {
             self.set_hint_str(param, "value", 32);
             return;
@@ -5226,7 +4374,6 @@ impl Namer {
             return;
         }
         if instance_shaped {
-            // typeof says scalar but it is used like an Instance -> contradiction.
             if matches!(typeof_type, Some("string") | Some("number")) {
                 return;
             }
@@ -5241,15 +4388,6 @@ impl Namer {
         }
     }
 
-    /// Names a param from DATAFLOW facts about how its value is used (§param
-    /// naming v1). Unlike `usage_param_hint` (a single early-return ladder of
-    /// type GUESSES), these are independent and arbitrated purely by score via
-    /// `set_hint`'s strict `>`, so a stronger signal always wins regardless of
-    /// call order. All are intra-function and `+lines`-safe (a param is never an
-    /// inliner candidate). Scores: a written source token (field key 48, attr key
-    /// 47) outranks the type-hypernym band (api name-string 43, or-default options
-    /// 41 / value 40, string-method value 40); the weakest GUESS (callee 37) sits
-    /// below every existing param hint so it only fills an otherwise-`p` slot.
     fn param_dataflow_hint(&mut self, param: &RcLocal, declared: bool) {
         let Some(usage) = self.usage.get(&local_ptr(param)) else {
             return;
@@ -5258,7 +4396,6 @@ impl Namer {
         let typeof_type = usage.typeof_type;
         let is_instance_typeof = typeof_type == Some("Instance");
 
-        // A destination field key names the value written into it (dataflow fact).
         let field_name = if usage.field_store_conflict {
             None
         } else {
@@ -5267,9 +4404,6 @@ impl Namer {
                 .as_deref()
                 .and_then(param_name_from_field_key)
         };
-        // A literal attribute key is a source identifier naming the value — same
-        // shape as a field key, so it strips `_`/trailing digits and refuses
-        // generic keys identically (shared helper).
         let checked_name = usage.checked_as.name().map(str::to_string);
         let used_as_key = usage.used_as_key && !usage.used_as_callee && usage.string_fields_read.is_empty() && !usage.dynamic_indexed;
         let attr_name = if usage.attr_key_conflict {
@@ -5281,8 +4415,6 @@ impl Namer {
                 .and_then(param_name_from_field_key)
         };
         if usage.typeof_conflict {
-            // Explicit destination roles can still name a polymorphic value;
-            // shape guesses below cannot. Preserve source/debug names as usual.
             let callable_role = usage.used_as_callee && !usage.typeof_non_callable && !instance_shaped;
             if callable_role { self.set_hint_str(param, "callback", 37); }
             if let Some(name) = field_name { self.set_hint(param, name, 48); }
@@ -5290,29 +4422,21 @@ impl Namer {
             if let Some(name) = attr_name { self.set_hint(param, name, 47); }
             return;
         }
-        // A name-string API slot — but a name string can't be an Instance, so a
-        // contradicting instance use refuses it.
         let api_name = if usage.api_slot_conflict || instance_shaped || is_instance_typeof {
             None
         } else {
             usage.api_slot
         };
-        // A string-method receiver is a string (=> the `value` hypernym, matching
-        // the typeof-string tier). Refuse on a contradicting Instance use.
         let string_value = usage.string_method_seen && !instance_shaped && !is_instance_typeof;
         let numeric_role = !instance_shaped && !is_instance_typeof
             && !matches!(typeof_type, Some("string") | Some("function") | Some("table"));
         let repetition_count = numeric_role && usage.repetition_count && !usage.buffer_size;
         let buffer_size = numeric_role && usage.buffer_size && !usage.repetition_count;
-        // A literal/empty-table default reveals a scalar/table type. Refuse on a
-        // contradicting Instance use (an Instance param can't default to 0/{}).
         let or_default = if usage.or_default_conflict || instance_shaped || is_instance_typeof {
             None
         } else {
             usage.or_default_type
         };
-        // An invoked param is a callback — the weakest GUESS, refused by any
-        // contradicting scalar/Instance evidence.
         let callee = usage.used_as_callee
             && !instance_shaped
             && !matches!(
@@ -5320,11 +4444,6 @@ impl Namer {
                 Some("string") | Some("number") | Some("Instance")
             );
 
-        // Array shape: `#p`, `p[1]`, `ipairs(p)` / `table.insert(p, ...)` (the
-        // latter two arrive as the `list` API slot above) name a sequence
-        // `list`; a bare/`pairs` iteration names an unknown collection `items`.
-        // Any record-style field read, string use or scalar type refuses both
-        // (a mixed shape is not a plain list).
         let scalar_typeof = matches!(typeof_type, Some("string") | Some("number"));
         let collection_shape = !instance_shaped
             && !is_instance_typeof
@@ -5340,10 +4459,6 @@ impl Namer {
         } else {
             None
         };
-        // Instance shape from property reads. Fusion/React prop tables also
-        // carry `Position`/`Size`/`Name`, so a genuinely Instance-only key
-        // (`ClassName`, `Archivable`, an ancestry signal, ...) or the
-        // `Name`+`Parent` pair on a never-written record is required.
         const STRONG_INSTANCE_KEYS: &[&str] = &[
             "ClassName", "Archivable", "AncestryChanged", "ChildAdded", "ChildRemoved",
             "DescendantAdded", "DescendantRemoving", "Destroying", "PrimaryPart",
@@ -5369,13 +4484,7 @@ impl Namer {
             && usage.or_default_type.is_none()
             && !usage.length_taken
             && !usage.numeric_indexed;
-        // `.Keypoints` is unique to Number/ColorSequence values.
         let sequence_name = fields.contains("Keypoints") && !instance_shaped;
-        // Honest hypernyms for a table-shaped param nothing more specific
-        // describes: a record read through several named fields is `data`
-        // (`state` once it is mutated), and anything a custom method is called
-        // on is an `object`. Both sit below every typed hint. A parameter whose
-        // declared type is not a table (`color: Color3`) is neither.
         let table_shape = !declared
             && !instance_shaped
             && !is_instance_typeof
@@ -5396,8 +4505,6 @@ impl Namer {
         };
         let object_name = table_shape && usage.custom_method_seen;
 
-        // The immutable `usage` borrow ends here; the `set_hint` calls take
-        // `&mut self`. Scores arbitrate — order below is immaterial.
         if used_as_key {
             self.set_hint_str(param, "key", 18);
         }
@@ -5450,11 +4557,6 @@ impl Namer {
         }
     }
 
-    /// Apply a name-string API-slot fact to a non-parameter local. The usage
-    /// census is whole-tree, so this works even when the use occurs later or in
-    /// a nested branch. As with parameter dataflow, contradictory Instance use,
-    /// an Instance type guard, or disagreement between API slots suppresses the
-    /// hint rather than producing a confident but false name.
     fn api_slot_local_hint(&mut self, local: &RcLocal) {
         let slot = self.usage.get(&local_ptr(local)).and_then(|usage| {
             (!usage.api_slot_conflict
@@ -5465,17 +4567,10 @@ impl Namer {
             .flatten()
         });
         if let Some(slot) = slot {
-            // A positional API contract is stronger than the collection-name
-            // singularization tier (47): `names` may describe what the strings
-            // refer to, while `childName` describes what each value actually is.
             self.set_hint_str(local, slot, 50);
         }
     }
 
-    /// Name an event callback's parameters from the event's known signature
-    /// (`RunService.Heartbeat:Connect(function(dt) ... end)`). These are
-    /// documented API conventions (near-deterministic), but still scored low so an
-    /// existing stronger hint (e.g. an `:IsA` class word) wins.
     fn event_callback_hint(&mut self, method_call: &MethodCall) {
         if !matches!(
             method_call.method.as_str(),
@@ -5501,17 +4596,11 @@ impl Namer {
                 continue;
             };
             if let Some(param) = function.parameters.get(i) {
-                // The event's positional role beats a destination field (48),
-                // which describes where the value is stored, not what it is.
                 self.set_hint_str(param, name, 50);
             }
         }
     }
 
-    /// Fusion's state builders call their callback with `use` and `scope`
-    /// (`scope:Computed(function(use, scope) ... end)`; `ForPairs`, `ForKeys`
-    /// and `ForValues` after their input, followed by the key/value). Only
-    /// when the first parameter is used the way `use` is: called, nothing else.
     fn fusion_callback_hint(&mut self, method_call: &MethodCall) {
         let (position, entry): (usize, &[&'static str]) = match method_call.method.as_str() {
             "Computed" => (0, &[]),
@@ -5539,8 +4628,6 @@ impl Namer {
         }
     }
 
-    /// Name the two parameters of a `table.sort` comparator `a`/`b`, matching the
-    /// near-universal source convention for sort predicates.
     fn comparator_hint(&mut self, call: &Call) {
         let RValue::Index(index) = &*call.value else {
             return;
@@ -5565,8 +4652,6 @@ impl Namer {
         }
     }
 
-    /// Reserve `base` if free, otherwise `base2`, `base3`, ... Returns the chosen
-    /// name and records it in `scope` so it can be released when that scope ends.
     fn name_is_taken(&self, name: &str, policy: ReusePolicy) -> bool {
         self.reserved.contains(name)
             || (self.dont_reuse_var
@@ -5606,8 +4691,6 @@ impl Namer {
         name
     }
 
-    /// Release the names a scope reserved, freeing them for reuse by sibling
-    /// scopes. Globals are never passed here, so they stay reserved program-wide.
     fn release(&mut self, scope: Vec<String>) {
         for name in scope {
             self.reserved.remove(&name);
@@ -5615,9 +4698,6 @@ impl Namer {
         }
     }
 
-    /// How an unused declared local is spelled when it has strong evidence
-    /// (see [`UnusedSpelling`]). A tuple slot, a weak or type-only name, or a
-    /// generic one stays `_`.
     fn unused_spelling(&self, assign: &crate::Assign, local: &RcLocal, is_root: bool) -> UnusedSpelling {
         let ([_], [value]) = (assign.left.as_slice(), assign.right.as_slice()) else {
             return UnusedSpelling::Underscore;
@@ -5632,8 +4712,6 @@ impl Namer {
         {
             return UnusedSpelling::Underscore;
         }
-        // A chunk's header imports: `require`, services, children and field
-        // aliases.
         let header = match value {
             RValue::Call(call) | RValue::Select(Select::Call(call)) => {
                 global_name(&call.value) == Some("require") && call.arguments.len() == 1
@@ -5660,7 +4738,6 @@ impl Namer {
         }
     }
 
-    /// `value`: the value a single declaration binds the local to, if any.
     fn name_one(
         &mut self,
         local: &RcLocal,
@@ -5700,11 +4777,6 @@ impl Namer {
             lock.4.name_tier = crate::NameTier::Evidence;
             return;
         }
-        // Late irreducible-control-flow dispatchers deliberately carry semantic
-        // names.  They are minted after the normal hint-gathering phase, so
-        // renaming them through the default path would degrade the rare fallback
-        // to opaque `vN` state variables.  Preserve the readable base while still
-        // applying normal collision handling across nested dispatchers/user names.
         if matches!(lock.0.as_deref(), Some("controlFlowState" | "controlFlowJumped" | "controlFlowExit"))
             && let Some(name) = lock.0.clone()
         {
@@ -5717,14 +4789,6 @@ impl Namer {
         }
         lock.4.name_tier = self.hints.get(&ptr)
             .map_or(crate::NameTier::Generated, |hint| crate::NameTier::from_priority(hint.score));
-        // An unused local (its only reference is the declaration itself) is named
-        // `_`, which is idiomatic and needs no uniqueness handling — UNLESS it is
-        // a recovered local function (closure-bound) whose calls were inlined away
-        // by the Luau -O2 compiler, which we keep named so it reads as itself,
-        // or a declaration with strong evidence (`local _player = data.Player`,
-        // a header `local OnEvent = Fusion.OnEvent`; see `UnusedSpelling`).
-        // The script's own global `_` keeps its name: the local would shadow
-        // it for every later read.
         if Arc::count(&local.0 .0) == 1 && !self.reserved.contains("_") {
             let base = if self.closure_locals.contains(&ptr) {
                 self.hints.get(&ptr).map(|hint| hint.name.clone())
@@ -5747,13 +4811,9 @@ impl Namer {
             Some(hint) => self.spelled(ptr, hint.name.clone()),
             None => default_prefix.to_string(),
         };
-        // A derived name never spells a builtin (`type` reads `kind`), but a
-        // local aliasing a global is spelled as the global it holds (`local
-        // type = type`): `unique` counts it past a global the script reads.
         if !value.is_some_and(|value| matches!(value, RValue::Global(global) if global.0 == base.as_bytes())) {
             base = crate::name_spelling::binding_spelling(base);
         }
-        // Nested loop counters read `i`, `j`, `k`, as source spells them.
         if policy == ReusePolicy::LoopReusable
             && base == "i"
             && let Some(free) = ["i", "j", "k"].into_iter().find(|name| !self.name_is_taken(name, policy))
@@ -5762,19 +4822,13 @@ impl Namer {
         }
         let spelled = self.unique(&base, scope, policy);
         lock.set_counted_name(spelled, &base);
-        // `light2` for `self._light` beside a visible `light`: the final
-        // namer tries the field's own spelling `_light` before the counter.
         lock.4.private_stem = lock.4.suffix_stem != 0 && value.is_some_and(|value| reads_private_field(value, &base));
     }
 
-    /// First pass: gather reserved globals and per-local naming hints.
     fn collect(&mut self, block: &mut Block, is_root: bool) {
         for statement in &mut block.0 {
             self.at_root = is_root;
             let mut globals: Vec<String> = Vec::new();
-            // An unfused SETLIST uses the Luau table.pack builtin to retain
-            // nils and multret arity. Its formatter expansion must not resolve
-            // to a local that happens to receive the name `table`.
             if matches!(statement, Statement::SetList(list) if list.tail.is_some()) {
                 globals.push("table".to_string());
             }
@@ -5782,8 +4836,6 @@ impl Namer {
             statement.post_traverse_values(&mut |value| -> Option<()> {
                 match value {
                     Either::Right(RValue::Literal(crate::Literal::Vector(..) | crate::Literal::VectorD(..))) => {
-                        // Literal formatting introduces this builtin even when
-                        // the input bytecode contains no GETGLOBAL for it.
                         globals.push(self.vector_global.to_string());
                     }
                     Either::Right(RValue::Global(global)) | Either::Left(crate::LValue::Global(global)) => {
@@ -5793,9 +4845,6 @@ impl Namer {
                                     globals.push(name.to_string())
                                 }
                             }
-                            // A name no identifier spells prints as
-                            // `getfenv(1)["name"]`: that `getfenv` must
-                            // stay the global.
                             _ => globals.push("getfenv".to_string()),
                         }
                     }
@@ -5805,9 +4854,6 @@ impl Namer {
                     Either::Right(RValue::MethodCall(method_call))
                     | Either::Right(RValue::Select(Select::MethodCall(method_call))) => {
                         self.collect_method_usage(method_call);
-                        // Connect callbacks nested in an expression (assigned, or
-                        // an argument of another call); bare-statement connects are
-                        // handled in the statement match below.
                         self.event_callback_hint(method_call);
                         self.fusion_callback_hint(method_call);
                     }
@@ -5827,19 +4873,11 @@ impl Namer {
                 None
             });
             self.reserved.extend(globals);
-            // A bare builder statement names `use` before its callback's body
-            // is visited, as an expression-position one already is.
             if let Statement::MethodCall(method_call) = &*statement {
                 self.fusion_callback_hint(method_call);
             }
             for function in functions {
                 let mut function = function.lock();
-                // Parameter heuristics need the whole function: a component (one
-                // that renders an element) whose parameter is read as a record is
-                // `props`; a parameter stored under an `onX`/`setX` field is that
-                // callback.
-                // Scanning for element creation is needed only for a
-                // record-like parameter; do it at most once per function.
                 let mut renders_element = None;
                 for (index, param) in function.parameters.iter().enumerate() {
                     let component = index == 0 && function.name.as_deref().and_then(pascal_name).is_some()
@@ -5854,7 +4892,6 @@ impl Namer {
                     }
                     self.callback_hint(param);
                     self.usage_param_hint(param);
-                    // The bytecode names a type only for non-table parameters.
                     let declared = function.parameter_name_hints.get(index).is_some_and(Option::is_some);
                     self.param_dataflow_hint(param, declared);
                 }
@@ -5867,8 +4904,6 @@ impl Namer {
                             || usage.field_written
                             || usage.instance_method_seen
                     });
-                // What a function named for what it gives (`getScanRoots`)
-                // returns on every path, a local of its own: `scanRoots`.
                 if let Some(name) = function.name.as_deref().and_then(set_name)
                     && let [value] | [_, value] = function.parameters.as_slice()
                     && (function.parameters.len() == 1 || receiver_like)
@@ -5887,10 +4922,6 @@ impl Namer {
             }
 
             match &*statement {
-                // Bare-statement connects/sorts (`sig:Connect(fn)`,
-                // `table.sort(t, fn)`): `post_traverse_values` only exposes a
-                // statement's *nested* rvalues, never its own top-level call node,
-                // so these must be matched at the statement level.
                 Statement::MethodCall(method_call) => {
                     self.collect_method_usage(method_call);
                     self.event_callback_hint(method_call)
@@ -5922,8 +4953,6 @@ impl Namer {
                             self.children_or_result_hint(local);
                             if matches!(rvalue, RValue::Closure(_)) {
                                 self.closure_locals.insert(local_ptr(local));
-                                // A closure stored under an `onClose`/`setX` field
-                                // takes that field's name.
                                 self.callback_hint(local);
                             }
                             if is_root && assign.prefix && makes_module(rvalue) {
@@ -5933,27 +4962,6 @@ impl Namer {
                                 if !conflict && let Some(hint) = table_collection_hint(table) {
                                     self.set_hint(local, hint, 90);
                                 }
-                                // An EMPTY table later used as a metatable
-                                // (`setmetatable(_, X)`) or colon-
-                                // invoked (`X:method()`) is an OOP class table; name
-                                // it `class`. The empty-table gate is what makes the
-                                // (otherwise broad) class signals sound — a bare `{}`
-                                // that is metatable-/colon-used can only be a class.
-                                // Score 36 is far below the module name (100) and
-                                // collection (90), so a returned module class keeps
-                                // its script-derived name.
-                                //
-                                // NOTE: an empty `{}` IS `is_movable_single_value`
-                                // (vacuously — `.all()` over no entries), so a SINGLE-
-                                // USE empty-table temp WOULD be folded by the later
-                                // `inline_single_use_temps` (-1 line). Naming it `class`
-                                // makes `is_generated_temp` false and suppresses that
-                                // inline (+1 line). So additionally gate on it NOT being
-                                // that inline shape (`reads == 1 && writes == 1 &&
-                                // !captured`); a genuine class table is referenced by
-                                // its metatable / method defs / return, hence always
-                                // multi-use, so this never drops a real class (all 3
-                                // corpus sites keep `class`).
                                 let inlinable_temp = self
                                     .counts
                                     .get(&local_ptr(local))
@@ -5964,23 +4972,12 @@ impl Namer {
                                 {
                                     self.set_hint_str(local, "class", 36);
                                 }
-                                // `local self = {}; setmetatable(self, Class); ...; return self`
                                 if !conflict && !is_root
                                     && self.usage.get(&ptr).is_some_and(|usage| usage.given_metatable && usage.returned)
                                 {
                                     self.set_hint_str(local, "self", 58);
                                 }
                             }
-                            // RHS-derived naming must not fire on a
-                            // `conditional_expressions` diamond temp (`local v; if c then
-                            // v = A else v = B end; use(v)`): naming it makes
-                            // `is_generated_temp(v)` false and suppresses the collapse to
-                            // `if c then A else B` (+lines). Such a temp is exactly the
-                            // pass's gate `reads == 1 && writes == 3 && !captured`
-                            // (conditional_expressions.rs:99); `is_collapse_candidate`
-                            // mirrors it. Naming on a *single*-reassign (`local v; v = X`,
-                            // writes == 2) or any multi-read local stays enabled, so the
-                            // common hoisted-init names are preserved.
                             let collapse_candidate = self.is_collapse_candidate(local_ptr(local));
                             if !collapse_candidate {
                                 if let Some(hint) = instance_constructor_hint(rvalue) {
@@ -6002,12 +4999,6 @@ impl Namer {
                                             self.set_hint_ptr_with_role(ptr, hint, 60, role);
                                         }
                                     }
-                                    // A dynamic FindFirstChild/WaitForChild result
-                                    // has only the honest hypernym `child`. Keep it
-                                    // below concrete body/type evidence (`IsA`,
-                                    // collection context), and out of rvalue_hint
-                                    // so nested require paths cannot leak it onto
-                                    // the module export local.
                                     if !conflict && let Some(hint) = dynamic_child_lookup_rvalue_hint(rvalue) {
                                         self.set_hint(local, hint, 50);
                                     }
@@ -6023,45 +5014,23 @@ impl Namer {
                                     self.set_hint(local, name, 80);
                                 }
                             }
-                            // §2.7 predicate/boolean naming fires only on DECLARATIONS
-                            // (still prefix-gated) and additionally never on a collapse
-                            // candidate.
                             if assign.prefix && !collapse_candidate && !conflict {
-                                // §2.7 Layer A: a predicate-call result reads as the
-                                // predicate's subject (`local v = isFoo(x)` -> `foo`).
-                                // Score 60 = rvalue_hint tier; `call_hint` returns
-                                // nothing for a local-function callee, so this fills the
-                                // empty slot without contending with a stronger hint.
                                 if let Some(name) = self.predicate_call_hint(rvalue) {
                                     self.set_hint(local, name, 60);
                                 }
-                                // §2.7 Layer B: a boolean field/attribute test reads as
-                                // the subject (`local v = X.Field == true` -> `field`).
-                                // Score 58, just below the direct rvalue_hint tier.
                                 if let Some(name) = boolean_compare_hint(rvalue) {
                                     self.set_hint(local, name, 58);
                                 }
-                                // Factory/getter call result -> its subject
-                                // (`local v = getOwnPlot()` -> `ownPlot`). Score 60 =
-                                // rvalue_hint tier; `call_hint` returns nothing for a
-                                // local-function callee, so this fills the empty slot.
                                 if let Some(name) = self.verb_call_hint(rvalue) {
-                                    // A lookup helper's hypernym (`findChild` -> `child`)
-                                    // is a fallback: the name a constant argument gives
-                                    // (`refine_names`) or any evidence decides first.
                                     let score = if matches!(name.as_str(), "child" | "descendant") { 20 } else { 60 };
                                     self.set_hint(local, name, score);
                                 }
-                                // `TweenService:Create(...)` result -> `tween`
-                                // (`method_call_hint` returns nothing for `:Create`).
                                 if let Some(name) = self.tween_create_hint(rvalue) {
                                     self.set_hint(local, name, 60);
                                 }
-                                // `use(props.Size)` -> `size`.
                                 if let Some(name) = self.state_read_hint(rvalue) {
                                     self.set_hint(local, name, 56);
                                 }
-                                // `use(deviceScale)` -> `currentDeviceScale`.
                                 if let Some(name) = self.state_value_hint(rvalue) {
                                     self.set_hint(local, name, 40);
                                 }
@@ -6084,15 +5053,10 @@ impl Namer {
                                 self.declaration_fallback_hints(local, rvalue);
                             }
                             if !conflict { self.ref_hint(local, rvalue); }
-                            // Generic guarded-lookup children get parent-qualified
-                            // (`plantedSeedsClient`) rather than colliding to
-                            // `client`/`client2`.
                             if !conflict && let Some((name, score)) = self.guarded_lookup_qualified_hint(rvalue)
                             {
                                 self.set_hint(local, name, score);
                             }
-                            // Chunk-root header aliases keep the member's
-                            // PascalCase spelling, if the member's name wins.
                             if is_root
                                 && assign.prefix
                                 && assign.left.len() == 1
@@ -6120,8 +5084,6 @@ impl Namer {
                 }
                 Statement::GenericFor(generic_for) => {
                     let names = iterator_names(&generic_for.right, &self.callee_aliases);
-                    // The element (second) variable can be named after the
-                    // collection it iterates: `for index, crop in crops`.
                     let element_name = self.collection_element_name(&generic_for.right).or_else(|| {
                         generic_for.right.first().and_then(|value| match unwrap_iter_arg(value, &self.callee_aliases) {
                             RValue::Local(local) if self.usage.get(&local_ptr(local)).is_some_and(|usage| usage.typeof_conflict) => Some("item".to_string()),
@@ -6129,10 +5091,6 @@ impl Namer {
                         })
                     });
                     for (index, res_local) in generic_for.res_locals.iter().enumerate() {
-                        // Loop binders are not function parameters, but they can
-                        // carry the same exact API-slot dataflow. In particular,
-                        // `for _, name in ipairs({...}); FindFirstChild(name)`
-                        // should expose that the iterated string is a child name.
                         self.api_slot_local_hint(res_local);
                         if index == 1
                             && let Some(element_name) = &element_name
@@ -6187,30 +5145,15 @@ impl Namer {
         }
     }
 
-    /// Second pass: assign names. Outer/earlier locals are named before the
-    /// locals of nested closures so they get the shorter, lower-numbered names.
-    ///
-    /// Names are reserved lexically: a `Block`'s prefix-assign locals stay
-    /// reserved for the whole block (and its nested scopes), then are released so
-    /// sibling blocks may reuse them; a `for`'s loop variables and a closure's
-    /// parameters are reserved only for their own body. Enclosing-scope names
-    /// remain reserved while naming nested scopes, so an inner local can never
-    /// collide with a still-visible outer local (including a captured upvalue).
     fn apply(&mut self, block: &mut Block, is_root: bool) {
-        // Names reserved by prefix-assign locals declared directly in this block.
-        // They remain visible until the end of the block, so release them last.
         let mut block_scope: Vec<String> = Vec::new();
         for statement in &mut block.0 {
-            // Name the locals this statement declares directly into the block
-            // scope BEFORE recursing into the statement's own nested scopes, so
-            // the earliest declaration keeps the un-suffixed name.
             if let Statement::Assign(assign) = &*statement
                 && assign.prefix
             {
                 let single = assign.left.len() == assign.right.len();
                 for (index, lvalue) in assign.left.iter().enumerate() {
                     if let Some(local) = lvalue.as_local() {
-                        // Only an unused local (see `name_one`) needs it.
                         let unused = if Arc::count(&local.0 .0) == 1 {
                             self.unused_spelling(assign, local, is_root)
                         } else {
@@ -6222,17 +5165,10 @@ impl Namer {
                 }
             }
 
-            // Closures appearing anywhere in this statement: their parameters are
-            // scoped to the closure body only, so name them and apply the body in
-            // a fresh scope, then release it for sibling closures to reuse.
             for function in created_functions(statement, self.creating.as_ref()) {
                 let mut function = function.lock();
                 let mut param_scope: Vec<String> = Vec::new();
                 for (index, param) in function.parameters.iter().enumerate() {
-                    // A bytecode type hint (`cframe`, `callback`, ...) is the
-                    // weakest evidence: it fills in only when no usage-derived
-                    // hint exists for the parameter. Against another type name
-                    // (a caller's `Vector2.new(...)`), the declared type wins.
                     if let Some(hint) = function
                         .parameter_name_hints
                         .get(index)
@@ -6258,9 +5194,6 @@ impl Namer {
                 self.release(param_scope);
             }
 
-            // Nested blocks. A `for`'s loop variables are scoped to its body, so
-            // name them into a fresh scope, apply the body, then release them so
-            // sibling loops reuse `i`/`k`/`v`.
             match &*statement {
                 Statement::If(r#if) => {
                     self.apply(&mut r#if.then_block.lock(), false);
@@ -6310,9 +5243,6 @@ fn record_local_function_call(
     });
     state.calls += 1;
     for index in 0..parameters {
-        // A rebuilt call's literal or left-out argument says nothing about
-        // the slot: Luau folded the argument into the copy, so the call
-        // passes the constant the copy shows, or one inferred for it.
         let argument = call.arguments.get(index);
         if call.rebuilt.is_some() && argument.is_none_or(|argument| matches!(argument, RValue::Literal(_))) {
             continue;
@@ -6329,10 +5259,6 @@ fn record_local_function_call(
     }
 }
 
-/// The calls of a helper written in the source decide its parameters'
-/// names; the calls the de-inliner rebuilt (whose original call sites are
-/// unknown) only where it has none, and its calls of itself (passing values
-/// of its own making, `deepCopy(child)`) only where it has neither.
 fn collect_local_function_calls<P>(
     block: &Block,
     definitions: &FxHashMap<usize, Vec<P>>,
@@ -6356,9 +5282,6 @@ fn collect_local_function_calls<P>(
     }
 }
 
-/// Every call `f(...)` of a local function in `definitions`, in `block` and
-/// the closures inside it, with the callee's binder and parameters, and
-/// whether the call is made inside that function's own body.
 fn visit_local_function_calls<P>(
     block: &Block,
     definitions: &FxHashMap<usize, Vec<P>>,
@@ -6367,7 +5290,6 @@ fn visit_local_function_calls<P>(
     visit_calls_inside(block, definitions, &mut Vec::new(), visit);
 }
 
-/// [`visit_local_function_calls`] within the bodies of the binders `inside`.
 fn visit_calls_inside<P>(
     block: &Block,
     definitions: &FxHashMap<usize, Vec<P>>,
@@ -6380,7 +5302,6 @@ fn visit_calls_inside<P>(
         }
         if let Statement::Assign(assign) = statement {
             for (index, value) in assign.right.iter().enumerate() {
-                // `f = function ... end`: its body is inside `f`.
                 let binder = match (assign.left.get(index), value) {
                     (Some(LValue::Local(binder)), RValue::Closure(_)) if definitions.contains_key(&local_ptr(binder)) => {
                         Some(local_ptr(binder))
@@ -6453,7 +5374,6 @@ fn visit_calls_in_rvalue<P>(
     });
 }
 
-/// The functions `statement` creates; `creating`: the statements that do.
 fn created_functions(statement: &mut Statement, creating: Option<&FxHashSet<usize>>)
     -> Vec<by_address::ByAddress<Arc<parking_lot::Mutex<crate::Function>>>> {
     let mut functions = Vec::new();
@@ -6474,15 +5394,6 @@ fn current_name(local: &RcLocal) -> Option<String> {
 
 fn shadow_safe_base(name: &str) -> String {
     let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
-    // Collapse a *generated default* name to its prefix when re-suffixing to
-    // avoid a shadow (`v12` -> `v`, `k3` -> `k`, `i2` -> `i`). Every generated
-    // prefix is a single letter (`v`/`p`/`k`/`i`/`a`/`b`), so a single-char stem
-    // is the reliable tell. A genuine semantic name that merely ends in a digit
-    // (`color3`, `udim2`, `vector2` from the Roblox constructors) has a
-    // multi-char stem and must keep its digits, or it would be re-suffixed off a
-    // different, misleading stem (`color3` -> `color`/`color2`). A `== 1` test
-    // (not `<= 1`) keeps an all-digit name — which `sanitize` never actually
-    // emits — mapping to itself rather than to the empty string.
     if base.len() == 1 {
         base.to_string()
     } else {
@@ -6655,8 +5566,6 @@ fn name_locals_impl<const REFERENCE: bool>(
     collect_evidence: bool,
 ) -> crate::naming_evidence::Report {
     let mut evidence = collect_evidence.then(crate::naming_evidence::Collector::default);
-    // All these facts describe the same immutable naming input. No fact is
-    // shared across pipeline phases, worker publication, or final local splits.
     #[cfg(test)]
     let preparation = if REFERENCE { reference::prepare(block, collect_evidence) }
         else { NamingPreparation::for_naming(block, collect_evidence) };
@@ -6664,7 +5573,6 @@ fn name_locals_impl<const REFERENCE: bool>(
     let preparation = NamingPreparation::for_naming(block, collect_evidence);
     let NamingPreparation { create_element_aliases, collapse_candidates, class_signal_locals,
         field_aliases, mut callee_aliases, counts, identities, definitions, creating, rebuilt, methods, .. } = preparation;
-    // An alias written again may call anything.
     callee_aliases.retain(|ptr, _| counts.get(ptr).is_some_and(|usage| usage.writes == 1));
     let mut usage = FxHashMap::with_capacity_and_hasher(counts.len(), Default::default());
     #[cfg(test)]
@@ -6676,8 +5584,6 @@ fn name_locals_impl<const REFERENCE: bool>(
         for (ptr, id) in identities { evidence.register(ptr, id); }
     }
     drop(field_aliases);
-    // Carry count/size roles back through immutable scalar snapshots.
-    // This names parameters only; it cannot pin an otherwise removable temp.
     for _ in 0..8 {
         let sources: Vec<_> = usage.iter().flat_map(|(ptr, fact)| {
             let stable = counts.get(ptr).is_some_and(|u| u.writes == 1);
@@ -6728,10 +5634,7 @@ fn name_locals_impl<const REFERENCE: bool>(
     };
     namer.collect(block, true);
     namer.usage_based_hints();
-    // A parameter named after the helper it is passed to can in turn name the
-    // parameters it is passed to (`_writeFrame(instance, ...)`).
     namer.evidence_rule = "parameter_of_argument";
-    // Only the calls rebuilt name their arguments so.
     if rebuilt != Some(false) {
         namer.argument_hints_from_parameters(block, &definitions);
     }
@@ -6742,8 +5645,6 @@ fn name_locals_impl<const REFERENCE: bool>(
     #[cfg(not(test))]
     namer.interprocedural_param_hints(block, &definitions);
     namer.method_param_hints(block, methods);
-    // Definitions were collected while syntax was unchanged and contain only
-    // numeric identities. No analysis owner reaches unused detection.
     drop(definitions);
     namer.evidence_rule = "declaration_and_type_hint";
     namer.apply(block, true);
@@ -6780,7 +5681,6 @@ mod tests {
         assert_eq!(helper_result_noun("computeJaggedOffset").as_deref(), Some("jaggedOffset"));
         assert_eq!(helper_result_noun("findItemByName").as_deref(), Some("item"));
         assert_eq!(helper_result_noun("toCF").as_deref(), Some("cf"));
-        // A verb alone names an action, a connective a qualifier.
         assert_eq!(helper_result_noun("fade"), None);
         assert_eq!(helper_result_noun("cloneFromNode"), None);
     }
@@ -6795,7 +5695,7 @@ mod tests {
         assert_eq!(cursors["v2"], 22);
         assert_eq!(cursors["v22"], 2);
         super::rewind_scope_suffixes(&mut cursors, "v022");
-        assert_eq!(cursors["v"], 100); // `v` + 022 is not canonical suffix spelling.
+        assert_eq!(cursors["v"], 100);
         assert_eq!(cursors["v02"], 2);
         assert_eq!(cursors["x"], 9);
     }
@@ -6884,9 +5784,6 @@ mod tests {
         }
     }
 
-    /// What a function named for what it gives returns on every path is
-    /// that: `getScanRoots` returns `scanRoots`; a function returning two
-    /// locals names neither.
     #[test]
     fn a_getter_names_the_local_it_returns() {
         let run = |name: &str, two: bool| {
@@ -6992,7 +5889,6 @@ mod tests {
         RValue::Literal(Literal::Boolean(value))
     }
 
-    // `print(local)` — a use site so the local isn't treated as unused.
     fn use_local(local: &RcLocal) -> Statement {
         Statement::Call(Call::new(
             global("print"),
@@ -7024,18 +5920,14 @@ mod tests {
         let param_a = RcLocal::default();
         let param_b = RcLocal::default();
 
-        // local svc = game:GetService("Players")
         let svc_value = RValue::MethodCall(MethodCall::new(
             global("game"),
             "GetService".to_string(),
             vec![string("Players")],
         ));
-        // local hum = char.Humanoid
         let hum_value = RValue::Index(Index::new(global("char"), string("Humanoid")));
-        // local cfg = config   (config is also referenced as a global -> must not be shadowed)
         let cfg_value = global("config");
 
-        // for counter = 1, 10 do print(counter) end
         let for_body = Block(vec![use_local(&counter)]);
         let numeric_for = NumericFor::new(
             number(1.0),
@@ -7045,7 +5937,6 @@ mod tests {
             for_body,
         );
 
-        // local callback = function(param_a, param_b) print(param_a) print(param_b) end
         let mut function = Function::default();
         function.parameters = vec![param_a.clone(), param_b.clone()];
         function.body = Block(vec![use_local(&param_a), use_local(&param_b)]);
@@ -7069,21 +5960,16 @@ mod tests {
 
         name_locals(&mut block, true);
 
-        // Hints produce readable names.
         assert_eq!(name_of(&svc), "Players");
         assert_eq!(name_of(&hum), "humanoid");
         assert_eq!(name_of(&counter), "i");
         assert_eq!(name_of(&callback), "fn");
 
-        // The alias must not shadow the still-used `config` global.
         assert_eq!(name_of(&cfg), "config2");
 
-        // Parameters get sequential, unique names.
         assert_eq!(name_of(&param_a), "p");
         assert_eq!(name_of(&param_b), "p2");
 
-        // All assigned names are valid identifiers, unique, and never equal a
-        // referenced global.
         let names = [
             name_of(&svc),
             name_of(&hum),
@@ -7107,7 +5993,6 @@ mod tests {
         let unique: std::collections::HashSet<_> = names.iter().collect();
         assert_eq!(unique.len(), names.len(), "names are not unique: {names:?}");
 
-        // Block-level statements are separated by blank lines for readability.
         let output = block.to_string();
         assert!(
             output.contains("\n\n"),
@@ -7123,13 +6008,11 @@ mod tests {
         let key = RcLocal::default();
         let value = RcLocal::default();
 
-        // local upvalue = state.Value
         let upvalue_decl = declare(
             &upvalue,
             RValue::Index(Index::new(global("state"), string("Value"))),
         );
 
-        // local callback = function() print(upvalue) end   -- captures `upvalue`
         let mut function = Function::default();
         function.body = Block(vec![use_local(&upvalue)]);
         let closure = Closure {
@@ -7139,13 +6022,11 @@ mod tests {
         };
         let callback_decl = declare(&callback, RValue::Closure(closure));
 
-        // local tbl = data.Items
         let tbl_decl = declare(
             &tbl,
             RValue::Index(Index::new(global("data"), string("Items"))),
         );
 
-        // for key, value in pairs(tbl) do print(key) print(value) end
         let for_body = Block(vec![use_local(&key), use_local(&value)]);
         let generic_for = GenericFor::new(
             vec![key.clone(), value.clone()],
@@ -7166,15 +6047,11 @@ mod tests {
 
         name_locals(&mut block, true);
 
-        // The captured local is named once, from its field hint.
         assert_eq!(name_of(&upvalue), "value");
-        // `pairs` iteration names the key `k`; the element variable is
-        // singularized from the iterated collection `items` -> `item`.
         assert_eq!(name_of(&key), "k");
         assert_eq!(name_of(&value), "item");
         assert_eq!(name_of(&tbl), "items");
 
-        // The closure body refers to the upvalue by the very same name.
         let output = block.to_string();
         assert!(
             output.contains("print(value)"),
@@ -7274,8 +6151,6 @@ mod tests {
 
         name_locals(&mut block, true);
 
-        // The `child` hypernym of the dynamic lookup never leaks onto the
-        // required value; it is honestly a `module`.
         assert_eq!(name_of(&module), "module");
     }
 
@@ -7645,7 +6520,6 @@ mod tests {
 
         name_locals(&mut block, true);
 
-        // `script` itself is a builtin a derived name never spells.
         assert_eq!(name_of(&value), "Script");
     }
 
@@ -7691,7 +6565,6 @@ mod tests {
 
         name_locals(&mut block, true);
 
-        // `script` itself is a builtin a derived name never spells.
         assert_eq!(name_of(&value), "Script");
     }
 
@@ -8181,7 +7054,6 @@ mod tests {
 
         name_locals_with_script_name(&mut block, true, Some("Collision.luau"));
 
-        // Reassignment no longer lets the original module's narrow RHS name win.
         assert_eq!(name_of(&module), "v");
     }
 
@@ -8218,8 +7090,6 @@ mod tests {
         assert_eq!(name_of(&module), "Inventory");
     }
 
-    // local part = Instance.new("Part") — a hint-bearing declaration whose hint
-    // resolves to "part".
     fn declare_part(local: &RcLocal) -> Statement {
         declare(
             local,
@@ -8230,8 +7100,6 @@ mod tests {
         )
     }
 
-    // Two SIBLING closures, each declaring its own `part`. The scopes are
-    // disjoint, so the second must NOT be suffixed — both end up `part`.
     #[test]
     fn sibling_closures_reuse_base_name() {
         let part_a = RcLocal::default();
@@ -8253,7 +7121,6 @@ mod tests {
             upvalues: Vec::new(),
         });
 
-        // Two anonymous closures invoked as statements (sibling, non-overlapping).
         let mut block = Block(vec![
             Statement::Call(Call::new(closure_a, vec![])),
             Statement::Call(Call::new(closure_b, vec![])),
@@ -8309,8 +7176,6 @@ mod tests {
         assert_eq!(name_of(&part_b), "part2");
     }
 
-    // Two SIBLING numeric `for` loops both name their counter `i` — the second
-    // loop's variable is out of scope of the first, so no `i2`.
     #[test]
     fn sibling_for_loops_reuse_counter() {
         let i_a = RcLocal::default();
@@ -8481,21 +7346,13 @@ mod tests {
         );
     }
 
-    // A nested local that COEXISTS with a still-visible outer local of the same
-    // hint MUST be suffixed — the invariant that simultaneously-visible locals
-    // never share a name. The outer `part` is declared in the block, captured by
-    // a closure that also declares its own `part` and is then used AFTER the
-    // closure, so both are live at once.
     #[test]
     fn coexisting_locals_stay_distinct() {
         let outer = RcLocal::default();
         let inner = RcLocal::default();
 
-        // local outer = Instance.new("Part")
         let outer_decl = declare_part(&outer);
 
-        // closure that captures `outer` and declares its own `inner` part:
-        //   function() print(outer) local inner = Instance.new("Part") print(inner) end
         let mut function = Function::default();
         function.body = Block(vec![
             use_local(&outer),
@@ -8511,7 +7368,6 @@ mod tests {
         let mut block = Block(vec![
             outer_decl,
             Statement::Call(Call::new(closure, vec![])),
-            // outer is still used here, so it stays in scope across the closure.
             use_local(&outer),
         ]);
 
@@ -8526,8 +7382,6 @@ mod tests {
         assert_ne!(name_of(&outer), name_of(&inner));
     }
 
-    // Prints a representative decompilation. Run with:
-    //   cargo test -p ast demo_output -- --nocapture
     #[test]
     fn demo_output() {
         let players = RcLocal::default();
@@ -8536,7 +7390,6 @@ mod tests {
         let i = RcLocal::default();
         let hit = RcLocal::default();
 
-        // local players = game:GetService("Players")
         let s1 = declare(
             &players,
             RValue::MethodCall(MethodCall::new(
@@ -8545,7 +7398,6 @@ mod tests {
                 vec![string("Players")],
             )),
         );
-        // local part = Instance.new("Part")
         let s2 = declare(
             &part,
             RValue::Call(Call::new(
@@ -8553,7 +7405,6 @@ mod tests {
                 vec![string("Part")],
             )),
         );
-        // part.Name = "Greeting"
         let mut name_assign = Assign::new(
             vec![LValue::Index(Index::new(
                 RValue::Local(part.clone()),
@@ -8563,7 +7414,6 @@ mod tests {
         );
         name_assign.prefix = false;
         let s3 = Statement::Assign(name_assign);
-        // for i = 1, 5 do print(i) end
         let s4 = Statement::NumericFor(Box::new(NumericFor::new(
             number(1.0),
             number(5.0),
@@ -8571,7 +7421,6 @@ mod tests {
             i.clone(),
             Block(vec![use_local(&i)]),
         )));
-        // local handler = function(hit) print(hit) end
         let mut function = Function::default();
         function.parameters = vec![hit.clone()];
         function.body = Block(vec![use_local(&hit)]);
@@ -8597,13 +7446,10 @@ mod tests {
         println!("\n===== DECOMPILED OUTPUT =====\n{block}\n=============================");
     }
 
-    // ---- Heuristics: props / children / result / ref / callback / iterator ----
-
     fn field(local: &RcLocal, key: &str) -> RValue {
         RValue::Index(Index::new(RValue::Local(local.clone()), string(key)))
     }
 
-    /// `react.createElement(args...)`.
     fn create_element(args: Vec<RValue>) -> RValue {
         RValue::Call(Call::new(
             RValue::Index(Index::new(global("react"), string("createElement"))),
@@ -8631,8 +7477,6 @@ mod tests {
         .into()
     }
 
-    /// A component (returns `createElement`) whose sole parameter is read as a
-    /// record of >=3 distinct named fields becomes `props`.
     #[test]
     fn props_param_named_from_record_fields() {
         let p = RcLocal::default();
@@ -8654,7 +7498,6 @@ mod tests {
         assert_eq!(name_of(&p), "props");
     }
 
-    /// Two fields is not enough: a Vector-like `p.X`, `p.Y` must stay `p`.
     #[test]
     fn props_param_refused_with_too_few_fields() {
         let p = RcLocal::default();
@@ -8672,9 +7515,6 @@ mod tests {
         assert_eq!(name_of(&p), "p");
     }
 
-    /// A parameter that is invoked (`p()`) is a callback, not a record: `props`
-    /// is refused (used_as_callee), and the `callee_callback` dataflow signal
-    /// then names it `callback`.
     #[test]
     fn props_param_refused_when_invoked() {
         let p = RcLocal::default();
@@ -8724,10 +7564,6 @@ mod tests {
         assert_eq!(name_of(&p), "callback");
     }
 
-    // ===== §param dataflow naming v1 =====
-
-    /// Build a top-level closure with the given params + body, name the whole
-    /// program, then the params' names can be read with `name_of`.
     fn name_param_fn(params: Vec<RcLocal>, body: Vec<Statement>) {
         let mut function = Function::default();
         function.parameters = params;
@@ -8741,7 +7577,6 @@ mod tests {
         Statement::MethodCall(MethodCall::new(receiver, method.to_string(), args))
     }
 
-    /// `self.Range = p` — a param stored into a named field takes the field name.
     #[test]
     fn field_store_names_param_from_key() {
         let (this, p) = (RcLocal::default(), RcLocal::default());
@@ -8756,7 +7591,6 @@ mod tests {
         assert_eq!(name_of(&p), "range");
     }
 
-    /// A private-field convention key (`self._balance = p`) strips the leading `_`.
     #[test]
     fn field_store_strips_leading_underscore() {
         let (this, p) = (RcLocal::default(), RcLocal::default());
@@ -8771,8 +7605,6 @@ mod tests {
         assert_eq!(name_of(&p), "balance");
     }
 
-    /// A generic-content destination key (`self.Value = p`) is no better than `p`,
-    /// so it is refused.
     #[test]
     fn field_store_generic_key_refused() {
         let (this, p) = (RcLocal::default(), RcLocal::default());
@@ -8785,10 +7617,9 @@ mod tests {
             )],
         );
         assert_ne!(name_of(&p), "value");
-        assert_eq!(name_of(&p), "p2"); // param0 `this` takes `p`; refused param1 -> `p2`
+        assert_eq!(name_of(&p), "p2");
     }
 
-    /// A param stored into two *different* fields is ambiguous — refuse.
     #[test]
     fn field_store_conflict_refused() {
         let (this, p) = (RcLocal::default(), RcLocal::default());
@@ -8799,11 +7630,9 @@ mod tests {
                 keyed_assign(&this, string("Width"), RValue::Local(p.clone())),
             ],
         );
-        assert_eq!(name_of(&p), "p2"); // param0 `this` takes `p`; refused param1 -> `p2`
+        assert_eq!(name_of(&p), "p2");
     }
 
-    /// A param WRAPPED in a constructor on the RHS (`self.Size = Vector3.new(p)`)
-    /// is NOT the field's value, so it is not named from the field.
     #[test]
     fn field_store_wrapped_rhs_skipped() {
         let (this, p) = (RcLocal::default(), RcLocal::default());
@@ -8816,10 +7645,9 @@ mod tests {
             vec![keyed_assign(&this, string("Size"), wrapped)],
         );
         assert_ne!(name_of(&p), "size");
-        assert_eq!(name_of(&p), "p2"); // param0 `this` takes `p`; refused param1 -> `p2`
+        assert_eq!(name_of(&p), "p2");
     }
 
-    /// `workspace:FindFirstChild(p)` — the lookup argument is a child-name string.
     #[test]
     fn find_first_child_arg_named_child_name() {
         let p = RcLocal::default();
@@ -8834,7 +7662,6 @@ mod tests {
         assert_eq!(name_of(&p), "childName");
     }
 
-    /// `x:SetAttribute("PlantKey", p)` — the literal key names the value.
     #[test]
     fn set_attribute_literal_key_names_value() {
         let p = RcLocal::default();
@@ -8849,8 +7676,6 @@ mod tests {
         assert_eq!(name_of(&p), "plantKey");
     }
 
-    /// A child-name arg that is ALSO used as an Instance receiver is contradicted
-    /// — the name-string hint is refused and the instance shape wins.
     #[test]
     fn child_name_refused_when_also_instance() {
         let p = RcLocal::default();
@@ -8869,7 +7694,6 @@ mod tests {
         assert_eq!(name_of(&p), "instance");
     }
 
-    /// A param used as a string method receiver (`p:gsub(...)`) is a string value.
     #[test]
     fn string_method_receiver_named_value() {
         let p = RcLocal::default();
@@ -8884,7 +7708,6 @@ mod tests {
         assert_eq!(name_of(&p), "value");
     }
 
-    /// `local x = p or {}` — an empty-table default reveals an options table.
     #[test]
     fn or_default_empty_table_named_options() {
         let (p, x) = (RcLocal::default(), RcLocal::default());
@@ -8900,7 +7723,6 @@ mod tests {
         assert_eq!(name_of(&p), "options");
     }
 
-    /// An invoked param (`p()`) with no stronger evidence reads as a callback.
     #[test]
     fn invoked_param_named_callback() {
         let p = RcLocal::default();
@@ -8911,8 +7733,6 @@ mod tests {
         assert_eq!(name_of(&p), "callback");
     }
 
-    /// A field-store dataflow fact (48) outranks a weaker type hypernym (string
-    /// method => value, 40) on the same param.
     #[test]
     fn field_store_beats_string_method() {
         let (this, p) = (RcLocal::default(), RcLocal::default());
@@ -8930,8 +7750,6 @@ mod tests {
         assert_eq!(name_of(&p), "label");
     }
 
-    /// A digit-suffixed field key (`self.BackgroundColor3 = p`) strips the
-    /// trailing type digit so the disambiguator can't chain a `backgroundColor33`.
     #[test]
     fn field_store_strips_trailing_digit() {
         let (this, p) = (RcLocal::default(), RcLocal::default());
@@ -8946,7 +7764,6 @@ mod tests {
         assert_eq!(name_of(&p), "backgroundColor");
     }
 
-    /// `obj:GetAttribute(p)` — the single argument is an attribute-name string.
     #[test]
     fn get_attribute_arg_named_attribute_name() {
         let p = RcLocal::default();
@@ -8961,8 +7778,6 @@ mod tests {
         assert_eq!(name_of(&p), "attributeName");
     }
 
-    /// A leading-`_` attribute key strips the underscore (shared with field-store
-    /// sanitization): `SetAttribute("_internal", p)` -> `internal`.
     #[test]
     fn set_attribute_strips_leading_underscore() {
         let p = RcLocal::default();
@@ -8977,7 +7792,6 @@ mod tests {
         assert_eq!(name_of(&p), "internalFlag");
     }
 
-    /// A param that sets two *different* attribute keys is ambiguous — refuse.
     #[test]
     fn attr_key_conflict_refused() {
         let p = RcLocal::default();
@@ -8999,8 +7813,6 @@ mod tests {
         assert_eq!(name_of(&p), "p");
     }
 
-    /// A param that fills two *different* API slots (child name vs attribute name)
-    /// is ambiguous — refuse.
     #[test]
     fn api_slot_conflict_refused() {
         let p = RcLocal::default();
@@ -9018,7 +7830,6 @@ mod tests {
         assert_eq!(name_of(&p), "p");
     }
 
-    /// `local x = p or 1` — a numeric default reveals a scalar value.
     #[test]
     fn or_default_number_named_value() {
         let (p, x) = (RcLocal::default(), RcLocal::default());
@@ -9034,8 +7845,6 @@ mod tests {
         assert_eq!(name_of(&p), "value");
     }
 
-    /// An invoked param contradicted by a `typeof(p) == "string"` guard is NOT a
-    /// callback — the string type wins (`value`).
     #[test]
     fn callee_refused_when_typeof_string() {
         let p = RcLocal::default();
@@ -9055,7 +7864,6 @@ mod tests {
         assert_eq!(name_of(&p), "value");
     }
 
-    /// A numerically-indexed parameter (`p[1]`) is an array, not a record.
     #[test]
     fn props_param_refused_when_numeric_indexed() {
         let p = RcLocal::default();
@@ -9083,8 +7891,6 @@ mod tests {
         assert_eq!(name_of(&p), "p");
     }
 
-    /// A parameter the bytecode declares `Color3` is no table record, however
-    /// many fields it reads.
     #[test]
     fn a_declared_userdata_parameter_is_not_a_record() {
         let p = RcLocal::default();
@@ -9104,8 +7910,6 @@ mod tests {
         assert_eq!(name_of(&p), "color");
     }
 
-    /// Without a `createElement` render the function is not a component, so a
-    /// record-shaped parameter is not `props` (it gets the generic `data`).
     #[test]
     fn props_param_refused_for_non_component() {
         let p = RcLocal::default();
@@ -9124,7 +7928,6 @@ mod tests {
         assert_eq!(name_of(&p), "data");
     }
 
-    /// `local t = {}` filled in a loop with `createElement` is a `children` map.
     #[test]
     fn children_accumulator_named_from_create_element_fill() {
         let children = RcLocal::default();
@@ -9151,7 +7954,6 @@ mod tests {
         assert_eq!(name_of(&children), "children");
     }
 
-    /// `local t = {}` filled in a loop with plain data and returned is `result`.
     #[test]
     fn result_accumulator_named_when_filled_in_loop_and_returned() {
         let out = RcLocal::default();
@@ -9174,7 +7976,6 @@ mod tests {
             ret(vec![RValue::Local(out.clone())]),
         ]);
         name_locals(&mut block, true);
-        // The accumulator is `result`; the loop counter keeps `i` (score 40 > 35).
         assert_eq!(name_of(&out), "result");
         assert_eq!(name_of(&counter), "i");
     }
@@ -9230,7 +8031,6 @@ mod tests {
         assert_ne!(name_of(&values), "connections");
     }
 
-    /// `react.useRef(...)` reads as `ref`.
     #[test]
     fn ref_named_from_use_ref_call() {
         let r = RcLocal::default();
@@ -9243,8 +8043,6 @@ mod tests {
         assert_eq!(name_of(&r), "ref");
     }
 
-    /// A closure stored under an `onClose` field takes that name; one under a
-    /// non-callback field (`layout`) does not.
     #[test]
     fn callback_named_from_event_field() {
         let on_close = RcLocal::default();
@@ -9310,7 +8108,6 @@ mod tests {
         assert_eq!(name_of(&handler), "rebuildCache");
     }
 
-    /// The element variable is singularized from the iterated collection name.
     #[test]
     fn iterator_element_singularized_from_collection() {
         let crops = RcLocal::default();
@@ -9333,8 +8130,6 @@ mod tests {
         assert_eq!(name_of(&crop), "crop");
     }
 
-    /// A non-plural collection name (`status`) is not singularized into a
-    /// non-word; the element variable falls back to the default.
     #[test]
     fn iterator_element_refuses_non_plural_collection() {
         let status = RcLocal::default();
@@ -9357,7 +8152,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// A known irregular collection supplies the element's singular name.
     #[test]
     fn iterator_element_uses_irregular_plural() {
         let indices = RcLocal::default();
@@ -9545,8 +8339,6 @@ mod tests {
         assert!(super::bare_collection("list2") && !super::bare_collection("lists"));
     }
 
-    /// A config/props table that merely holds ONE nested element among scalar
-    /// fields (no loop) must NOT be mislabeled `children`.
     #[test]
     fn children_refused_for_single_inline_element() {
         let t = RcLocal::default();
@@ -9564,8 +8356,6 @@ mod tests {
         assert_ne!(name_of(&t), "children");
     }
 
-    /// `table.insert(children, createElement(...))` in a loop is an array-style
-    /// children map -> `children` (not `result`).
     #[test]
     fn children_from_table_insert_create_element_in_loop() {
         let children = RcLocal::default();
@@ -9594,8 +8384,6 @@ mod tests {
         assert_eq!(name_of(&children), "children");
     }
 
-    /// A `setX` field also names a stored closure (the `set` branch of the
-    /// callback key check).
     #[test]
     fn callback_named_from_setter_field() {
         let setter = RcLocal::default();
@@ -9613,7 +8401,6 @@ mod tests {
         assert_eq!(name_of(&setter), "setVisible");
     }
 
-    // `receiver and receiver:FindFirstChild("Child")` — the nil-guarded lookup.
     fn guarded_find(receiver: RValue, child: &str) -> RValue {
         RValue::Binary(Binary::new(
             receiver.clone(),
@@ -9634,10 +8421,6 @@ mod tests {
         ))
     }
 
-    /// Problem 1: `local character = localPlayer.Character or
-    /// localPlayer.CharacterAdded:Wait()`. The `or`'s LEFT (primary) operand is a
-    /// field read, so the local is named after that field; the method-call
-    /// fallback on the right is not consulted.
     #[test]
     fn or_primary_field_names_local() {
         let local_player = named_local("localPlayer");
@@ -9667,8 +8450,6 @@ mod tests {
         assert_eq!(name_of(&character), "character");
     }
 
-    /// An `and`-guard whose RIGHT (guarded) operand is a plain field read is now
-    /// named after that field: `local parent = inst and inst.Parent` -> `parent`.
     #[test]
     fn and_guard_field_rhs_names_local() {
         let inst = named_local("inst");
@@ -9688,9 +8469,6 @@ mod tests {
         assert_eq!(name_of(&parent), "parent");
     }
 
-    /// Regression anchor: the nil-guarded *method-call* lookup is unchanged by the
-    /// generalized binary hint — `inst and inst:FindFirstChild("Humanoid")` still
-    /// names `humanoid` (And -> right MethodCall -> method_call_hint).
     #[test]
     fn and_guard_method_lookup_still_named() {
         let inst = named_local("inst");
@@ -9708,9 +8486,6 @@ mod tests {
         assert_eq!(name_of(&humanoid), "humanoid");
     }
 
-    /// A left-associated `or` chain names after the LEFTMOST primary:
-    /// `local first = a.First or b or c` -> `first` (Or -> left -> Or -> left ->
-    /// Index). Exercises the recursive descent through nested `Or`.
     #[test]
     fn or_left_associated_chain_names_leftmost() {
         let first = RcLocal::default();
@@ -9726,9 +8501,6 @@ mod tests {
         assert_eq!(name_of(&first), "first");
     }
 
-    /// A binary whose chosen operand carries no name (`alpha and beta`, both bare
-    /// locals) leaves the local at its default generated name — the soundness
-    /// boundary: we never invent a name from an unnameable operand.
     #[test]
     fn binary_with_unnameable_operands_stays_default() {
         let alpha = named_local("alpha");
@@ -9750,9 +8522,6 @@ mod tests {
         assert_eq!(name_of(&result), "v");
     }
 
-    /// The flagship case (ClientPerformanceDebug): guarded lookups are named after
-    /// the looked-up child, and the two colliding generic `Client` children are
-    /// parent-qualified instead of becoming `client`/`client2`.
     #[test]
     fn guarded_lookup_names_and_qualifies_generic_children() {
         let world = RcLocal::default();
@@ -9788,7 +8557,6 @@ mod tests {
 
         name_locals(&mut block, true);
 
-        // A chunk-root child of a handle keeps its source spelling.
         assert_eq!(name_of(&world), "World");
         assert_eq!(name_of(&seeds), "plantedSeeds");
         assert_eq!(name_of(&pots), "placedPots");
@@ -9796,8 +8564,6 @@ mod tests {
         assert_eq!(name_of(&pots_client), "placedPotsClient");
     }
 
-    /// The guarded-lookup hint (60) beats the GetDescendants->folder hint (55), so
-    /// a lookup result that is later iterated still takes the lookup name.
     #[test]
     fn guarded_lookup_beats_get_descendants() {
         let world = RcLocal::default();
@@ -9829,8 +8595,6 @@ mod tests {
         assert_eq!(name_of(&seeds), "plantedSeeds");
     }
 
-    /// A `... or default` tail is stripped: the local is named after the guarded
-    /// lookup, never after the fallback.
     #[test]
     fn guarded_lookup_strips_or_default_tail() {
         let world = RcLocal::default();
@@ -9851,8 +8615,6 @@ mod tests {
         assert_eq!(name_of(&visual), "visual");
     }
 
-    /// A dynamic (non-literal) lookup cannot recover a concrete child name, but
-    /// the API contract still proves that the yielded value is a child.
     #[test]
     fn guarded_dynamic_lookup_uses_child_hypernym() {
         let key = named_local("key");
@@ -9913,8 +8675,6 @@ mod tests {
         assert_eq!(name_of(&result), "child");
     }
 
-    /// A specific (non-generic) child stays bare even when the receiver is named —
-    /// only the generic-child set is parent-qualified.
     #[test]
     fn guarded_lookup_specific_child_not_qualified() {
         let character = named_local("character");
@@ -9933,14 +8693,10 @@ mod tests {
         assert_eq!(name_of(&part), "humanoidRootPart");
     }
 
-    // `(primary) or fallback` — the `... or default` tail of a guarded lookup.
     fn or_fallback(primary: RValue) -> RValue {
         RValue::Binary(Binary::new(primary, boolean(false), BinaryOperation::Or))
     }
 
-    /// A `... or default` tail must not defeat parent-qualification: the generic
-    /// `Server` children still become `plantedSeedsServer`/`placedPotsServer`
-    /// rather than colliding to `server`/`server2` (regression fixed after review).
     #[test]
     fn guarded_lookup_qualifies_through_or_default_tail() {
         let world = RcLocal::default();
@@ -9979,8 +8735,6 @@ mod tests {
         assert_eq!(name_of(&pots_server), "placedPotsServer");
     }
 
-    /// A bare `X:FindFirstChild("Name") or fallback` (no leading `and` guard) is
-    /// still named after the primary lookup, not left as `v`.
     #[test]
     fn bare_lookup_or_fallback_is_named() {
         let remotes = named_local("remotes");
@@ -10006,9 +8760,6 @@ mod tests {
         assert_eq!(name_of(&beanstalk), "beanstalk");
     }
 
-    /// Qualification is skipped when the receiver name already ends with the child
-    /// word, so `clientModel:FindFirstChildWhichIsA("Model")` reads as `model`,
-    /// not the stuttering `clientModelModel`.
     #[test]
     fn guarded_lookup_avoids_stutter() {
         let client_model = named_local("clientModel");
@@ -10034,15 +8785,11 @@ mod tests {
         assert_eq!(name_of(&model), "model");
     }
 
-    // ---- §2.1 param name inference from usage ----
-
     fn declare_closure_fn(param_fn: Function) -> (RcLocal, Statement) {
         let f = RcLocal::default();
         (f.clone(), declare(&f, closure_of(param_fn)))
     }
 
-    /// A param `typeof`-guarded as a string reads as `value` (ground truth:
-    /// ChatTipsClient `trimString(value)`), and a `~=` guard counts the same way.
     #[test]
     fn typeof_string_guard_names_param_value() {
         let p = RcLocal::default();
@@ -10063,7 +8810,6 @@ mod tests {
         assert_eq!(name_of(&p), "value");
     }
 
-    /// A param checked against different types gets a neutral value role.
     #[test]
     fn typeof_conflict_uses_neutral_param_name() {
         let p = RcLocal::default();
@@ -10096,7 +8842,6 @@ mod tests {
         assert_eq!(name_of(&p), "value");
     }
 
-    /// A param used as the receiver of an instance method reads as `instance`.
     #[test]
     fn instance_method_receiver_names_param_instance() {
         let p = RcLocal::default();
@@ -10116,7 +8861,6 @@ mod tests {
         assert_eq!(name_of(&p), "instance");
     }
 
-    /// `:IsA("Class")` (score 55) beats the generic instance-shape hint (42).
     #[test]
     fn isa_class_beats_instance_shape() {
         let p = RcLocal::default();
@@ -10142,8 +8886,6 @@ mod tests {
         assert_eq!(name_of(&p), "part");
     }
 
-    /// `.UserId` alone can describe a plain data record, so it must not invent
-    /// the semantically stronger `player` name.
     #[test]
     fn user_id_field_alone_does_not_name_player() {
         let p = RcLocal::default();
@@ -10159,7 +8901,6 @@ mod tests {
         assert_eq!(name_of(&p), "p");
     }
 
-    /// `.Character` is a Player-specific field and remains a strong signal.
     #[test]
     fn character_field_names_param_player() {
         let p = RcLocal::default();
@@ -10225,9 +8966,6 @@ mod tests {
         assert_eq!(name_of(&parameter), "petData");
     }
 
-    /// A rebuilt call never outvotes the calls written in the source; it
-    /// names a parameter only for a helper that has none, and then its
-    /// literal or left-out arguments (folded into the copy) are no evidence.
     #[test]
     fn rebuilt_call_sites_do_not_veto_a_parameter_name() {
         let run = |calls: &dyn Fn(&RcLocal) -> Vec<Statement>| {
@@ -10250,18 +8988,14 @@ mod tests {
         };
         let pet = || RValue::Index(Index::new(global("record"), string("PetData")));
         let other = || RValue::Index(Index::new(global("record"), string("Other")));
-        // A literal in a source call still says the parameter takes values
-        // without that name.
         assert_eq!(run(&|f| vec![call(f, vec![pet()], false), call(f, vec![number(1.0)], false)]), "p");
         assert_eq!(run(&|f| vec![call(f, vec![pet()], false), call(f, vec![other()], true)]), "petData");
         assert_eq!(run(&|f| vec![call(f, vec![pet()], true), call(f, vec![RValue::Literal(Literal::Boolean(false))], true)]), "petData");
-        // Source calls that disagree still leave it unnamed.
         assert_eq!(run(&|f| vec![call(f, vec![pet()], false), call(f, vec![other()], false)]), "p");
     }
 
     #[test]
     fn a_constructor_argument_does_not_rename_a_typed_parameter() {
-        // `local function move(point: Vector2) ... end; move(Vector2.new(1, 2))`
         let parameter = RcLocal::default();
         let mut function = Function::default();
         function.parameters = vec![parameter.clone()];
@@ -10281,8 +9015,6 @@ mod tests {
 
     #[test]
     fn a_parameter_passed_to_a_rebuilt_call_takes_the_helper_parameter_name() {
-        // `local function texProp(decal) return decal:IsA("Decal") end`
-        // `local function run(p) texProp(p) end`, where `texProp(p)` was rebuilt.
         for rebuilt in [true, false] {
             let helper_parameter = RcLocal::default();
             let mut helper = Function::default();
@@ -10308,7 +9040,6 @@ mod tests {
         }
     }
 
-    /// `scope:Computed(function(use, scope) local size = use(props.Size) ... end)`
     #[test]
     fn fusion_builders_name_use_scope_and_state_reads() {
         let (scope, props) = (RcLocal::default(), RcLocal::default());
@@ -10339,8 +9070,6 @@ mod tests {
         assert_eq!((name_of(&for_use), name_of(&key), name_of(&value)), ("use".into(), "key".into(), "value".into()));
     }
 
-    /// A value read from a named state reads as that state's current value;
-    /// a `...State` suffix names the value itself, a generic state nothing.
     #[test]
     fn a_state_read_names_the_states_current_value() {
         let named = |name: &str| RcLocal::new(crate::Local::new(Some(name.to_string())));
@@ -10361,7 +9090,6 @@ mod tests {
         assert!(name_of(&reads[2]).starts_with('v'), "{}", name_of(&reads[2]));
     }
 
-    /// A first parameter that is indexed is no `use`.
     #[test]
     fn fusion_builder_refuses_an_indexed_first_parameter() {
         let p = RcLocal::default();
@@ -10409,9 +9137,6 @@ mod tests {
         assert_eq!(name_of(&parameter), "p");
     }
 
-    /// `local function copy(petData) ... copy(petData.child) end;
-    /// copy(record.PetData)`: the function's own call passes a value of its
-    /// own making, and vetoes no name another call gives.
     #[test]
     fn recursive_calls_do_not_veto_a_parameter_name() {
         let parameter = RcLocal::default();
@@ -10437,8 +9162,6 @@ mod tests {
         assert_eq!(name_of(&parameter), "petData");
     }
 
-    /// With no other call, the function's own calls still name a parameter
-    /// (`render(scope, Utils.merge(...))` inside `render`).
     #[test]
     fn recursive_calls_name_a_parameter_no_other_call_names() {
         let parameter = RcLocal::default();
@@ -10484,7 +9207,6 @@ mod tests {
         assert_eq!(name_of(&parameter), "p");
     }
 
-    /// A bare `RunService.Heartbeat:Connect(function(p) ...)` names `p` -> `dt`.
     #[test]
     fn heartbeat_callback_param_named_dt() {
         let p = RcLocal::default();
@@ -10543,8 +9265,6 @@ mod tests {
         assert_eq!(name_of(&c), "vector3_2");
     }
 
-    /// An assigned `InputBegan:Connect(function(p, p2) ...)` names the params from
-    /// the signature: `input`, `gameProcessed`.
     #[test]
     fn input_began_callback_params_named() {
         let p = RcLocal::default();
@@ -10564,7 +9284,6 @@ mod tests {
         assert_eq!(name_of(&p2), "gameProcessed");
     }
 
-    /// A `table.sort` comparator's two params read as `a`/`b`.
     #[test]
     fn table_sort_comparator_params_named_a_b() {
         let a = RcLocal::default();
@@ -10586,8 +9305,6 @@ mod tests {
         assert_eq!(name_of(&b), "b");
     }
 
-    /// A non-event method receiver (`Changed` is overloaded -> not in the dict)
-    /// does NOT get a fabricated callback-param name.
     #[test]
     fn unknown_event_does_not_name_callback_param() {
         let p = RcLocal::default();
@@ -10604,8 +9321,6 @@ mod tests {
         assert_eq!(name_of(&p), "p");
     }
 
-    // A `typeof(p)`-guarded param. Helper builds `local function f(p) if
-    // typeof(p) == ty then use(p) end use(p) end`.
     fn typeof_guarded_param(ty: &str) -> (RcLocal, Block) {
         let p = RcLocal::default();
         let guard = RValue::Binary(Binary::new(
@@ -10623,7 +9338,6 @@ mod tests {
         (p, Block(vec![decl, use_local(&f)]))
     }
 
-    /// `typeof(p) == "Instance"` reads as `instance`.
     #[test]
     fn typeof_instance_guard_names_param_instance() {
         let (p, mut block) = typeof_guarded_param("Instance");
@@ -10631,7 +9345,6 @@ mod tests {
         assert_eq!(name_of(&p), "instance");
     }
 
-    /// `typeof(p) == "function"` reads as `callback`.
     #[test]
     fn typeof_function_guard_names_param_callback() {
         let (p, mut block) = typeof_guarded_param("function");
@@ -10639,7 +9352,6 @@ mod tests {
         assert_eq!(name_of(&p), "callback");
     }
 
-    /// `RunService.Stepped:Connect(function(p, p2))` -> `time`, `dt` (two slots).
     #[test]
     fn stepped_callback_params_named_time_dt() {
         let p = RcLocal::default();
@@ -10658,8 +9370,6 @@ mod tests {
         assert_eq!(name_of(&p2), "dt");
     }
 
-    /// `AncestryChanged:Connect(function(p, p2))` keeps slot 0 default (signature
-    /// `None`) and names slot 1 `parent`.
     #[test]
     fn ancestry_changed_names_second_param_parent_only() {
         let p = RcLocal::default();
@@ -10678,7 +9388,6 @@ mod tests {
         assert_eq!(name_of(&p2), "parent");
     }
 
-    /// `:Once` and `:ConnectParallel` are recognised exactly like `:Connect`.
     #[test]
     fn heartbeat_once_and_connect_parallel_name_dt() {
         for method in ["Once", "ConnectParallel"] {
@@ -10697,8 +9406,6 @@ mod tests {
         }
     }
 
-    /// `props` (50) wins over the instance-shape hint (42) for a component param
-    /// that is both read as a record and used as an instance receiver.
     #[test]
     fn props_beats_instance_shape() {
         let p = RcLocal::default();
@@ -10728,8 +9435,6 @@ mod tests {
         assert_eq!(name_of(&p), "props");
     }
 
-    /// A param used as an instance receiver but ALSO `typeof`-guarded as a scalar
-    /// is a contradiction -> emit nothing -> stays `p`.
     #[test]
     fn instance_shape_with_typeof_scalar_stays_default() {
         let p = RcLocal::default();
@@ -10786,7 +9491,6 @@ mod tests {
         assert_eq!(name_of(&v), "owner");
     }
 
-    /// `is`/`has` with nothing after the verb is not a predicate -> default name.
     #[test]
     fn predicate_bare_verb_refused() {
         let v = RcLocal::default();
@@ -10795,7 +9499,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// `island` is `is` + lowercase -> not a predicate -> default name.
     #[test]
     fn predicate_lowercase_after_prefix_refused() {
         let v = RcLocal::default();
@@ -10804,7 +9507,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// `isEnd` strips to `End` -> `end`, a Lua keyword -> sanitize refuses -> default.
     #[test]
     fn predicate_keyword_stem_refused() {
         let v = RcLocal::default();
@@ -10813,9 +9515,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// A non-predicate call whose callee is also not a factory/getter verb
-    /// (`frobnicate`) is left alone by both Layer A (predicate) and the verb-call
-    /// hint -> default name.
     #[test]
     fn predicate_non_predicate_call_refused() {
         let v = RcLocal::default();
@@ -10827,8 +9526,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// The callee is a recovered `local function isReady` reference; its name lives
-    /// on the closure hint set earlier in the collect, so Layer A resolves it.
     #[test]
     fn predicate_local_function_callee_resolves() {
         let is_ready = RcLocal::default();
@@ -10851,8 +9548,6 @@ mod tests {
         assert_eq!(name_of(&v), "ready");
     }
 
-    /// `local v1, v2 = canFn(...)` — Layer A only names the first lvalue (the extra
-    /// return slot has no paired rvalue). Uses an `is` predicate to keep it firing.
     #[test]
     fn predicate_tuple_names_only_first() {
         let v1 = RcLocal::default();
@@ -10881,9 +9576,6 @@ mod tests {
         assert_eq!(name_of(&v), "visible");
     }
 
-    // ---- Bucket A: factory/getter verb-strip call naming ----
-
-    /// `local v = getOwnPlot()` -> `ownPlot`.
     #[test]
     fn verb_call_get_names_subject() {
         let v = RcLocal::default();
@@ -10893,7 +9585,6 @@ mod tests {
         assert_eq!(name_of(&v), "ownPlot");
     }
 
-    /// `createButton(...)` -> `button`; `normalizeContentId(...)` -> `contentId`.
     #[test]
     fn verb_call_create_and_normalize() {
         let b = RcLocal::default();
@@ -10912,9 +9603,6 @@ mod tests {
         assert_eq!(name_of(&c), "contentId");
     }
 
-    /// Compound factory verb: `getOrCreateWorkspaceFolder(...)` -> `workspaceFolder`,
-    /// never the garbage `orCreateWorkspaceFolder` a naive `get`-only strip yields.
-    /// The `FX` acronym stays one word: `getOrCreateFXPart` -> `fxPart`.
     #[test]
     fn verb_call_compound_getorcreate() {
         let folder = RcLocal::default();
@@ -10936,8 +9624,6 @@ mod tests {
         assert_eq!(name_of(&fx), "fxPart");
     }
 
-    /// `summarize*` is excluded (deny-list): `summarizeStatus(...)` would name
-    /// the result `status`, inverting a summary-of-status into a status. Stays `v`.
     #[test]
     fn verb_call_summarize_refused() {
         let v = RcLocal::default();
@@ -10947,10 +9633,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    // ---- Bucket B: TweenService:Create -> tween (receiver-gated) ----
-
-    /// `local tween = TweenService:Create(...)` where TweenService is the
-    /// GetService-preserved header local.
     #[test]
     fn tween_create_named_when_receiver_is_tween_service() {
         let svc = RcLocal::default();
@@ -10976,8 +9658,6 @@ mod tests {
         assert_eq!(name_of(&v), "tween");
     }
 
-    /// A custom class constructor `SomeClass:Create()` is NOT a tween — receiver
-    /// gate refuses, so the result keeps the default name.
     #[test]
     fn create_on_non_tween_service_refused() {
         let v = RcLocal::default();
@@ -10991,10 +9671,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    // ---- Bucket C: :Raycast -> raycastResult ----
-
-    /// `local v = workspace:Raycast(...)` -> `raycastResult` (type-accurate for any
-    /// receiver).
     #[test]
     fn raycast_names_raycast_result() {
         let v = RcLocal::default();
@@ -11008,9 +9684,6 @@ mod tests {
         assert_eq!(name_of(&v), "raycastResult");
     }
 
-    // ---- OOP class-table naming ----
-
-    /// An `__index` assignment alone does not establish a class role.
     #[test]
     fn empty_table_with_only_index_signal_is_not_named_class() {
         let t = RcLocal::default();
@@ -11031,8 +9704,6 @@ mod tests {
         assert_ne!(name_of(&t), "class");
     }
 
-    /// An empty table that is colon-invoked (`t:method()`) is a class even without
-    /// `__index` (matches the `collision.client.luau` shape).
     #[test]
     fn empty_table_colon_called_named_class() {
         let t = RcLocal::default();
@@ -11050,7 +9721,6 @@ mod tests {
         assert_eq!(name_of(&t), "class");
     }
 
-    /// A plain empty table with no class signal must NOT be named `class`.
     #[test]
     fn empty_table_without_signal_not_class() {
         let t = RcLocal::default();
@@ -11071,10 +9741,6 @@ mod tests {
         assert_ne!(name_of(&t), "class");
     }
 
-    /// A SINGLE-USE empty-table colon-call temp must NOT be named `class`: an empty
-    /// `{}` is movable, so `inline_single_use_temps` would fold it; naming would
-    /// suppress that inline (+lines). The reads==1/writes==1 guard refuses it even
-    /// though the colon-call still flags it as a class signal.
     #[test]
     fn single_use_empty_table_colon_call_not_class() {
         let t = RcLocal::default();
@@ -11088,9 +9754,6 @@ mod tests {
         assert_ne!(name_of(&t), "class");
     }
 
-    /// A verb-strip whose remainder leads with a preposition/conjunction is refused
-    /// (reads as a qualifier, worse than `vN`): `cloneFromNode` -> `FromNode` and
-    /// `cloneAndPosition` -> `AndPosition` both stay `v`.
     #[test]
     fn verb_call_connective_remainder_refused() {
         let a = RcLocal::default();
@@ -11108,16 +9771,12 @@ mod tests {
             use_local(&b),
         ]);
         name_locals(&mut block, true);
-        // Refused -> the misleading connective name is never emitted; both fall back
-        // to the generic `vN` form.
         assert_ne!(name_of(&a), "fromNode");
         assert_ne!(name_of(&b), "andPosition");
         assert!(name_of(&a).starts_with('v'), "got {}", name_of(&a));
         assert!(name_of(&b).starts_with('v'), "got {}", name_of(&b));
     }
 
-    /// A genuine noun that merely starts with a connective's letters is NOT refused
-    /// (`getInventory` -> `Inventory` != `In`, `getOutput` -> `Output` != `Out`).
     #[test]
     fn verb_call_noun_resembling_connective_kept() {
         let inv = RcLocal::default();
@@ -11136,8 +9795,6 @@ mod tests {
         assert_eq!(name_of(&out), "output");
     }
 
-    /// A compound verb with no trailing noun (`getOrCreate`) is refused (would
-    /// otherwise name the local after the bare factory verb `create`).
     #[test]
     fn verb_call_compound_without_noun_refused() {
         let v = RcLocal::default();
@@ -11147,8 +9804,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// `X.Locked == false` is negated polarity (the value is true when Locked is
-    /// FALSE), so naming it `locked` would mislead -> refused.
     #[test]
     fn bool_field_eq_false_refused() {
         let v = RcLocal::default();
@@ -11162,8 +9817,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// `X.Enabled ~= false` is positive polarity (true when Enabled is truthy — the
-    /// default-true idiom), matching source (`UseFXTop ~= false` -> `useFXTop`).
     #[test]
     fn bool_field_neq_false_names_field() {
         let v = RcLocal::default();
@@ -11177,9 +9830,6 @@ mod tests {
         assert_eq!(name_of(&v), "enabled");
     }
 
-    /// `X.Favorite ~= true` is negated polarity (the value is the INVERSE of the
-    /// field — it is the toggled/next state), so naming it `favorite` would mislead
-    /// (source calls such a result `newState`) -> refused.
     #[test]
     fn bool_field_neq_true_refused() {
         let v = RcLocal::default();
@@ -11193,9 +9843,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// `X.Field ~= nil` is a boolean that is NOT the field — must NOT be named after
-    /// it (source calls `Parent ~= nil` `hadParent`). `nil` is not a boolean literal,
-    /// so it is excluded by construction.
     #[test]
     fn bool_field_neq_nil_refused() {
         let v = RcLocal::default();
@@ -11222,7 +9869,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// `X.Count == 5` compares against a number, not a boolean -> not named.
     #[test]
     fn bool_field_eq_number_refused() {
         let v = RcLocal::default();
@@ -11236,7 +9882,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// A bare global (`count == true`) has no field key -> not named.
     #[test]
     fn bool_non_index_lhs_refused() {
         let v = RcLocal::default();
@@ -11246,7 +9891,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// A leading `_` (private marker) is dropped: `obj._isOpen == true` -> `isOpen`.
     #[test]
     fn bool_field_leading_underscore_stripped() {
         let v = RcLocal::default();
@@ -11260,9 +9904,6 @@ mod tests {
         assert_eq!(name_of(&v), "isOpen");
     }
 
-    /// Defensive: a boolean literal on the LEFT (`true == X.Visible`) still names
-    /// after the field. (Corpus always has the literal on the right, but the code
-    /// handles both orders.)
     #[test]
     fn bool_field_literal_on_left_names_field() {
         let v = RcLocal::default();
@@ -11276,8 +9917,6 @@ mod tests {
         assert_eq!(name_of(&v), "visible");
     }
 
-    /// `inst:GetAttribute("IsPlanted") == true` -> `isPlanted` (named after the
-    /// attribute string; NOT stem-stripped, matching source).
     #[test]
     fn bool_attribute_eq_true_names_attribute() {
         let v = RcLocal::default();
@@ -11306,10 +9945,6 @@ mod tests {
         assert_eq!(name_of(&v), "staticMode");
     }
 
-    /// A bare reassignment `v = X.Field == true` (NOT a `local` declaration) must
-    /// keep its default name — it is typically the arm of a `conditional_expressions`
-    /// diamond (`local v if c then v = A else v = false end; return v`) that the later
-    /// pass collapses to `c and A`; naming it would suppress that collapse.
     #[test]
     fn bool_compare_reassignment_not_named() {
         let v = RcLocal::default();
@@ -11320,7 +9955,7 @@ mod tests {
                 boolean(true),
                 BinaryOperation::Equal,
             )],
-        ); // prefix defaults to false -> a reassignment, not a declaration
+        );
         let mut block = Block(vec![
             declare(&v, RValue::Literal(Literal::Nil)),
             reassign.into(),
@@ -11330,8 +9965,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// Layer A predicate naming likewise only fires on declarations, not a bare
-    /// reassignment `v = isFoo(x)`.
     #[test]
     fn predicate_reassignment_not_named() {
         let v = RcLocal::default();
@@ -11348,8 +9981,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// Layer B (Equal/NotEqual) must not disturb the And/Or guarded-lookup path:
-    /// `x and x:FindFirstChild("Humanoid")` still names after the lookup.
     #[test]
     fn bool_compare_does_not_disturb_guarded_lookup() {
         let v = RcLocal::default();
@@ -11366,8 +9997,6 @@ mod tests {
         name_locals(&mut block, true);
         assert_eq!(name_of(&v), "humanoid");
     }
-
-    // ----- §2.1-locals: RHS-driven local naming rules -----
 
     fn reassign(local: &RcLocal, value: RValue) -> Statement {
         let mut assign = Assign::new(vec![LValue::Local(local.clone())], vec![value]);
@@ -11416,8 +10045,6 @@ mod tests {
             use_local(&v),
         ]);
         name_locals(&mut block, true);
-        // Must be the attribute key, not the generic "attribute" the Get-prefix
-        // getter rule would otherwise produce.
         assert_eq!(name_of(&v), "ownerId");
     }
 
@@ -11443,7 +10070,6 @@ mod tests {
 
     #[test]
     fn tonumber_of_bare_local_or_literal_stays_default() {
-        // No name signal in the argument -> no hint -> default `v`.
         let v = RcLocal::default();
         let mut block = Block(vec![
             declare(&v, call(global("tonumber"), vec![number(5.0)])),
@@ -11693,15 +10319,11 @@ mod tests {
             use_local(&v),
         ]);
         name_locals(&mut block, true);
-        // The trailing digit of `Color3` is dropped so disambiguating suffixes
-        // read cleanly (`color`, `color2`, ... not `color3`, `color32`).
         assert_eq!(name_of(&v), "color");
     }
 
     #[test]
     fn index_field_named_self_is_rejected() {
-        // `local v = t.self` must NOT yield a local named `self` (would break
-        // §2.8 colon-method recovery); it falls back to the default `v`.
         let v = RcLocal::default();
         let mut block = Block(vec![
             declare(&v, RValue::Index(Index::new(global("t"), string("self")))),
@@ -11713,10 +10335,6 @@ mod tests {
 
     #[test]
     fn conditional_diamond_arm_is_not_named() {
-        // `local v; if c then v = Color3.fromRGB(..) else v = Color3.fromRGB(..) end; use(v)`
-        // is a conditional_expressions collapse candidate (reads==1, writes==3).
-        // Naming the arm RHS would set `is_generated_temp(v)` false and suppress
-        // the later collapse, so it must stay the generated `v`.
         let v = RcLocal::default();
         let arm = |r, g, b| {
             reassign(
@@ -11742,10 +10360,6 @@ mod tests {
 
     #[test]
     fn non_adjacent_diamond_arm_is_still_named() {
-        // Same counts (reads==1, writes==3) as a real diamond, but a statement
-        // sits between the decl and the `if`, so conditional_expressions never
-        // collapses it (it requires the `if` at decl+1). The STRUCTURAL gate (not
-        // just the count gate) must therefore allow naming: v -> "clone".
         let v = RcLocal::default();
         let arm = || reassign(&v, method_call(global("inst"), "Clone", vec![]));
         let mut block = Block(vec![
@@ -11767,7 +10381,6 @@ mod tests {
         let a = RcLocal::default();
         let b = RcLocal::default();
         let mut block = Block(vec![
-            // tostring(inst:GetAttribute("OwnerId")) -> "ownerId"
             declare(
                 &a,
                 call(
@@ -11780,7 +10393,6 @@ mod tests {
                 ),
             ),
             use_local(&a),
-            // tonumber(x, 16): 2 args -> no name signal -> stays default.
             declare(
                 &b,
                 call(global("tonumber"), vec![global("x"), number(16.0)]),
@@ -11809,8 +10421,6 @@ mod tests {
         assert_eq!(name_of(&v), "color");
     }
 
-    // ---- ROADMAP B: type-info + usage naming -------------------------------
-
     fn lib_call(namespace: &str, member: &str, args: Vec<RValue>) -> RValue {
         RValue::Call(Call::new(
             RValue::Index(Index::new(global(namespace), string(member))),
@@ -11829,9 +10439,6 @@ mod tests {
         name_of(&v)
     }
 
-    /// `state:Computed(fn)` -> `computed`; `rng:NextNumber(a, b)` -> `number`;
-    /// `v:IsValid(x)` -> `isValid`; a bare action verb (`x:InvokeSelf()`) and a
-    /// verb-led compound (`x:FireAll()`) are refused; `x:Length(t)` -> `length`.
     #[test]
     fn method_noun_fallback_names_result() {
         let recv = || global("state");
@@ -11864,12 +10471,9 @@ mod tests {
         ] {
             assert_eq!(name_decl(method_call(global("api"), method, vec![])), expected, "{method}");
         }
-        // A literal lookup key remains stronger evidence.
         assert_eq!(name_decl(method_call(global("api"), "FindFirstChild", vec![string("PartOnRay")])), "partOnRay");
     }
 
-    /// `state:KeyOf(t, "InputType")` -> `inputType`; `TKeyOf(t, {"DisplayName"})`
-    /// -> `displayName`; a keyless `ChildOf(x, y)` -> `child`.
     #[test]
     fn relation_lookup_names_from_literal_key() {
         let recv = || global("state");
@@ -11888,8 +10492,6 @@ mod tests {
         );
     }
 
-    /// `scope:New("Frame")` names the result `frame` and the receiver `scope`;
-    /// the curried `scope:New("Frame")(props)` form too.
     #[test]
     fn fusion_new_names_class_and_scope() {
         let (p, v, w) = (RcLocal::default(), RcLocal::default(), RcLocal::default());
@@ -11908,7 +10510,6 @@ mod tests {
         assert_eq!(name_of(&w), "textLabel");
     }
 
-    /// `require(<local>)` -> `module`; `require(script.Parent)` -> `parentModule`.
     #[test]
     fn require_without_path_name_is_module() {
         let p = RcLocal::default();
@@ -11929,9 +10530,6 @@ mod tests {
         );
     }
 
-    /// A required module keeps its own spelling, as source binds it:
-    /// `require(script.Signal)` -> `Signal`, `require(script.nameOf)` ->
-    /// `nameOf`, `require(folder:WaitForChild("Table"))` -> `Table`.
     #[test]
     fn required_module_keeps_its_spelling() {
         let at = |key: &str| RValue::Index(Index::new(global("script"), string(key)));
@@ -11942,9 +10540,6 @@ mod tests {
         assert_eq!(name_decl(require(child)), "Table");
     }
 
-    /// Single-argument transforms are transparent: `math.floor(x.Y)` -> `y`,
-    /// `peek(state.Key)` -> `key`; a transform verb names its product
-    /// (`utils.merge(a, b)` -> `merged`, `table.freeze(t)` -> `frozen`).
     #[test]
     fn transparent_wrappers_and_verb_results() {
         let height = RValue::Index(Index::new(global("x"), string("Height")));
@@ -11971,8 +10566,6 @@ mod tests {
             "typeName"
         );
         assert_eq!(name_decl(lib_call("CFrame", "Angles", vec![number(0.0)])), "cframe");
-        // `vector` is also the library global used right there, so the reserved-
-        // name guard may suffix it.
         assert!(name_decl(lib_call("vector", "create", vec![number(0.0)])).starts_with("vector"));
     }
 
@@ -11999,7 +10592,6 @@ mod tests {
                 assert_eq!(name_of(&output), "result", "{verb}, local={via_local}");
             }
         }
-        // Real noun roles and literal source names are not suffix-filtered.
         for noun in ["part", "seed", "thread"] {
             let source = named_local(noun);
             let output = RcLocal::default();
@@ -12087,8 +10679,6 @@ mod tests {
         name_locals(&mut block, true);
         assert_eq!(name_of(&request), "request");
         assert_eq!(name_of(&requests), "requests");
-        // A callee's own array use outranks a weak method-noun guess that has
-        // passed through a collection and a call argument.
         assert_eq!(name_of(&param), "list");
     }
 
@@ -12137,9 +10727,6 @@ mod tests {
         }
     }
 
-    /// A returned `setmetatable(...)` object in a plain constructor is `self`;
-    /// one captured by a nested closure (which would block the closure's own
-    /// method recovery) or declared at chunk level is `object`.
     #[test]
     fn setmetatable_object_is_self_only_in_plain_constructor() {
         let v = RcLocal::default();
@@ -12180,8 +10767,6 @@ mod tests {
         assert_eq!(name_of(&captured), "object");
     }
 
-    /// `local v = #t` is `count` when multi-use; a single-use temp keeps its
-    /// default so the later temp inline is not suppressed.
     #[test]
     fn length_named_count_unless_inlinable_temp() {
         let len = || RValue::Unary(Unary::new(global("t"), UnaryOperation::Length));
@@ -12192,8 +10777,6 @@ mod tests {
         assert_eq!(name_of(&v), "v");
     }
 
-    /// Argument checks, checked fields, a key and a setter name parameters; a
-    /// dotted method's receiver is `self`.
     #[test]
     fn checks_fields_and_setters_name_parameters() {
         let check = |condition: RValue, message: &str| Statement::Call(Call::new(global("assert"), vec![condition, string(message)]));
@@ -12217,7 +10800,6 @@ mod tests {
         let mut block = Block(vec![store.into(), declare(&f, closure_of(setter)), use_local(&f)]);
         name_locals(&mut block, true);
         assert_eq!([&receiver, &bag, &player, &key, &color].map(name_of), ["self", "serviceBag", "player", "key", "color"]);
-        // Checks that disagree, a message that names nothing, two locals in one condition.
         let [twice, message, left, right] = std::array::from_fn(|_| RcLocal::default());
         let both = Binary::new(left.clone().into(), right.clone().into(), BinaryOperation::And);
         name_param_fn(vec![twice.clone(), message.clone(), left.clone(), right.clone()], vec![
@@ -12227,8 +10809,6 @@ mod tests {
         assert_eq!([&twice, &message, &left, &right].map(name_of), ["p", "p2", "p3", "p4"]);
     }
 
-    /// Modules a loader returns carry the names asked for, what their classes
-    /// make follows, and a class table is named by its `ClassName`.
     #[test]
     fn loaded_modules_and_classes_carry_their_names() {
         let [load, maid, made, plain, part, class] = std::array::from_fn(|_| RcLocal::default());
@@ -12253,7 +10833,6 @@ mod tests {
         }
     }
 
-    /// The documented roles of `workspace:Raycast(origin, direction, params)`.
     #[test]
     fn raycast_argument_roles() {
         let (origin, direction) = (RcLocal::default(), RcLocal::default());
@@ -12262,7 +10841,6 @@ mod tests {
         assert_eq!((name_of(&origin).as_str(), name_of(&direction).as_str()), ("origin", "direction"));
     }
 
-    /// `local v = {}` stored only `v[child.Name] = true` -> `nameSet`.
     #[test]
     fn boolean_set() {
         let set = RcLocal::default();
@@ -12276,8 +10854,6 @@ mod tests {
         assert_eq!(name_of(&set), "nameSet");
     }
 
-    /// `v = math.max(v, part.Size.X)` -> `maxX`; against a constant it is a
-    /// bound (`math.max(v, 0)`), named nothing.
     #[test]
     fn running_extremum() {
         let extremum = |local: &RcLocal, other: RValue| -> Statement {
@@ -12388,7 +10964,6 @@ mod tests {
         assert_eq!(name_of(&step), "stride");
     }
 
-    /// `local v = parts[i]` -> `part`; a running sum (`v = v + dt`) -> `total`.
     #[test]
     fn indexed_element_and_accumulator() {
         let parts = named_local("parts");
@@ -12415,7 +10990,6 @@ mod tests {
         name_locals(&mut block, true);
         assert_eq!(name_of(&total), "total");
 
-        // Summing into `vector.create(0, 0, 0)` names the role, not the type.
         let sum = RcLocal::default();
         let update = Assign::new(
             vec![LValue::Local(sum.clone())],
@@ -12433,8 +11007,6 @@ mod tests {
         assert_eq!((name_of(&sum).as_str(), name_of(&mean).as_str()), ("total", "average"));
     }
 
-    /// A bytecode-type hint names an otherwise anonymous local (`vector`), is
-    /// outranked by any usage hint, and never names an inlinable movable temp.
     #[test]
     fn type_hint_is_lowest_priority_and_temp_safe() {
         let typed = RcLocal::new(crate::Local::with_type_hint("vector".to_string()));
@@ -12464,8 +11036,6 @@ mod tests {
         assert_eq!(name_of(&temp), "v");
     }
 
-    /// A single-use copy temp (`local t = outer; table.insert(t, x)`) is never
-    /// named from a collection fill: naming it would keep the copy alive.
     #[test]
     fn movable_copy_temp_not_named_from_fill() {
         let outer = named_local("threads");
@@ -12484,9 +11054,6 @@ mod tests {
         assert_eq!(name_of(&temp), "v");
     }
 
-    /// Params: iteration -> `items`; `#p` / `p[1]` / `table.insert(p, ..)` ->
-    /// `list`; a record read through several fields -> `data` (`state` when
-    /// mutated); a custom-method receiver -> `object`.
     #[test]
     fn param_collection_record_and_object_hypernyms() {
         let (items, list, list2, data, state, object) = (
@@ -12543,9 +11110,6 @@ mod tests {
         assert_eq!(name_of(&object), "object");
     }
 
-    /// A stored connection is named after its event, including the
-    /// deprecated lowercase `:connect`; an anonymous signal's stays
-    /// `connection`.
     #[test]
     fn a_connection_is_named_after_its_event() {
         let (touched, health, moved, plain) = (RcLocal::default(), RcLocal::default(), RcLocal::default(), RcLocal::default());
@@ -12564,8 +11128,6 @@ mod tests {
         assert_eq!(name_of(&plain), "connection");
     }
 
-    /// A keyed getter names its result after the key; a key that names
-    /// nothing does not.
     #[test]
     fn a_keyed_getter_names_the_value_under_its_key() {
         let (config, delay, coins, plain) = (RcLocal::default(), RcLocal::default(), RcLocal::default(), RcLocal::default());
@@ -12586,10 +11148,6 @@ mod tests {
         assert_ne!(name_of(&plain), "value");
     }
 
-    /// A call through a single-write local alias of a library member names
-    /// its result and arguments as a call of the member does:
-    /// `local innerScope = Fusion.innerScope` makes `scope` from `outerScope`,
-    /// `local floor = math.floor` is as transparent as `math.floor`.
     #[test]
     fn a_call_through_a_member_alias_names_like_the_member() {
         let (fusion, alias, floor, outer, scope, size) =
@@ -12733,11 +11291,6 @@ mod tests {
         assert_eq!(name_of(&target), "target2");
     }
 
-    /// API-slot params: `innerScope(p)` -> `outerScope`, `peek(p)` -> `state`,
-    /// `buffer.writeu8(b, o, v)` -> `buffer`/`offset`/`value`, a statement-level
-    /// `p:RegisterType(..)` -> `registry`, `p:Add(function ..)` -> `maid`,
-    /// `p:LoadAnimation(a)` -> `animator`, `p:IsA` against unrelated classes ->
-    /// `instance`, `p.Parent`+`p.Position` -> `instance`, `p[Children]` -> `props`.
     #[test]
     fn param_api_slots_and_receiver_kinds() {
         let (scope, state, buf, off, val, registry, maid, animator, isa, inst, props) = (
@@ -12825,8 +11378,6 @@ mod tests {
         assert_eq!(name_of(&props), "props");
     }
 
-    /// `Instance:HasTag(tag)` names the argument `tag`; `CollectionService:HasTag(
-    /// instance, tag)` names its two arguments by role.
     #[test]
     fn has_tag_arity_distinguishes_receiver_kind() {
         let (tag, inst, tag2) = (RcLocal::default(), RcLocal::default(), RcLocal::default());
@@ -12854,9 +11405,6 @@ mod tests {
         RValue::Index(Index::new(base, string(key)))
     }
 
-    /// A chunk-root alias of a handle's PascalCase member keeps its source
-    /// spelling; a lowercase key, a non-handle base and any alias inside a
-    /// function stay camelCase.
     #[test]
     fn root_aliases_of_handles_keep_their_source_spelling() {
         let (fusion, children, scoped, character, humanoid, shared, inner) = (
@@ -12887,7 +11435,6 @@ mod tests {
         assert_eq!(name_of(&inner), "children");
     }
 
-    /// As roblox-ts writes them: what it loads, what it takes of it, a class.
     #[test]
     fn roblox_ts_modules_and_classes_keep_their_names() {
         let [ts, react, layout, rect, icon, class, object] = std::array::from_fn(|_| RcLocal::default());
@@ -12921,12 +11468,8 @@ mod tests {
         assert_eq!(names, ["TS", "ReactRoblox", "_layout_helper", "Rect", "Icon", "SelectTest", "self"]);
     }
 
-    /// An unused declaration still evaluates its value, so strong evidence
-    /// names it: the source spelling for a chunk header import, `_` and the
-    /// hint inside a function. Tuple slots stay `_`.
     #[test]
     fn unused_declarations_are_named_for_what_they_read() {
-        // Only the block may hold an unused local, or it is not unused.
         let (fusion, value, data) = (RcLocal::default(), RcLocal::default(), RcLocal::default());
         let mut tuple = Assign::new(
             vec![LValue::Local(RcLocal::default()), LValue::Local(value.clone())],
@@ -12951,14 +11494,10 @@ mod tests {
         let text = block.to_string();
         assert!(text.contains("local OnEvent = Fusion.OnEvent"), "{text}");
         assert!(text.contains("local _player = p.Player"), "{text}");
-        // `G` spells `g`: never the global `_G`.
         assert!(text.contains("local _g = p.G"), "{text}");
         assert!(text.contains("local _, v = pair()"), "{text}");
     }
 
-    /// `xpcall`'s results read as `pcall`'s; nested loop counters as `i`, `j`,
-    /// `k`; builtin-spelled keys as their alternatives, while an alias of the
-    /// builtin keeps its spelling (counted here, while the global is read).
     #[test]
     fn xpcall_loops_and_builtin_spellings() {
         let (ok, result, outer, middle, kind, alias) = (

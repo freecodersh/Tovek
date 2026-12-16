@@ -9,8 +9,6 @@ pub enum PreOrPost {
 
 #[enum_dispatch]
 pub trait Traverse {
-    /// Direct children only, in the same order as `lvalues` / `rvalues`.
-    /// Return false from the callback to stop without allocating a child list.
     fn visit_lvalues<'a, F: FnMut(&'a LValue) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         self.lvalues().into_iter().all(visit)
     }
@@ -31,8 +29,6 @@ pub trait Traverse {
         Vec::new()
     }
 
-    /// Borrow expressions for analysis; do not clone the AST to use a mutable
-    /// walker. As with the mutable walker, closure/block bodies are separate.
     fn traverse_rvalues_ref<F>(&self, callback: &mut F)
     where
         F: FnMut(&RValue),
@@ -56,18 +52,6 @@ pub trait Traverse {
     fn rvalues(&self) -> Vec<&RValue> {
         Vec::new()
     }
-
-    // fn traverse_lvalues(
-    //     &mut self,
-    //     lvalue_callback: &impl Fn(&mut LValue),
-    //     rvalue_callback: &impl Fn(&mut RValue),
-    // ) {
-    //     self.rvalues_mut().into_iter().for_each(rvalue_callback);
-    //     self.lvalues_mut().into_iter().for_each(lvalue_callback);
-    //     self.lvalues_mut().into_iter().for_each(|lvalue| {
-    //         lvalue.traverse_lvalues(lvalue_callback, rvalue_callback);
-    //     });
-    // }
 
     fn traverse_rvalues<F>(&mut self, callback: &mut F)
     where F: FnMut(&mut RValue),
@@ -174,7 +158,6 @@ mod sink_tests {
 
     fn legacy_post_traverse_values<F, R>(owner: &mut impl Traverse, callback: &mut F) -> Option<R>
     where
-        // TODO: REFACTOR: use an enum called Value instead of Either
         F: FnMut(Either<&mut LValue, &mut RValue>) -> Option<R>,
     {
         for lvalue in owner.lvalues_mut() {
@@ -199,7 +182,6 @@ mod sink_tests {
 
     fn legacy_traverse_values<F, R>(owner: &mut impl Traverse, callback: &mut F) -> Option<R>
     where
-        // TODO: REFACTOR: use an enum called Value instead of Either
         F: FnMut(PreOrPost, Either<&mut LValue, &mut RValue>) -> Option<R>,
     {
         for lvalue in owner.lvalues_mut() {

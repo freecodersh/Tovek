@@ -24,7 +24,6 @@ pub(crate) struct Usage {
     pub(crate) declared: bool,
 }
 
-/// [`Usage`] by local, as [`collect_usage`] counts it.
 #[derive(Default)]
 pub(crate) struct Usages(FxHashMap<u64, (RcLocal, Usage)>);
 
@@ -33,7 +32,6 @@ impl Usages {
         &mut self.0.entry(local.stable_id()).or_insert_with(|| (local.clone(), Usage::default())).1
     }
 
-    /// Counts a use of a local counted already.
     fn known(&mut self, local: &RcLocal, count: impl FnOnce(&mut Usage)) {
         if let Some((_, usage)) = self.0.get_mut(&local.stable_id()) {
             count(usage);
@@ -59,30 +57,20 @@ impl Usages {
 
 struct MotionFacts {
     captured: FxHashSet<RcLocal>,
-    /// Captured locals written only by their declaration (or a recursive
-    /// function's installation): the same value at every read.
     stable_captured: FxHashSet<RcLocal>,
-    /// Captured locals no write reaches once a closure captures them
-    /// (`settled_before_capture`): a call cannot change them, not even by
-    /// resuming a suspended coroutine of the declaring function.
     callback_stable: FxHashSet<RcLocal>,
     numbers: FxHashSet<RcLocal>,
     rebuild_call_chains: bool,
     uses: Option<SingleUses>,
-    /// Those of `uses` inlined: the only locals whose counts changed.
     inlined: std::cell::RefCell<Vec<RcLocal>>,
 }
 
-/// The candidates the whole chunk declares, writes once and reads once, and
-/// the functions declaring them. A successful substitution moves its
-/// initializer exactly once: all *other* locals retain their counts.
 struct SingleUses {
     locals: FxHashSet<RcLocal>,
     functions: crate::functions::Marked,
 }
 
 impl SingleUses {
-    /// `None` where a function is created in two places: its locals count twice.
     fn of(block: &Block, usage: &Usages, rebuild_call_chains: bool) -> Option<Self> {
         if !crate::functions::unshared(block) {
             return None;
@@ -105,9 +93,6 @@ impl SingleUses {
     }
 }
 
-/// Whether [`SingleUses::of`] may find one. A local no closure captures is
-/// used in its own function alone: only the functions declaring a candidate
-/// are counted, not the closures in them.
 fn may_hold_single_use(block: &Block) -> bool {
     let mut usage = Usages::default();
     let declaring = crate::functions::marked(block, |body| {
@@ -155,14 +140,11 @@ fn may_hold_single_use(block: &Block) -> bool {
     usage.iter().any(|(_, usage)| usage.reads == 1 && usage.writes == 1 && !usage.captured)
 }
 
-/// Whether some declaration is one `inline_at` may take, were it read once.
 fn may_inline_any(block: &Block, rebuild_call_chains: bool) -> bool {
     crate::functions::any(block, |body| body.any_statement(&mut |statement| candidate_decl(statement)
         .is_some_and(|(local, replacement)| may_inline(local, replacement, rebuild_call_chains))))
 }
 
-/// What `inline_at` asks of a declaration alone, whatever reads it. Moving a
-/// value into a declaration never makes it one this refused.
 fn may_inline(local: &RcLocal, replacement: &RValue, rebuild_call_chains: bool) -> bool {
     match replacement {
         RValue::Table(_) => true,
@@ -175,7 +157,6 @@ fn may_inline(local: &RcLocal, replacement: &RValue, rebuild_call_chains: bool) 
 }
 
 impl MotionFacts {
-    /// A captured cell written after its capture: any call may change it.
     fn callback_may_write(&self, local: &RcLocal) -> bool {
         self.captured.contains(local) && !self.callback_stable.contains(local)
     }
@@ -204,16 +185,6 @@ impl MotionFacts {
 /// left alone because inlining them can alter multi-return behavior, evaluation
 /// order, capture semantics, or error behavior.
 pub fn inline_single_use_temps(block: &mut Block) -> bool {
-    // Set of locals captured by ANY closure, computed ONCE over the whole tree
-    // (`collect_usage` already recurses into every nested block + closure). A
-    // snapshot of a captured local must not be moved past a side-effecting
-    // statement — the call may invoke a closure that mutates the cell (C10:
-    // `local captured = source; bump(); return captured` -> `bump(); return
-    // source` returned 99 not 1, because `bump` mutates the upvalue `source`).
-    // The per-block usage recomputed during recursion is BLIND to a capturing
-    // closure in a sibling/enclosing scope, so the whole-program set is threaded
-    // down (mirrors `eliminate_nil`). The existing `does_not_move_captured_*`
-    // tests pin this captured-dependency protection.
     if if crate::functions::unshared(block) { !may_hold_single_use(block) } else { !may_inline_any(block, false) } {
         return false;
     }
@@ -255,8 +226,6 @@ pub fn rebuild_ui_expression_trees(block: &mut Block) -> bool {
         for local in facts.inlined.take() {
             usage.remove(&local);
         }
-        // A key folded from a temp can repeat a listed one; merged, the
-        // constructor may absorb the stores that follow it.
         let merged = inlined && crate::rebuild_table_literals::merge_repeated_keys(block);
         any_changed |= rebuilt | inlined;
         if !rebuilt && !inlined && !merged {
@@ -265,14 +234,6 @@ pub fn rebuild_ui_expression_trees(block: &mut Block) -> bool {
     }
 }
 
-/// Those of the `captured` locals `stmts` (and `parameters`, before them)
-/// declare whose every write precedes the first statement capturing them:
-/// `local scope; if c then scope = a else scope = b end; local function f()
-/// ... scope ... end`. Once captured such a cell never changes, so no call can
-/// change it, not even one resuming the declaring function suspended in a
-/// coroutine. The capturing statement itself may only install a closure
-/// (`f = function`). Needs a function tree without `goto`, which could repeat
-/// an earlier write.
 fn settled_before_capture(
     stmts: &[Statement],
     parameters: &[RcLocal],
@@ -291,7 +252,6 @@ fn settled_before_capture(
     if declared.is_empty() {
         return;
     }
-    // One pass: where each local is first captured and last written.
     let mut first_capture: FxHashMap<RcLocal, usize> = FxHashMap::default();
     let mut last_write: FxHashMap<RcLocal, usize> = FxHashMap::default();
     let mut written = FxHashSet::default();
@@ -311,9 +271,6 @@ fn settled_before_capture(
         match last_write.get(local) {
             None => true,
             Some(&write) if write < capture => true,
-            // The capturing statement may only install the closure, which
-            // itself must not write the local (`recurse = function ... f(function(v)
-            // recurse = v end) ... end`).
             Some(&write) => write == capture && matches!(&stmts[capture], Statement::Assign(assign)
                 if matches!(assign.left.as_slice(), [LValue::Local(target)] if target == local)
                     && matches!(assign.right.as_slice(), [RValue::Closure(closure)] if {
@@ -326,8 +283,6 @@ fn settled_before_capture(
     out.extend(declared.into_iter().filter(|local| settled(local)).cloned());
 }
 
-/// The locals closures created by `statement` capture, at any depth of its
-/// blocks (a nested closure captures through its parent).
 fn statement_captures(statement: &Statement, visit: &mut impl FnMut(&RcLocal)) {
     collect_closures_in_statement(statement, &mut |closure| {
         for upvalue in &closure.upvalues {
@@ -388,11 +343,6 @@ fn motion_facts(block: &Block, usage: &Usages, rebuild_call_chains: bool) -> Mot
     }
 }
 
-/// A recursive function has a nil predeclaration followed immediately by
-/// closure installation. There is no executed expression between the two
-/// writes, and constructing the closure does not run its body. With no
-/// further writes, every later read sees that installed function. Keep
-/// non-adjacent, conditional, loop-carried and reassigned cells unknown.
 fn recursive_functions(block: &Block, usage: &Usages, chunk_has_goto: bool, stable: &mut FxHashSet<RcLocal>) {
     for pair in block.0.windows(2) {
         let (Statement::Assign(decl), Statement::Assign(init)) = (&pair[0], &pair[1]) else { continue; };
@@ -418,11 +368,6 @@ fn collect_stable_declared_locals_reference(
     usage: &Usages,
     stable: &mut FxHashSet<RcLocal>,
 ) {
-    // A recursive function has a nil predeclaration followed immediately by
-    // closure installation. There is no executed expression between the two
-    // writes, and constructing the closure does not run its body. With no
-    // further writes, every later read sees that installed function. Keep
-    // non-adjacent, conditional, loop-carried and reassigned cells unknown.
     if !crate::simplify_gotos::function_tree_has_goto_or_label(block) {
         for pair in block.0.windows(2) {
             let (Statement::Assign(decl), Statement::Assign(init)) = (&pair[0], &pair[1]) else { continue; };
@@ -481,8 +426,6 @@ fn collect_stable_declared_locals_reference(
     }
 }
 
-
-/// `block` is the body of the chunk, whose function has no upvalues.
 fn inline_in_block(block: &mut Block, facts: &MotionFacts) -> bool {
     if facts.uses.as_ref().is_some_and(|uses| uses.functions.is_empty()) {
         return false;
@@ -505,8 +448,6 @@ fn upvalue_ids(upvalues: &[crate::Upvalue]) -> FxHashSet<u64> {
     }).collect()
 }
 
-/// `upvalues`: the locals the function owning `block` reads as upvalues;
-/// any other local it reads is one of its registers.
 fn inline_in_block_with_usage(block: &mut Block, facts: &MotionFacts, usage: &mut Option<SubtreeUsage>,
     upvalues: &FxHashSet<u64>) -> bool {
     let mut changed = inline_nested_blocks(block, facts, usage, upvalues);
@@ -514,10 +455,6 @@ fn inline_in_block_with_usage(block: &mut Block, facts: &MotionFacts, usage: &mu
     changed
 }
 
-/// Stable statement positions let us update the sole use without renumbering
-/// every later statement. A successful substitution moves its initializer
-/// exactly once: all *other* locals retain their read/write counts, including
-/// reads/captures inside a moved closure. Only the removed binder disappears.
 #[cfg(test)]
 fn inline_current_block(block: &mut Block, facts: &MotionFacts) -> bool {
     inline_current_block_with_usage(block, facts, None, &FxHashSet::default())
@@ -525,7 +462,6 @@ fn inline_current_block(block: &mut Block, facts: &MotionFacts) -> bool {
 
 fn inline_current_block_with_usage(block: &mut Block, facts: &MotionFacts, mut usage: Option<&mut SubtreeUsage>,
     upvalues: &FxHashSet<u64>) -> bool {
-    // Descendant usage is irrelevant when this block cannot remove a binder.
     if !block.iter().any(|statement| candidate_decl(statement).is_some_and(|(local, _)| match &facts.uses {
         Some(uses) => uses.locals.contains(local),
         None => !facts.captured.contains(local),
@@ -570,8 +506,6 @@ fn inline_current_block_with_usage(block: &mut Block, facts: &MotionFacts, mut u
         let Some((local, replacement)) = candidate_decl(&block[index]) else { continue; };
         let local = local.clone();
         let Some(&use_index) = uses.get(&local).filter(|&&at| at > index) else { continue; };
-        // Only sole-use candidate dependencies need a position update. Gather
-        // before mutating the destination; other reads retain their indices.
         let mut moved = Vec::new();
         replacement.visit_local_reads(&mut |read| {
             if declarations.contains_key(read) && uses.get(read) == Some(&index) { moved.push(read.clone()); }
@@ -597,9 +531,6 @@ fn inline_current_block_with_usage(block: &mut Block, facts: &MotionFacts, mut u
                 work.pending.insert(declaration);
             }
         }
-        // A failed candidate can change only when its initializer, sole use,
-        // or intervening motion window changes. Query both touched positions,
-        // then retry in source order just like the former restart-from-zero.
         work.changed_at(index);
         work.changed_at(use_index);
     }
@@ -622,11 +553,6 @@ fn collect_candidate_uses(
     value.visit_rvalues(&mut |child| { collect_candidate_uses(child, index, declarations, uses); true });
 }
 
-/// Max-endpoint segment tree over parked (previously refused) declarations.
-/// Pending candidates already observe the latest tree when they run, so they
-/// must not be enumerated again for every earlier rewrite. Point invalidation
-/// visits only refused declarations whose [declaration, use] interval covers the edit,
-/// rather than repeatedly rescanning every earlier, permanently refused temp.
 struct InlineWorklist {
     pending: BTreeSet<usize>,
     max_use: Vec<usize>,
@@ -677,12 +603,9 @@ fn inline_nested_blocks(block: &mut Block, facts: &MotionFacts, usage: &mut Opti
 
 fn inline_nested_in_statement(statement: &mut Statement, facts: &MotionFacts, usage: &mut Option<SubtreeUsage>,
     upvalues: &FxHashSet<u64>) -> bool {
-    // With `uses`, `inline_in_block` reaches each function on its own.
     let closures_changed = facts.uses.is_none() && inline_closures_in_statement(statement, facts, usage);
     let blocks_changed = match statement {
         Statement::If(r#if) => {
-            // A shallow-cloned branch can share its body with the other arm.
-            // End each lock's temporary lifetime before entering the next arm.
             let then_changed = inline_in_block_with_usage(&mut r#if.then_block.lock(), facts, usage, upvalues);
             let else_changed = inline_in_block_with_usage(&mut r#if.else_block.lock(), facts, usage, upvalues);
             then_changed | else_changed
@@ -724,10 +647,6 @@ fn inline_at(block: &mut Block, index: usize, use_index: usize, facts: &MotionFa
         return false;
     }
 
-    // A call used as another call's callee is always adjusted to one
-    // result, just like its original single-local initializer. Reuse the
-    // ordinary motion/order/conditional guards; never inline it into a
-    // multret argument or a branch that may not execute.
     let call_callee = facts.rebuild_call_chains
         && !is_service_or_require_handle(&replacement)
         && matches!(
@@ -737,35 +656,20 @@ fn inline_at(block: &mut Block, index: usize, use_index: usize, facts: &MotionFa
                 | RValue::Select(Select::Call(_) | Select::MethodCall(_))
         )
         && is_call_callee_use(&block.0[use_index], &local);
-    // Field aliases and scalar calls need the same evaluation-position
-    // proof as curried callees. Recorded bindings stay protected.
     let ordered_alias = facts.rebuild_call_chains && !is_service_or_require_handle(&replacement) && matches!(&replacement,
         RValue::Index(_) | RValue::Select(Select::Call(_) | Select::MethodCall(_)))
-        // An item of a constructor's list, rebuilt as a call of one result.
         || facts.rebuild_call_chains && matches!(&replacement, RValue::Call(call) if call.one_result)
             && !crate::set_list::kept_apart(&block.0[use_index])
             && is_list_item_use(&block.0[use_index], &local);
-    // Operators may throw or dispatch metamethods. A generated snapshot
-    // can still fold into its original evaluation position, using the same
-    // motion and conditional proofs as call/field aliases below. Meaningful
-    // names and recorded source bindings remain declarations.
     let ordered_operator = facts.rebuild_call_chains && generated
         && matches!(&replacement, RValue::Binary(_) | RValue::Unary(_));
-    // A generated table built for one place (`scope:PrimaryButton({ ...,
-    // [OnEvent("Activated")] = fn })`) may hold calls of its own; it folds
-    // under the same motion and evaluation-position proofs as a call.
     let ordered_table = facts.rebuild_call_chains && generated && matches!(&replacement, RValue::Table(_));
-    // A sole-use import forwarded into a named table field gains no
-    // readable role from an extra alias: the destination already names it.
-    // This only admits a candidate; the ordinary source-binding, capture,
-    // motion and evaluation-position checks below still decide legality.
     let import_field_store = facts.rebuild_call_chains
         && is_service_or_require_handle(&replacement)
         && is_named_field_store_use(&block.0[use_index], &local);
     let named_function = crate::assignment_preserves_function_name(&block.0[use_index], &local)
         || (matches!(&replacement, RValue::Closure(_))
             && crate::local::constructor_preserves_function_name(&block.0[use_index], &local));
-    // What a comparison tested as a value is now: a helper's call.
     let predicate = matches!(&replacement, RValue::Call(_) | RValue::MethodCall(_) | RValue::Select(_))
         && local.0.lock().4.assigned && !local.has_source_binding();
     if local.preserve_binding() && !named_function && !predicate {
@@ -842,7 +746,6 @@ fn inline_once_full_rescan(block: &mut Block, facts: &MotionFacts) -> bool {
     false
 }
 
-/// Whether `local` is a list item of a constructor of `statement`.
 fn is_list_item_use(statement: &Statement, local: &RcLocal) -> bool {
     fn listed(value: &RValue, local: &RcLocal) -> bool {
         matches!(value, RValue::Table(table)
@@ -935,17 +838,12 @@ fn candidate_decl(statement: &Statement) -> Option<(&RcLocal, &RValue)> {
     Some((local, &assign.right[0]))
 }
 
-/// The last iterator expression of a generic `for` is adjusted to the
-/// generator/state/control triple: a call moved there from `local t = f()`
-/// would spread every result of `f` where the local held only the first.
 fn spreads_into_iterator(statement: &Statement, local: &RcLocal, replacement: &RValue) -> bool {
     matches!(replacement, RValue::Call(_) | RValue::MethodCall(_) | RValue::VarArg(_) | RValue::Select(_))
         && matches!(statement, Statement::GenericFor(generic_for)
             if matches!(generic_for.right.last(), Some(RValue::Local(read)) if read == local))
 }
 
-/// `x.Name = local`, or `{ Name = local }` in a constructor: the field names
-/// the value.
 fn is_named_field_store_use(statement: &Statement, local: &RcLocal) -> bool {
     fn is_name_key(key: &RValue) -> bool {
         matches!(key, RValue::Literal(crate::Literal::String(key))
@@ -1002,10 +900,6 @@ pub fn forwards_table_into_prefix(replacement: &RValue, statement: &Statement, l
     found == Some(true)
 }
 
-/// Where `value` reads `local`, whether as a callee or receiver, or the
-/// table of a callee ([`forwards_table_into_prefix`]). The values of a node
-/// are tested before any is entered: the parts of a large constructor fold
-/// into it one by one, and the read of the next is one of its own values.
 fn read_as_prefix(value: &RValue, local: &RcLocal) -> Option<bool> {
     let read = |value: &RValue| matches!(value, RValue::Local(read) if read == local);
     if read(value) {
@@ -1107,7 +1001,6 @@ pub(crate) fn collect_usage_in_statement(statement: &Statement, usage: &mut Usag
         _ => {}
     });
     match statement {
-        // Reads that are no expressions.
         Statement::SetList(list) => usage.at(&list.object_local).reads += 1,
         Statement::GenericForNext(next) => usage.at(&next.control).reads += 1,
         _ => {}
@@ -1160,7 +1053,6 @@ fn collect_closures_in_rvalue(rvalue: &RValue, f: &mut impl FnMut(&crate::Closur
     rvalue.visit_rvalues(&mut |child| { collect_closures_in_rvalue(child, f); true });
 }
 
-/// `upvalues`: the locals the statement's function reads as upvalues.
 fn replace_direct_rvalue_use(
     statement: &mut Statement,
     local: &RcLocal,
@@ -1207,21 +1099,12 @@ fn replace_first_rvalue_use(
     #[cfg(test)]
     chain_probe::record_destination_visit();
     if matches!(rvalue, RValue::Local(read) if read == local) {
-        // The caller has already proved this exact use with can_sink_with_summary.
-        // Closure construction does not execute its body: captures can commute
-        // with earlier capture reads. The older boolean barrier below cannot
-        // distinguish those reads from callbacks/writes, which the position
-        // proof still rejects. Keep the independent conditional-use refusal.
         if (!matches!(&replacement, RValue::Closure(_))
             && !can_replace_after_prior_effects(&replacement, *before_side_effects, facts))
             || (conditionally_evaluated && rvalue_evaluation_order_barrier(&replacement, facts))
         {
             return false;
         }
-        // All eligibility, motion and exact-use guards have succeeded.
-        // The caller removes this declaration before its next analysis;
-        // rejected searches never detach or mutate the initializer.
-        // Moving retains descendant ancestry; only this root is inlined.
         #[cfg(test)]
         chain_probe::record_transfer(replacement);
         *rvalue = std::mem::replace(replacement, crate::Literal::Nil.into());
@@ -1229,11 +1112,6 @@ fn replace_first_rvalue_use(
         return true;
     }
 
-    // A declaration initializer is evaluated unconditionally. Moving it into
-    // the right arm of `and`/`or`, or either value arm of an if-expression,
-    // must not make calls/global reads/captured-cell reads conditional. Keep the
-    // ordinary left-to-right barrier accounting, but explicitly carry whether
-    // the current subtree may be skipped.
     if let RValue::Binary(binary) = rvalue
         && matches!(
             binary.operation,
@@ -1278,9 +1156,6 @@ fn replace_first_rvalue_use(
             *before_side_effects = true;
         }
 
-        // At most one read exists globally for an inline candidate. Scanning
-        // the then arm first can therefore only make the else-arm check more
-        // conservative; it cannot move two copies of the initializer.
         if replace_first_rvalue_use(
             &mut if_expression.then_value,
             local,
@@ -1460,10 +1335,6 @@ pub(crate) fn is_generated_temp(local: &RcLocal) -> bool {
 pub(crate) fn is_movable_single_value(rvalue: &RValue) -> bool {
     match rvalue {
         RValue::Local(_) | RValue::Literal(_) => true,
-        // A constructor or closure always produces exactly one value. Its
-        // children/body do not need to be individually "movable": the complete
-        // object is relocated as one evaluation, with ordering and captured-cell
-        // dependencies checked by the gates below.
         RValue::Table(_) | RValue::Closure(_) => true,
         RValue::Unary(unary) => !rvalue.has_side_effects() && is_movable_single_value(&unary.value),
         RValue::IfExpression(if_expression) => {
@@ -1531,9 +1402,6 @@ impl MotionRequirements {
     }
 }
 
-/// Pay at most two block-lengths of direct motion scans before constructing
-/// indexes. Adjacent/short windows stay cheap; many distant aliases cannot
-/// restart quadratic scans. Index predicates are exactly the legacy guards.
 struct MotionQueries {
     remaining_scan: usize,
     index: Option<MotionIndex>,
@@ -1562,9 +1430,6 @@ impl MotionQueries {
 
     fn after_inline(&mut self, block: &Block, declaration: usize, use_index: usize, local: &RcLocal, facts: &MotionFacts) {
         if let Some(index) = &mut self.index {
-            // A candidate has one write, its removed declaration. Inlining an
-            // RValue never introduces a runtime local write; closure bodies
-            // are separate execution scopes in both the old and indexed proof.
             index.writes.remove(local);
             index.set(declaration, 0);
             index.set(use_index, MotionIndex::statement_barriers(&block[use_index], facts));
@@ -1652,10 +1517,6 @@ fn can_move_between_reference(replacement: &RValue, statements: &[Statement], fa
         .collect::<FxHashSet<_>>();
     let reads_global = contains_global(replacement);
     let reads_captured_local = reads_motion_sensitive_capture(replacement, facts);
-    // A replacement can be observable without being marked as side-effecting:
-    // for example, `{[nil] = 1}` raises while evaluating the constructor. Such
-    // expressions must not cross another evaluation barrier or their error is
-    // reordered (and may be swallowed by a later control-flow path).
     let has_effects = !facts.total_numeric(replacement) && crate::is_observable(replacement);
     if read_locals.is_empty() && !reads_global && !reads_captured_local && !has_effects { return true; }
     for statement in statements {
@@ -1708,10 +1569,8 @@ fn rvalue_evaluation_order_barrier(rvalue: &RValue, facts: &MotionFacts) -> bool
         || rvalue.any_local_read(&mut |local| facts.callback_may_write(local))
 }
 
-/// `register`: whether a local is a register of the statement's function.
 fn lvalue_evaluation_order_barrier(lvalue: &LValue, facts: &MotionFacts, register: &dyn Fn(&RcLocal) -> bool) -> bool {
     match lvalue {
-        // SETGLOBAL, like a local store, evaluates nothing before the values.
         LValue::Local(_) | LValue::Global(_) => false,
         LValue::Index(index) => {
             index_component_order_barrier(&index.left, facts, register)
@@ -1722,15 +1581,10 @@ fn lvalue_evaluation_order_barrier(lvalue: &LValue, facts: &MotionFacts, registe
 
 fn index_component_order_barrier(value: &RValue, facts: &MotionFacts, register: &dyn Fn(&RcLocal) -> bool) -> bool {
     match value {
-        // A register is read when the store runs, after the values; an
-        // upvalue is fetched before them.
         RValue::Local(local) => {
             !register(local) && facts.callback_may_write(local)
         }
         RValue::Literal(_) => false,
-        // The outer LValue index stores after the RHS, but an index inside
-        // its base/key executes before it. Even local/literal children may
-        // invoke __index, mutate captured state, yield or raise here.
         RValue::Index(_) => true,
         _ => true,
     }
@@ -1743,8 +1597,6 @@ fn statement_evaluation_order_barrier(statement: &Statement, facts: &MotionFacts
     });
     barrier
         || statement_may_mutate_global_or_environment(statement)
-        // A store into a cell a closure shares: a call moved past it would
-        // read the new value (`local before = get(); count = 0; log(before)`).
         || matches!(statement, Statement::Assign(assign) if !assign.prefix
             && assign.left.iter().any(|left| matches!(left, LValue::Local(local) if facts.captured.contains(local))))
         || match statement {
@@ -1891,9 +1743,6 @@ mod tests {
         for seed in 0..64 {
             let shared = local("v0");
             for rebuild in [false, true] {
-                // Build independent function bodies: even dc_block deliberately
-                // preserves Function Arcs, which would let the reference run
-                // pre-mutate closures belonging to the indexed test case.
                 let mut expected = tree(&mut (seed + 1), 4, &shared);
                 let mut actual = tree(&mut (seed + 1), 4, &shared);
                 let expected_facts = super::collect_motion_facts(&expected, rebuild);
@@ -1923,8 +1772,6 @@ mod tests {
         for mut block in [shared_function, shared_block, indexed] {
             assert!(super::SubtreeUsage::new(&block).is_none());
             let facts = super::collect_motion_facts(&block, false);
-            // The public traversal must still process these bodies; fallback
-            // is a counting strategy, never permission to skip a subtree.
             super::inline_in_block(&mut block, &facts);
         }
         assert_eq!(function.lock().body.to_string(), "print(1)");
@@ -2050,9 +1897,6 @@ mod tests {
 
     #[test]
     fn indexed_inlining_matches_source_order_full_rescans() {
-        // Vary aliases, repeated uses, captures, unsafe motion and conditional
-        // positions. The reference retains the old recount/restart algorithm;
-        // both paths deliberately share the unchanged legality checks.
         for seed in 0..160u64 {
             let mut random = seed + 1;
             let mut next = || {
@@ -2349,9 +2193,6 @@ mod tests {
 
     #[test]
     fn named_import_folds_into_a_constructor_field() {
-        // `return { A = require(a), B = require(b) }`: once the table literal
-        // is rebuilt, the first import's use is a constructor field, which
-        // names it exactly as the field store `t.A = a` did.
         let first = local("a");
         let second = local("b");
         let import = |name: &str| RValue::Select(Select::Call(Call::new(global("require"), vec![string(name)])));
@@ -2371,11 +2212,6 @@ mod tests {
 
     #[test]
     fn import_field_store_reads_a_mutable_captured_receiver_where_it_stores() {
-        // `components.Component = component`: a register receiver is read when
-        // the store runs, after `require` (which may run the published closure
-        // rebinding it) either way, so the import folds. Fetched as an upvalue,
-        // the receiver is read before the value: folding would move `require`
-        // ahead of that read.
         for as_upvalue in [false, true] {
             let module = local("component");
             let object = local("components");
@@ -2524,8 +2360,6 @@ components.Component = component");
             let facts = super::collect_motion_facts(&block, false);
             assert_eq!(facts.stable_captured.contains(&helper), barrier == 0);
             super::rebuild_ui_expression_trees(&mut block);
-            // A call between the nil declaration and the installation cannot
-            // reach the cell, which nothing captures yet (`settled_before_capture`).
             assert_eq!(function.lock().body.to_string().contains("local v9"), !matches!(barrier, 0 | 1));
         }
     }
@@ -2935,8 +2769,6 @@ components.Component = component");
 
         inline_single_use_temps(&mut block);
 
-        // The constructor raises for a nil/NaN key before `between` runs; moving
-        // it below the call would change both the observable output and error.
         assert_eq!(block.0.len(), 3);
     }
 

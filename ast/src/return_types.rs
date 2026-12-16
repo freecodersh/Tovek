@@ -55,8 +55,6 @@ fn merge(pack: &mut Option<Vec<u8>>, next: Vec<u8>) -> Option<()> {
     Some(())
 }
 
-/// Whether the end is reachable. Loops may execute zero times or break;
-/// return packs inside them still contribute without proving termination.
 fn returns(block: &Block, pack: &mut Option<Vec<u8>>) -> Option<bool> {
     for statement in &block.0 {
         match statement {
@@ -85,7 +83,6 @@ fn returns(block: &Block, pack: &mut Option<Vec<u8>>) -> Option<bool> {
 fn annotation(block: &Block) -> Option<String> {
     let mut pack = None;
     if returns(block, &mut pack)? { merge(&mut pack, Vec::new())?; }
-    // `: ()` on every function returning nothing is noise source never writes.
     let types: Vec<_> = pack.filter(|pack| !pack.is_empty())?.into_iter().map(|ty| {
         [(NIL, "nil"), (BOOLEAN, "boolean"), (NUMBER, "number"), (STRING, "string")]
             .into_iter().filter_map(|(bit, name)| (ty & bit != 0).then_some(name))

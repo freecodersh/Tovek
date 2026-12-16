@@ -7,7 +7,6 @@ struct Facts {
     read_groups: Vec<usize>,
     write_groups: Vec<usize>,
     writes_upvalue: bool,
-    /// Reads a captured cell that a call could write (not a read-only capture).
     reads_capture: bool,
     observable: bool,
 }
@@ -33,7 +32,6 @@ impl Inliner<'_> {
         ast::is_observable(value) || value.values_read().into_iter().any(|local| self.upvalue_to_group.contains_key(local))
     }
 
-    /// The reads that may be substituted.
     fn eligible_reads(&self, value: &impl LocalRw) -> Vec<ast::RcLocal> {
         value.values_read().into_iter()
             .filter(|local| self.local_usages.get(local).count == 1 && !self.upvalue_to_group.contains_key(*local))

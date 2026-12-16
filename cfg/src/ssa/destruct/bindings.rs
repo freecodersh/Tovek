@@ -127,7 +127,6 @@ mod tests {
             let mut meta = local.0.lock();
             meta.4.parameter = roles & 1 != 0;
             meta.4.separate_from_parameter = roles & 2 != 0;
-            // Upvalue/function evidence is intentionally not a DebugLocal.
             meta.add_source_binding(SourceBinding {
                 origin: BindingOrigin::DebugUpvalue { prototype: 1, slot: binding },
                 name: "capture".into(),
@@ -147,9 +146,6 @@ mod tests {
     #[test]
     fn aggregate_matches_pairwise_contract_including_overlapping_classes() {
         let pool: Vec<_> = (0..4).flat_map(|role| (0..3).map(move |binding| local(role, binding))).collect();
-        // Every subset of this mixed pool, paired with a deterministic sampling
-        // of other subsets. Includes shared identities and mandatory classes
-        // whose own members are incompatible.
         for mask in 0usize..(1 << pool.len()) {
             let left: Vec<_> = pool.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, l)| l).collect();
             let summary = BindingSummary::from_locals(left.iter().copied());
@@ -184,7 +180,6 @@ mod tests {
         for seed in 0..512u64 {
             let mut state = seed + 1;
             let mut next = || { state = state.wrapping_mul(6364136223846793005).wrapping_add(1); (state >> 32) as usize };
-            // Duplicate identities deliberately occur within and across groups.
             let left: Vec<_> = (0..next() % 9).map(|_| &pool[next() % pool.len()]).collect();
             let right: Vec<_> = (0..next() % 9).map(|_| &pool[next() % pool.len()]).collect();
             let third: Vec<_> = (0..next() % 9).map(|_| &pool[next() % pool.len()]).collect();

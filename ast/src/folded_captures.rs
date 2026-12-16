@@ -41,20 +41,16 @@ type FnPtr = *const Mutex<Function>;
 /// reads, writes or passes on.
 pub type FoldedSlots = FxHashMap<usize, Vec<u8>>;
 
-/// Where a literal stands, as far as reading a local there instead goes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Position {
     Value,
-    /// An index key: `t.Name`, `t[1]`.
     Key,
     Fixed,
 }
 
-/// What the tree says of one local a folded slot captured.
 #[derive(Default)]
 struct Binding {
     declarations: usize,
-    /// The constant of its one declaration, when that declaration gives it one.
     constant: Option<Literal>,
     written: bool,
 }
@@ -68,8 +64,6 @@ pub fn read_folded_captures(block: &mut Block, folded: &FoldedSlots, inputs: &cr
     if folded.is_empty() {
         return 0;
     }
-    // Every literal of a folded prototype, with the locals its folded slots
-    // capture by value.
     let mut sites: Vec<(Arc<Mutex<Function>>, Vec<(u8, RcLocal)>)> = Vec::new();
     let mut visited = FxHashSet::default();
     collect_sites(block, folded, &mut sites, &mut visited);
@@ -127,7 +121,6 @@ pub fn read_folded_captures(block: &mut Block, folded: &FoldedSlots, inputs: &cr
     rebuilt
 }
 
-/// The literals of folded prototypes anywhere in the tree, each function once.
 fn collect_sites(
     block: &Block,
     folded: &FoldedSlots,
@@ -141,10 +134,6 @@ fn collect_sites(
             if !visited.insert(Arc::as_ptr(function)) {
                 return;
             }
-            // A shared literal (DUPCLOSURE) captures only top-level locals:
-            // printed without the capture it is shared all the same, while a
-            // read of a local the output declares in a function would make
-            // it new on every run once compiled with `-g2`.
             let slots = {
                 let function = function.lock();
                 match (function.closure_constant, function.bytecode_proto_id) {
@@ -173,15 +162,11 @@ fn collect_sites(
     }
 }
 
-/// The declarations and writes of the recorded locals, in every function.
-/// A capture by reference counts as a write: Luau captures a local so only
-/// when something assigns it.
 fn census(block: &Block, bindings: &mut FxHashMap<RcLocal, Binding>, visited: &mut FxHashSet<FnPtr>) {
     for statement in &block.0 {
         let mut declared = Vec::new();
         match statement {
             Statement::Assign(assign) if assign.prefix => {
-                // A call or `...` last fills the locals past the values.
                 let multiple_tail = matches!(
                     assign.right.last(),
                     Some(RValue::Call(_) | RValue::MethodCall(_) | RValue::VarArg(_) | RValue::Select(_))
@@ -198,7 +183,6 @@ fn census(block: &Block, bindings: &mut FxHashMap<RcLocal, Binding>, visited: &m
                     };
                 }
             }
-            // A loop variable: a declaration without a constant.
             Statement::NumericFor(_) | Statement::GenericFor(_) => {
                 statement.visit_local_writes(&mut |local| {
                     declared.push(local.clone());
@@ -238,8 +222,6 @@ fn census(block: &Block, bindings: &mut FxHashMap<RcLocal, Binding>, visited: &m
     }
 }
 
-/// Every literal of a function body (nested function literals aside), with
-/// where it stands.
 fn for_each_literal(block: &mut Block, visit: &mut impl FnMut(&mut RValue, Position)) {
     for statement in &mut block.0 {
         statement.visit_lvalues_mut(&mut |lvalue| {
@@ -324,8 +306,6 @@ pub(crate) fn body_reads(block: &Block, local: &RcLocal) -> bool {
             reads += usize::from(read == local);
             true
         });
-        // Each capture is one of the statement's reads; whether the capture
-        // is spelled is the nested literal's matter.
         let mut capturing = Vec::new();
         collect_closures_in_statement(statement, &mut |closure| {
             for upvalue in &closure.upvalues {
@@ -361,7 +341,6 @@ mod tests {
         RValue::Literal(Literal::Number(value))
     }
 
-    /// `local tag = 7; return function() return 7, x ^ 7, t[7] end`.
     #[test]
     fn a_folded_capture_reads_its_local_where_the_body_holds_the_constant() {
         let tag = RcLocal::default();
@@ -387,8 +366,6 @@ mod tests {
         assert!(body_reads(&body, &tag));
     }
 
-    /// `local key = "Name"; return function() return t.Name end`: only an
-    /// index key holds the constant.
     #[test]
     fn an_index_key_reads_the_local_when_no_value_holds_the_constant() {
         let key = RcLocal::default();
@@ -404,8 +381,6 @@ mod tests {
         assert_eq!(*index.right, RValue::Local(key));
     }
 
-    /// A written local, or one whose declaration holds no constant, holds no
-    /// one value: the body stays.
     #[test]
     fn a_written_or_computed_local_is_left_alone() {
         for written in [true, false] {

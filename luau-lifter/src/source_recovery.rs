@@ -155,8 +155,6 @@ pub(crate) fn provenance_report(
                 "incomplete": true, "reason": "unattributed_or_synthesized_after_ssa"}));
         }
     }
-    // Only explicit committed introductions authorize a synthesis label. Keep
-    // input storage ancestry and its missing/incomplete flags unchanged.
     let mut producer_bindings = BTreeMap::new();
     let mut producer_omissions = 0;
     for pass in &local_producers {

@@ -55,7 +55,6 @@ fn reconstruct_expressions(block: &mut Block, allow_if_expression: bool) {
     if marked.is_empty() {
         return;
     }
-    // Only captures are asked (`uncaptured`, `register_of`).
     let safety = CaptureSafety::captures(block);
     let scope = Scope { safety: &safety, marked: &marked, inner: marked.body().inner, function: None };
     reconstruct_with_style(block, allow_if_expression, scope);
@@ -150,7 +149,6 @@ fn fold_guards(block: &mut Block, safety: &CaptureSafety) {
 /// again. Returned right after (`r = value; return r`), the value is
 /// returned itself where no closure holds `r`.
 pub fn fold_value_chains(body: &mut Block) {
-    // Folding a chain makes no other: a body without one keeps its form.
     crate::functions::each(body, |body, _| if body.any_statement(&mut |statement| value_chain(statement).is_some()) {
         let mut captured = rustc_hash::FxHashSet::default();
         crate::synthesize_terminal_helpers::collect_captured_locals(&body.0, &mut captured);
@@ -236,8 +234,6 @@ fn operand_chain(statement: &Statement) -> Option<(RcLocal, RValue)> {
 fn value_chain(statement: &Statement) -> Option<(RcLocal, RValue)> {
     let Statement::If(branch) = statement else { return None };
     let (target, value) = chain_store(&branch.then_block.lock())?;
-    // The arm stores what the condition tests last (`c and x`), or the
-    // value or what `target` holds (`r = y or r`, `return c and y or r`).
     let tests_value = matches!(&branch.condition, RValue::Binary(Binary { operation: BinaryOperation::And, right, .. })
         if **right == value && crate::is_total_pure(&value));
     let keeps_target = matches!(&value, RValue::Binary(Binary { operation: BinaryOperation::Or, right, .. })
@@ -249,8 +245,6 @@ fn value_chain(statement: &Statement) -> Option<(RcLocal, RValue)> {
     Some((target, value))
 }
 
-/// The value `target` holds after `branch`, every arm of which stores one
-/// value into it (none: it keeps the one it has).
 fn chain_value(branch: &If, target: &RcLocal) -> Option<RValue> {
     let (stored, then_value) = chain_store(&branch.then_block.lock())?;
     let else_block = branch.else_block.lock();
@@ -265,7 +259,6 @@ fn chain_value(branch: &If, target: &RcLocal) -> Option<RValue> {
     if &stored != target {
         return None;
     }
-    // `if c then y or e else e` is `c and y or e` whatever `y` is.
     if let RValue::Binary(Binary { operation: BinaryOperation::Or, left, right, .. }) = &then_value
         && **right == else_value
         && crate::is_total_pure(&else_value)
@@ -276,7 +269,6 @@ fn chain_value(branch: &If, target: &RcLocal) -> Option<RValue> {
     crate::select_value(&mut branch.condition.clone(), then_value, else_value)
 }
 
-/// `[r = v]`, one local and one value.
 fn chain_store(block: &Block) -> Option<(RcLocal, RValue)> {
     let [Statement::Assign(store)] = block.0.as_slice() else { return None };
     match (store.left.as_slice(), store.right.as_slice()) {
@@ -325,8 +317,6 @@ fn self_guard(store: &Statement, guard: &Statement, safety: &CaptureSafety) -> O
     Some(folded.into())
 }
 
-/// Whether some block of this function has statements [`reconstruct_at`]
-/// folds where the census lets it: the first fold of a function starts there.
 fn foldable_anywhere(statements: &[Statement], allow_if_expression: bool) -> bool {
     statements.iter().enumerate().any(|(index, statement)| {
         if let Some([branch, read]) = statements.get(index + 1..index + 3)
@@ -340,8 +330,6 @@ fn foldable_anywhere(statements: &[Statement], allow_if_expression: bool) -> boo
     })
 }
 
-/// The local, and the condition and values its branch assigns it, of three
-/// statements that fold where the local is read once.
 fn foldable(declaration: &Statement, branch: &Statement, read: &Statement, allow_if_expression: bool)
     -> Option<(RcLocal, RValue, RValue, RValue)> {
     let Statement::If(branch) = branch else { return None };
@@ -367,13 +355,9 @@ fn foldable(declaration: &Statement, branch: &Statement, read: &Statement, allow
     Some((local, condition, then_value, else_value))
 }
 
-/// Where a block runs: the module's capture census and the function owning
-/// the block (`None`: the chunk). A local a closure anywhere captures,
-/// including an upvalue of that function, may change during any call.
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     safety: &'a CaptureSafety,
-    /// The functions with something to fold, and whether this one creates any.
     marked: &'a crate::functions::Marked,
     inner: bool,
     function: Option<usize>,
@@ -427,10 +411,6 @@ fn reconstruct_closures_in_statement(statement: &mut Statement, allow_if_express
     }
 }
 
-/// Successful rewrites remove only the candidate binder's one read and three
-/// writes. Every other local occurrence moves intact, including condition
-/// captures; short-circuit construction only discards literal boolean arms.
-/// Thus one usage census remains valid throughout this block's fixed point.
 fn reconstruct_current_block(block: &mut Block, allow_if_expression: bool, scope: Scope) {
     let len = block.len();
     if len < 3 { return; }
@@ -452,15 +432,12 @@ fn reconstruct_current_block(block: &mut Block, allow_if_expression: bool, scope
                 block[declaration] = crate::Empty {}.into();
                 previous[declaration]
             }
-            // The declaration now holds the value and is no candidate.
             Fold::Declaration => Some(declaration),
         };
         removed[branch] = true;
         block[branch] = crate::Empty {}.into();
         if let Some(predecessor) = predecessor { next[predecessor] = Some(use_index); }
         previous[use_index] = predecessor;
-        // Only triples that touch the new adjacency or edited use can change.
-        // Keep the former restart scheduler's earliest-declaration priority.
         let mut affected = Some(use_index);
         for _ in 0..3 {
             let Some(index) = affected else { break; };
@@ -472,12 +449,9 @@ fn reconstruct_current_block(block: &mut Block, allow_if_expression: bool, scope
     block.0.retain(|_| { let keep = !removed[index]; index += 1; keep });
 }
 
-/// Where [`reconstruct_at`] put a branch-assigned value.
 enum Fold {
     None,
-    /// Into its one use; the declaration and the branch are gone.
     Use,
-    /// Into the declaration (`local v = c and f()`); the branch is gone.
     Declaration,
 }
 
@@ -506,8 +480,6 @@ fn reconstruct_at(block: &mut Block, decl_index: usize, if_index: usize, use_ind
     let register = |read: &RcLocal| scope.safety.register_of(read, scope.function);
     match replace_direct_rvalue_use(&mut block.0[use_index], &local, replacement, &captured, &register) {
         Ok(()) => Fold::Use,
-        // In the use it would run after code it ran before, or be skipped
-        // (`v3 or v4`): it stays where the branch computed it.
         Err(replacement) => {
             let mut declaration = crate::Assign::new(vec![local.into()], vec![replacement]);
             declaration.prefix = true;
@@ -621,27 +593,18 @@ fn single_local_assignment_value(block: &Block, local: &RcLocal) -> Option<RValu
     let LValue::Local(assigned) = &assign.left[0] else {
         return None;
     };
-    // The value moves into the use or the declaration, where its own target
-    // would be another variable (`Assign::reads_own_target`).
     if assigned != local || assign.reads_own_target() {
         return None;
     }
     Some(assign.right[0].clone())
 }
 
-/// The value-exact boolean idiom a select can be written as.
 enum ShortCircuit {
-    /// `if c then false else true` is `not c`.
     Not,
-    /// `if c then false else e` is `not c and e`.
     NotAnd,
-    /// `if c then t else true` is `not c or t`.
     NotOr,
-    /// `if c then true else false` is `c` for a boolean `c`.
     Condition,
-    /// `if c then t else false` is `c and t` for a boolean `c`.
     And,
-    /// `if c then true else e` is `c or e` for a boolean `c`.
     Or,
 }
 
@@ -653,7 +616,6 @@ fn short_circuit_shape(condition: &RValue, then_value: &RValue, else_value: &RVa
     if then_false && else_true {
         return Some(ShortCircuit::Not);
     }
-    // `not C` is always boolean, even when C is nil or a non-boolean value.
     if then_false {
         return Some(ShortCircuit::NotAnd);
     }
@@ -969,9 +931,6 @@ fn replace_direct_rvalue_use(
     captured: &dyn Fn(&RcLocal) -> bool,
     register: &dyn Fn(&RcLocal) -> bool,
 ) -> Result<(), RValue> {
-    // Keep one owned replacement while searching. A failed position only
-    // borrows it; the accepted position either moves it or makes the single
-    // real copy required by the legacy path's diagnostic origin policy.
     let mut replacement = Some(replacement);
     let replaced = replace_in_statement(statement, local, &mut replacement, captured, register);
     match replacement {
@@ -1108,8 +1067,6 @@ fn replace_first_rvalue_use(
             if rvalue_prior_unsafe(&binary.left, captured) {
                 *before_unsafe = true;
             }
-            // The right operand of `and`/`or` may be skipped: a value that
-            // can run code must not move from its own statement into it.
             if skippable_operand(binary.operation) && crate::is_observable(replacement.as_ref().unwrap()) {
                 return false;
             }
@@ -1396,7 +1353,6 @@ fn replace_first_rvalue_use_reference(
     }
 }
 
-
 fn skippable_operand(operation: BinaryOperation) -> bool {
     matches!(operation, BinaryOperation::And | BinaryOperation::Or)
 }
@@ -1412,9 +1368,6 @@ fn can_replace_after_prior_eval(
             || reads_captured_local(replacement, captured))
 }
 
-/// A constructor entry, once evaluated and stored: storing under a key that
-/// may be nil or NaN raises (`{[key] = 1, value}` with `key` nil never
-/// evaluates `value`).
 fn entry_prior_unsafe(key: Option<&RValue>, value: &RValue, captured: &dyn Fn(&RcLocal) -> bool) -> bool {
     rvalue_prior_unsafe(value, captured) || key.is_some_and(|key| !crate::is_total_table_key(key))
 }
@@ -1423,7 +1376,6 @@ fn rvalue_prior_unsafe(value: &RValue, captured: &dyn Fn(&RcLocal) -> bool) -> b
     crate::is_observable(value) || contains_global(value) || reads_captured_local(value, captured)
 }
 
-/// `register`: the locals the statement's function holds in registers.
 fn lvalue_prior_unsafe(lvalue: &LValue, captured: &dyn Fn(&RcLocal) -> bool, register: &dyn Fn(&RcLocal) -> bool) -> bool {
     match lvalue {
         LValue::Local(_) => false,
@@ -1432,12 +1384,6 @@ fn lvalue_prior_unsafe(lvalue: &LValue, captured: &dyn Fn(&RcLocal) -> bool, reg
     }
 }
 
-/// Whether a store address reads the same whether the assigned value is
-/// computed before or inside the statement: a literal; a register local,
-/// which SETTABLE reads after the value either way; a local nothing can
-/// change. An upvalue base is fetched (GETUPVAL) before the value, and a
-/// nested base (`object.sub[1] = v`) is a GETTABLE there, which may run
-/// `__index`.
 fn stable_address(index: &Index, captured: &dyn Fn(&RcLocal) -> bool, register: &dyn Fn(&RcLocal) -> bool) -> bool {
     [&*index.left, &*index.right].into_iter().all(|component| match component {
         RValue::Local(local) => register(local) || !captured(local),
@@ -1492,7 +1438,6 @@ mod tests {
             assert_eq!(block.0.len(), 1, "{block}");
             assert!(block.to_string().contains(&format!("first() {operator} second()")), "{block}");
         }
-        // The second value reads the local: it would see it before the store.
         let mut block = Block(vec![
             declare(call("first", vec![])),
             If::new(RValue::Local(local.clone()), update(call("second", vec![RValue::Local(local.clone())])), Block::default()).into(),
@@ -1525,8 +1470,6 @@ mod tests {
             Statement::from(decl)
         };
 
-        // Reassigning a captured local before an impure guarded update must keep
-        // the intermediate store visible to closures called inside `second`.
         let mut block = Block(vec![
             declare_empty(&selected),
             make_getter(&selected),
@@ -1543,8 +1486,6 @@ mod tests {
         super::fold_self_guards(&mut block);
         assert_eq!(block.0.len(), 4, "captured upvalue store must not fold across impure call:\n{block}");
 
-        // Same check when the guarded update happens inside a nested closure
-        // mutating an incoming upvalue.
         let runner = local("runner");
         let inner_body = Block(vec![
             Assign::new(vec![LValue::Local(selected.clone())], vec![call("first", vec![])]).into(),
@@ -1578,8 +1519,6 @@ mod tests {
             runner_fn.lock().body
         );
 
-        // When `second` is total-pure, no closure can observe the intermediate
-        // store, so folding into `and` remains valid.
         let mut pure_block = Block(vec![
             declare_empty(&selected),
             make_getter(&selected),
@@ -1623,8 +1562,6 @@ mod tests {
                 data.inlined = *ordinal % 2 == 0;
                 data.incomplete = *ordinal % 3 == 0;
                 data.synthesized = Some("conditional_test");
-                // Keep some origins uncloned to detect accidental cloning of
-                // the moved SetList-tail path as well as missed copy markers.
                 data.cloned = *ordinal % 5 == 0;
             }
             value.visit_rvalues_mut(&mut |child| { stamp(child, ordinal); true });
@@ -1723,8 +1660,6 @@ mod tests {
                 assert_eq!(actual, expected);
                 assert_eq!(changed, use_site != 0);
                 assert_eq!(clones, usize::from(use_site == 1));
-                // SetList's original fixed-values trial also cloned the root
-                // before trying each list element; its tail then moved it.
                 assert_eq!(legacy_clones, width + usize::from(use_site != 0));
             }
         }
@@ -1745,8 +1680,6 @@ mod tests {
                         else { Literal::Boolean(next() % 2 == 0).into() };
                     let condition = if next() % 2 == 0 { global("flag") }
                         else { Binary::new(global("left"), global("right"), BinaryOperation::Equal).into() };
-                    // Guarantee a successful pair in both styles, while retaining
-                    // the seeded mixture of accepted and refused later candidates.
                     if index == 0 { value = Literal::Boolean(false).into(); }
                     statements.push(declare_empty(binding));
                     statements.push(If::new(condition,
@@ -1758,7 +1691,6 @@ mod tests {
                 let prior_effect = next() % 5 == 0;
                 if index != 0 && duplicate_read { reads.push(local_value(&outer)); }
                 if index != 0 && prior_effect { reads.insert(0, Call::new(global("effect"), vec![]).into()); }
-                // A global callee would reject every moved global condition.
                 statements.push(Call::new(local_value(&consume), reads).into());
             }
             Block(statements)
@@ -1798,11 +1730,9 @@ mod tests {
         for allow_if_expression in [false, true] {
             let mut expected = input();
             let first_declaration = expected[0].to_string();
-            // The outer declaration is visited first but cannot reach its use.
             assert!(super::reconstruct_once(&mut expected, allow_if_expression));
             assert_eq!(expected.len(), 3);
             assert_eq!(expected[0].to_string(), first_declaration);
-            // Erasing the inner pair makes the earlier outer candidate adjacent.
             assert!(super::reconstruct_once(&mut expected, allow_if_expression));
             assert_eq!(expected.len(), 1);
             assert!(!super::reconstruct_once(&mut expected, allow_if_expression));
@@ -1824,8 +1754,6 @@ mod tests {
                 Call::new(global("consume"), vec![local_value(&temp)]).into()]);
             let use_statement = block[2].to_string();
             { let safety = super::CaptureSafety::new(&block); super::reconstruct_current_block(&mut block, allow_if_expression, super::Scope { safety: &safety, marked: &crate::functions::marked(&Block::default(), |_| false), inner: false, function: None }); }
-            // `flag` stays before the lookup of `consume`: the value folds
-            // into the declaration, not the use.
             assert_eq!(block.len(), 2);
             assert_eq!(block[0].to_string(), "local v = not flag");
             assert_eq!(block[1].to_string(), use_statement);
@@ -1922,8 +1850,6 @@ mod tests {
         let condition = local("condition");
         let value = local("value");
         assert!(super::build_short_circuit(local_value(&condition), local_value(&value), nil()).is_none());
-        // A nil false-condition cannot be replaced with `condition and value`:
-        // that would return nil instead of the branch's literal false.
         assert!(super::build_short_circuit(local_value(&condition), local_value(&value), boolean(false)).is_none());
         let shortened = super::build_short_circuit(local_value(&condition), boolean(false), local_value(&value)).unwrap();
         assert!(matches!(shortened, RValue::Binary(_)));
@@ -2202,7 +2128,6 @@ mod tests {
 
         reconstruct_conditional_expressions(&mut block);
 
-        // `make` keeps running before `before`: in the declaration.
         assert_eq!(block.0.len(), 2);
         assert!(block.0[0].to_string().starts_with("local v = "), "{}", block.0[0]);
         assert_eq!(block.0[1].to_string(), "consume(before(), v)");

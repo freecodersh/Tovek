@@ -73,18 +73,14 @@ fn link_orphan_list(
             let (Upvalue::Copy(local) | Upvalue::Ref(local)) = capture;
             replace(local, locals);
         }
-        // Its body may read the function's own inputs: those Luau's inlining
-        // gave it in place of its captures.
         link_closure(closure, upvalues, locals, linked);
     }
 }
 
-/// The captures each function body was linked to, by function.
 type Linked = FxHashMap<ByAddress<Arc<Mutex<Function>>>, Vec<RcLocal>>;
 
 fn link_block(body: &mut Block, upvalues: &mut Inputs, locals: &FxHashMap<RcLocal, RcLocal>, linked: &mut Linked) {
     for statement in &mut body.0 {
-        // Statements reading a local that is no expression of theirs.
         let apart = matches!(statement, Statement::SetList(_) | Statement::NumForInit(_) | Statement::NumForNext(_)
             | Statement::GenericForInit(_) | Statement::GenericForNext(_));
         if !locals.is_empty() {
@@ -116,11 +112,6 @@ fn link_block(body: &mut Block, upvalues: &mut Inputs, locals: &FxHashMap<RcLoca
                     local.clone()
                 }).collect::<Vec<_>>();
                 if let Some(first) = linked.get(&closure.function) && *first != captures {
-                    // Copies of one statement share their closure's body
-                    // (the structurer copied a tail into several arms). This
-                    // copy captures other locals (each copy of a cell its own,
-                    // `restructure` `copied_cell_renames`), but the body was
-                    // linked to the first copy's: it gets a body of its own.
                     let renames = first.iter().zip(&captures)
                         .filter(|(first, capture)| first != capture)
                         .map(|(first, capture)| (first.clone(), capture.clone()))
@@ -143,12 +134,7 @@ fn link_block(body: &mut Block, upvalues: &mut Inputs, locals: &FxHashMap<RcLoca
     }
 }
 
-/// Links the body of `closure`'s function to its captures (and to `outer`,
-/// renames of locals around it the body reads), and the literals it kept
-/// aside to its locals.
 fn link_closure(closure: &mut crate::Closure, upvalues: &mut Inputs, outer: &FxHashMap<RcLocal, RcLocal>, linked: &mut Linked) {
-    // A function the lifter wrote itself, already in source form, has no
-    // bytecode inputs.
     let inputs = upvalues.get(&closure.function).map_or(&[][..], Vec::as_slice);
     let mut locals: FxHashMap<RcLocal, RcLocal> = inputs.iter().zip(&closure.upvalues).map(|(old, capture)| {
         let (Upvalue::Copy(new) | Upvalue::Ref(new)) = capture;
@@ -189,8 +175,6 @@ mod tests {
     use super::*;
     use crate::{BindingOrigin, Closure, If, Literal, Local, Return, SourceBinding};
 
-    // Exact old bottom-up scheduling, including propagation through descendant
-    // closures and merging diagnostic evidence on every replaced occurrence.
     fn reference(body: &mut Block, upvalues: &Inputs) {
         for statement in &mut body.0 {
             statement.traverse_rvalues(&mut |value| {
@@ -262,9 +246,6 @@ mod tests {
 
     #[test]
     fn copies_capturing_other_cells_get_a_body_each() {
-        // Two copies of one closure statement share the function body; each
-        // captures its own cell (a structurer copy). Each body must read its
-        // own copy's cell once linked.
         let input = RcLocal::default();
         let function = ByAddress(Arc::new(Mutex::new(Function {
             body: vec![Return::new(vec![input.clone().into()]).into()].into(),

@@ -17,6 +17,5 @@ fn shared_return_is_emitted_once_after_the_nested_conditional() {
     let first_person = &source[source.find("firstPersonOffset").unwrap()..source.find("nameOf").unwrap()];
     assert_eq!(first_person.matches("return callback()").count(), 1, "{source}");
     assert!(first_person.contains("if instance and instance.Parent then"), "{source}");
-    // The inner conditional falls through to the shared tail: no `else`.
     assert!(!first_person.contains("else"), "{source}");
 }

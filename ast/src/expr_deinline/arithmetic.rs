@@ -18,9 +18,6 @@ pub(crate) const MAX_PARAMETERS: usize = 255;
 const MAX_NODES: usize = 64;
 const MAX_ATTEMPTS: usize = 8192;
 
-// CaptureSafety is the shared complete capture proof for both expression
-// families. Arithmetic additionally limits attempted matches, independently
-// of the global search budget and without retaining duplicate local owners.
 pub(super) struct AttemptBudget {
     attempts_left: Cell<usize>,
 }
@@ -51,22 +48,15 @@ pub(crate) fn pattern(function: &Function) -> Option<RValue> {
     }
     let params = function.parameters.iter().cloned().collect();
     let mut budget = MAX_NODES;
-    // The helper's own locals are registers no closure of its body shares.
     let result = return_tree(&function.body.0, Some(&params), &mut budget, 0, Some(&|_| false))?;
-    // Reconstruction requires an argument for every parameter. An unused
-    // parameter cannot bind from this pattern, so this is not a callable
-    // candidate and must not veto the optional loop-synthesis pass either.
     let reads = result.values_read();
     if !params.iter().all(|parameter| reads.contains(&parameter)) { return None; }
-    // At least three operators/selection nodes: a simple x * 2 is too generic.
     if operators(&result) < 3 {
         return None;
     }
     Some(result)
 }
 
-/// `captured`: whether code a moved operation runs (a metamethod) may change
-/// a local, so a let may not sink past a read of it.
 fn return_tree(
     stmts: &[Statement],
     params: Option<&FxHashSet<RcLocal>>,
@@ -103,8 +93,6 @@ fn return_tree(
             if let Some(p) = &mut extended { p.insert(local.clone()); }
             let mut result = return_tree(rest, extended.as_ref(), budget, depth + 1, captured)?;
             let destination = Statement::Return(crate::Return::new(vec![result.clone()]));
-            // A let is substituted exactly once and only at an evaluation slot
-            // it can reach. This preserves metamethod order and skipped arms.
             if captured.is_some_and(|captured| !crate::evaluation_order::can_sink(&destination, local, &assign.right[0], &|read: &RcLocal| captured(read))) {
                 return None;
             }
@@ -142,9 +130,6 @@ fn return_tree(
     }
 }
 
-// A private phi/select result has one terminal scalar store per path. An empty
-// arm keeps the declaration's nil. No control/statement follows an arm store,
-// so converting it to an internal return cannot skip a later evaluation.
 fn assigned_result(stmts: &[Statement], result: &RcLocal, params: Option<&FxHashSet<RcLocal>>, budget: &mut usize, depth: usize) -> Option<RValue> {
     if depth > 8 { return None; }
     match stmts {
@@ -187,10 +172,6 @@ fn allowed(value: &RValue, params: Option<&FxHashSet<RcLocal>>, budget: &mut usi
     *budget -= 1;
     match value {
         RValue::Local(local) => params.is_none_or(|params| params.contains(local)),
-        // The formatter renders +/-pi and infinity via math globals. Moving
-        // those apparent literals into another function could change its
-        // environment lookup; they are not closed scalar syntax. NaN literals
-        // are also left out (runtime NaN values in local arguments are fine).
         RValue::Literal(Literal::Number(number)) => {
             number.is_finite() && number.abs().to_bits() != std::f64::consts::PI.to_bits()
         }
@@ -211,7 +192,7 @@ fn allowed(value: &RValue, params: Option<&FxHashSet<RcLocal>>, budget: &mut usi
                 && allowed(&expr.then_value, params, budget)
                 && allowed(&expr.else_value, params, budget)
         }
-        _ => false, // no free captures, globals, calls, constructors, indices or result packs
+        _ => false,
     }
 }
 
@@ -251,7 +232,6 @@ fn unify_tree(
                 let RValue::Binary(and) = &*candidate.left else {
                     return Err(());
                 };
-                // `c and y or n` is `if c then y else n` only for a truthy `y`.
                 if and.operation != BinaryOperation::And
                     || !matches!(
                         &*and.right,
@@ -270,10 +250,6 @@ fn unify_tree(
             }
             _ => return Err(()),
         };
-        // `if not c then a else b` is `if c then b else a` for any `c`: the
-        // helper's guard and its inlined select may disagree on polarity
-        // (`if x > 0.2 then return f(x) end return 0` against
-        // `not (v > 0.2) and 0 or f(v)`).
         let (pattern_condition, pattern_negated) = strip_not(&pattern.condition);
         let (condition, negated) = strip_not(condition);
         let (yes, no) = if pattern_negated == negated { (yes, no) } else { (no, yes) };
@@ -285,7 +261,6 @@ fn unify_tree(
     }
 }
 
-/// A condition without its outer `not`, and whether one was removed.
 fn strip_not(condition: &RValue) -> (&RValue, bool) {
     match condition {
         RValue::Unary(unary) if unary.operation == UnaryOperation::Not => (&unary.value, true),

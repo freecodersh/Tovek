@@ -6,12 +6,6 @@ use crate::{
     op_code::OpCode::*,
 };
 
-/// The constant a DUPTABLE copies must be a table template whose keys are
-/// earlier scalar constants (the loader builds constants in order) and whose
-/// values are scalar constants, `nil` or no value. Luau bakes nothing else into
-/// one: a nested table or a closure would be shared by every copy, which no
-/// constructor spells, so such a chunk is refused here rather than by a panic
-/// in the lifter.
 fn template(id: usize, pc: usize, constants: &[Constant], index: usize) -> Result<(), String> {
     let scalar = |at: usize| matches!(constants.get(at), Some(Constant::Boolean(_)
         | Constant::Number(_) | Constant::Integer(_) | Constant::String(_)
@@ -94,7 +88,6 @@ mod tests {
         assert!(check(vec![ad(LOP_FORGLOOP, 0, 1, 1), nop(), ret()], vec![])
             .unwrap_err().contains("FORGLOOP without FORGPREP"));
         assert!(check(vec![ad(LOP_FORGPREP, 0, 0, 0), ad(LOP_FORGLOOP, 0, 1, 1), nop(), ret()], vec![]).is_ok());
-        // Large loops use JUMP +1; JUMPX target; FORGPREP -2.
         assert!(check(vec![ad(LOP_JUMP, 0, 1, 0), Instruction::E { op_code: LOP_JUMPX, e: 1 },
             ad(LOP_FORGPREP, 0, -2, 0), ad(LOP_FORGLOOP, 0, 1, 1), nop(), ret()], vec![]).is_ok());
     }
@@ -132,10 +125,8 @@ mod tests {
             assert!(check(code, vec![Constant::String(0)]).unwrap_err()
                 .contains("cannot preserve open call results across an operation without a tuple-order proof"));
         }
-        // Pure varargs do not run code before the intervening lookup.
         assert!(check(vec![bc(LOP_GETVARARGS, 2, 0, 0), import(), nop(),
             bc(LOP_CALL, 0, 0, 0), ret()], vec![Constant::String(0)]).is_ok());
-        // An adjacent native consumer retains every result, including zero or nil.
         for consumer in [bc(LOP_CALL, 0, 0, 0), ret(),
             Instruction::BC { op_code: LOP_SETLIST, a: 0, b: 1, c: 0, aux: 1 }] {
             let aux = matches!(consumer, Instruction::BC { op_code: LOP_SETLIST, .. });
@@ -147,20 +138,16 @@ mod tests {
         }
         assert!(check(vec![bc(LOP_CALL, 2, 1, 0), bc(LOP_CLOSEUPVALS, 0, 0, 0),
             bc(LOP_FASTCALL, 0, 0, 0), bc(LOP_CALL, 0, 0, 0), ret()], vec![]).is_ok());
-        // `table.insert(t, f())`: the fallback loads only the consuming CALL's callee.
         let fallback = |target| vec![bc(LOP_CALL, 2, 1, 0), bc(LOP_FASTCALL, 52, 0, 2), import_into(target), nop(),
             bc(LOP_CALL, 0, 0, 0), ret()];
         assert!(check(fallback(0), vec![Constant::String(0)]).is_ok());
         assert!(check(fallback(1), vec![Constant::String(0)]).is_err());
-        // `pcall(g, f())` is the same through FASTPCALL, and `m.max(f())` of a
-        // `local m = math` loads the callee from the alias below the arguments.
         assert!(check(vec![bc(LOP_CALL, 3, 1, 0), bc(LOP_FASTPCALL, 0, 0, 2), import(), nop(),
             bc(LOP_CALL, 0, 0, 0), ret()], vec![Constant::String(0)]).is_ok());
         let member = |target| vec![bc(LOP_CALL, 3, 1, 0), bc(LOP_FASTCALL, 18, 0, 2),
             bc(LOP_GETTABLEKS, target, 0, 0), nop(), bc(LOP_CALL, 1, 0, 0), bc(LOP_RETURN, 1, 0, 0)];
         assert!(check(member(1), vec![Constant::String(0)]).is_ok());
         assert!(check(member(2), vec![Constant::String(0)]).is_err());
-        // NAMECALL performs its lookup after the spreading argument in source too.
         assert!(check(vec![bc(LOP_CALL, 2, 1, 0), bc(LOP_NAMECALL, 0, 1, 0), nop(),
             bc(LOP_CALL, 0, 0, 0), ret()], vec![Constant::String(0)]).is_ok());
     }
@@ -196,7 +183,6 @@ pub(crate) fn validate(chunk: &Chunk) -> Result<(), String> {
         if function.num_parameters > function.max_stack_size {
             return Err(format!("prototype {id}: parameters exceed register stack"));
         }
-        // Branch destinations, for instruction groups that must not be entered midway.
         let mut targets = vec![false; code.len()];
         for (pc, instruction) in code.iter().enumerate().filter(|(pc, _)| starts[*pc]) {
             let error = |what: &str| format!("prototype {id}, pc {pc}: invalid {what}");
@@ -429,8 +415,6 @@ pub(crate) fn validate(chunk: &Chunk) -> Result<(), String> {
                 }
             }
         }
-        // Use the same long-jump trampoline rule as lifting before it builds
-        // the generic-for provenance map, which requires one prep per step.
         let mut paired = vec![false; if generic_loops { code.len() } else { 0 }];
         for pc in (0..paired.len()).filter(|pc| starts[*pc]) {
             if let Instruction::AD { op_code: LOP_FORGPREP | LOP_FORGPREP_INEXT | LOP_FORGPREP_NEXT, a, d, .. } = code[pc] {
@@ -447,8 +431,6 @@ pub(crate) fn validate(chunk: &Chunk) -> Result<(), String> {
                 return Err(format!("prototype {id}, pc {pc}: FORGLOOP without FORGPREP"));
             }
         }
-        // An open result list belongs to one basic block. Lifting consumes it
-        // as a single expression; a branch cannot supply it from another path.
         let mut top = None;
         for pc in (0..code.len()).filter(|pc| starts[*pc]) {
             if targets[pc] { top = None; }
@@ -478,8 +460,6 @@ pub(crate) fn validate(chunk: &Chunk) -> Result<(), String> {
                 _ => {}
             }
         }
-        // The lifter reads a closure with its CAPTURE list, and NAMECALL with the
-        // CALL that uses it, as single units. Compilers always emit them intact.
         let mut captured = vec![false; if units { code.len() } else { 0 }];
         for pc in (0..captured.len()).filter(|pc| starts[*pc]) {
             let error = |what: &str| format!("prototype {id}, pc {pc}: invalid {what}");
@@ -542,10 +522,6 @@ pub(crate) fn validate(chunk: &Chunk) -> Result<(), String> {
     Ok(())
 }
 
-/// The open-argument CALL of a `FASTCALL` or `FASTPCALL` at `pc` whose
-/// fallback only loads that CALL's callee: GETIMPORT, MOVE or GETUPVAL (an
-/// alias), GETTABLEKS of a library alias (`local m = math`), or GETGLOBAL then
-/// GETTABLEKS past 1023 constants. C is the offset to that CALL.
 fn fastcall_fallback_consumer(code: &[Instruction], pc: usize) -> Option<usize> {
     let Instruction::BC { op_code: LOP_FASTCALL | LOP_FASTPCALL, c, .. } = code[pc] else { return None };
     let consumer = pc + 1 + usize::from(c);
@@ -554,7 +530,6 @@ fn fastcall_fallback_consumer(code: &[Instruction], pc: usize) -> Option<usize> 
     while at < consumer {
         let loads_callee = match code[at] {
             Instruction::AD { op_code: LOP_GETIMPORT, a, .. } | Instruction::BC { op_code: LOP_GETGLOBAL | LOP_MOVE | LOP_GETUPVAL, a, .. } => a == callee,
-            // The table is an alias below the arguments or the callee's own register.
             Instruction::BC { op_code: LOP_GETTABLEKS, a, b, .. } => a == callee && b <= callee,
             _ => false,
         };
@@ -573,8 +548,6 @@ pub(crate) fn admit_open_call_order(chunk: &Chunk) -> Result<(), String> {
         let mut open_call = false;
         let mut pc = 0;
         while pc < code.len() {
-            // `table.insert(t, f())` compiles to FASTCALL, then the fallback's
-            // callee load, then the consuming CALL: the source's own order.
             if open_call && let Some(consumer) = fastcall_fallback_consumer(code, pc) {
                 pc = consumer;
             }
@@ -590,9 +563,6 @@ pub(crate) fn admit_open_call_order(chunk: &Chunk) -> Result<(), String> {
                         | LOP_FASTCALL | LOP_FASTCALL1 | LOP_FASTCALL2 | LOP_FASTCALL2K
                         | LOP_FASTCALL3 | LOP_FASTPCALL, .. }
                     | Instruction::E { op_code: LOP_COVERAGE, .. });
-                // A pending call is emitted at its consumer; moving it across a
-                // lookup changes effects, while a scalar snapshot loses tuple arity.
-                // shortcut: register writes also stop recovery, until a bounded operand proof admits them.
                 if !native_consumer && !method_consumer && !inert {
                     return Err(format!("prototype {id}, pc {pc}: cannot preserve open call results across an operation without a tuple-order proof"));
                 }

@@ -7,7 +7,6 @@
 use crate::{Block, LValue, RValue, RcLocal, Select, Statement, Traverse};
 
 pub fn fold_import_callees(body: &mut Block) {
-    // Every fold starts at an alias read once.
     if !crate::functions::any(body, |body| holds_alias(&body.0)) {
         return;
     }
@@ -18,7 +17,6 @@ pub fn fold_import_callees(body: &mut Block) {
     crate::functions::each_inner_first(body, |body| { block(&mut body.0, &census, false, false); });
 }
 
-/// Whether [`block`] finds an alias to fold in one function's statements.
 fn holds_alias(stmts: &[Statement]) -> bool {
     stmts.iter().enumerate().any(|(index, statement)| {
         let mut found = import_alias(statement).is_some_and(|(alias, _)| {
@@ -67,10 +65,8 @@ fn block(stmts: &mut Vec<Statement>, census: &crate::deinline_safety::CaptureSaf
             && crate::deinline::reads_once(&stmts[i + 1..], &alias)
             && !crate::deinline::block_writes_local(&stmts[i + 1..], &alias)
             && if !literal_only && census.constant_import(&path) {
-                // Resolved once when the script loads, it names the same value at any later call.
                 stmts[i + 1..].iter_mut().any(|statement| name_callee(statement, &alias, &path))
             } else {
-                // shortcut: only cross comments/empty statements; extend with an explicit intervening-motion proof.
                 (i + 1..stmts.len()).find(|&at| !matches!(stmts[at], Statement::Comment(_) | Statement::Empty(_)))
                     .is_some_and(|next| can_fold(&stmts[next], &alias, &path, census, literal_only)
                         && name_callee(&mut stmts[next], &alias, &path))
@@ -94,7 +90,6 @@ fn can_fold(statement: &Statement, alias: &RcLocal, path: &RValue,
     } else { ordinary }
 }
 
-/// Restrict this presentation pass to builtin names; this is no purity proof.
 fn import_alias(statement: &Statement) -> Option<(RcLocal, RValue)> {
     let Statement::Assign(assign) = statement else { return None };
     let ([LValue::Local(alias)], [path]) = (assign.left.as_slice(), assign.right.as_slice()) else {
@@ -103,8 +98,6 @@ fn import_alias(statement: &Statement) -> Option<(RcLocal, RValue)> {
     (assign.prefix && crate::deinline_safety::library_import(path)).then(|| (alias.clone(), path.clone()))
 }
 
-/// Replaces the call of `alias` outside closures with a call of `path`;
-/// false if `alias` is not called there.
 fn name_callee(statement: &mut Statement, alias: &RcLocal, path: &RValue) -> bool {
     let rename = |call: &mut crate::Call| {
         let calls_alias = matches!(&*call.value, RValue::Local(local) if local == alias);
@@ -249,7 +242,6 @@ mod tests {
 
     #[test]
     fn a_constant_import_is_named_past_effectful_or_captured_arguments() {
-        // Resolved when the script loads, the callee reads the same value after them.
         let (new, declaration) = alias("new");
         let output = run(vec![declaration, Return::new(vec![call(&new)]).into()]);
         assert!(output.starts_with("return Vector2.new("), "{output}");
@@ -276,7 +268,6 @@ mod tests {
             }))), upvalues: vec![crate::Upvalue::Ref(cell.clone())] };
         let module = Block(vec![Return::new(vec![writer.into()]).into()]);
         let census = crate::deinline_safety::CaptureSafety::new(&module);
-        // A constant import reads the same value past any argument.
         for (argument, allowed) in [
             (Literal::Number(1.0).into(), true),
             (cell.into(), true),
@@ -330,25 +321,21 @@ mod tests {
                 _ => vec![declaration, Call::new(Global::from("observe").into(), vec![]).into(), result],
             };
             let output = run(statements);
-            // shortcut: a call inside a nested block keeps its alias; fold there when it shows up in output.
             assert_eq!(output.starts_with("local new = Vector2.new"), mode != "lookup", "{output}");
         }
     }
 
     #[test]
     fn an_alias_stays_where_its_value_could_differ_or_is_reused() {
-        // Read twice.
         let (new, declaration) = alias("new");
         let output = run(vec![declaration, Return::new(vec![call(&new), call(&new)]).into()]);
         assert!(output.starts_with("local new = Vector2.new"), "{output}");
 
-        // The script assigns `Vector2`.
         let (new, declaration) = alias("new");
         let assignment = Assign::new(vec![LValue::Global(Global::from("Vector2"))], vec![Literal::Nil.into()]);
         let output = run(vec![declaration, assignment.into(), Return::new(vec![call(&new)]).into()]);
         assert!(output.starts_with("local new = Vector2.new"), "{output}");
 
-        // Called only inside a closure, which reads the alias as an upvalue.
         let (new, declaration) = alias("new");
         let function = Function { body: Block(vec![Return::new(vec![call(&new)]).into()]), ..Function::default() };
         let closure = RValue::Closure(Closure {

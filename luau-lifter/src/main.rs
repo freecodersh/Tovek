@@ -6,14 +6,6 @@ mod validate;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-// Global allocator for the `luau-lifter` binary. It lives here (the binary
-// crate), not in the library, so it is NOT inherited by library consumers
-// (`web-server`, the `luau-worker` wasm cdylib). The decompiler is
-// allocator-bound — 2–4M allocations against a 6–9 MB live heap — so mimalloc's
-// per-thread free-lists replace the slow Windows `HeapAlloc` and cut single-file
-// wall time ~1.5–1.7× (measured), byte-identical output. The mimalloc dependency
-// is target-gated off wasm32 (its C source has no wasm build); this binary is
-// never built for wasm, so the static is unconditional there.
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -31,166 +23,93 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Decompile every saved-bytecode `.lua` file in a folder, in parallel.
-    ///
-    /// Each input is a UniversalSynSaveInstance text file (`--` comment header
-    /// then a base64 bytecode blob). The output tree mirrors SRC under OUT with
-    /// every `.lua` renamed to `.luau`.
     DecompileFolder(FolderArgs),
-    /// Decompile a folder, then validate every output with Luau's own parser
-    /// (`luau-analyze`): parse gate + local-scope check + the backgroundMusic
-    /// regression. The native, parallel replacement for `validate_all.sh`.
     ValidateFolder(ValidateArgs),
 }
 
 #[derive(clap::Args, Debug)]
 struct FolderArgs {
-    /// Source directory containing saved-bytecode `.lua` files.
     src: PathBuf,
-    /// Output directory (mirrors SRC; `.lua` -> `.luau`).
     out: PathBuf,
-    /// Force the Roblox client key (203). Redundant with the default; kept for
-    /// parity with the single-file `-e` flag.
     #[arg(short = 'e', long)]
     encoded: bool,
-    /// Decode key: op = op * key % 256. Defaults to 203 (Roblox client
-    /// bytecode), since that is the only thing this pipeline decodes. Pass
-    /// `--key 1` for unencoded Luau bytecode.
     #[arg(short, long, default_value_t = 203)]
     key: u8,
-    /// Worker threads (0 = all logical CPUs).
     #[arg(short, long, default_value_t = 0)]
     threads: usize,
-    /// Print one line per decompiled file.
     #[arg(short, long)]
     verbose: bool,
-    /// Do not reuse generated regular local names across functions in one file.
-    ///
-    /// Loop header names such as `i`, `k`, and `v` remain reusable between loops.
     #[arg(long)]
     dont_reuse_var: bool,
-    /// Disable P1 terminal-helper synthesis (diagnostic/ablation switch).
     #[arg(long)]
     no_synth_helpers: bool,
-    /// Permit relational negation flips without proving operands non-NaN.
-    /// Faster/cleaner output, but changes behavior when either operand is NaN.
     #[arg(long)]
     assume_no_nan: bool,
-    /// Synthesize equivalent fixed-count arithmetic loops (experimental; source loop unknown).
     #[arg(long)]
     synthesize_arithmetic_loops: bool,
-    /// Fail closed when source-like structuring cannot avoid synthetic control
-    /// (the folder driver is already strict by default).
     #[arg(long)]
     strict_no_synthetic_control: bool,
-    /// Permit the certified synthetic dispatcher (diagnostic opt-in).
-    ///
-    /// Ordinary folder runs are strict by default; this switch is an explicit
-    /// compatibility escape hatch for callers that need a semantics-preserving
-    /// dispatcher while investigating an otherwise unstructured function.
     #[arg(long, conflicts_with = "strict_no_synthetic_control")]
     allow_certified_dispatcher: bool,
-    /// Emit immutable static upvalue metadata under OUT/.tovek-analysis.
     #[arg(long)]
     emit_upvalue_analysis: bool,
-    /// Include detailed SSA/storage lineage in analysis (can produce large files).
-    /// Implies --emit-upvalue-analysis.
     #[arg(long)]
     emit_binding_provenance: bool,
-    /// Short source labels while retaining full annotation text in metadata.
     #[arg(long, requires = "emit_binding_provenance")]
     compact_annotations: bool,
-    /// Output style: `default` writes branch statements; `compact` writes a
-    /// scalar select as `if c then a else b`.
     #[arg(long, default_value = "default", value_parser = ["default", "compact"])]
     style: String,
-    /// Write folded constants as `math.pi`, `math.huge` and `Vector3.new(...)`
-    /// when the script never writes those globals or uses getfenv/setfenv.
-    /// Assumes no other script replaces the libraries in its environment.
     #[arg(long)]
     assume_standard_libraries: bool,
-    /// Source extension written by the folder decompiler.
     #[arg(long, default_value = "luau", value_parser = ["lua", "luau"])]
     output_extension: String,
-    /// Volt exporter manifest used to exclude source fallbacks from bytecode analysis.
     #[arg(long)]
     export_manifest: Option<PathBuf>,
-    /// Reuse verified artifacts from an executable/options/context keyed cache.
     #[arg(long)]
     cache_dir: Option<PathBuf>,
-    /// Maximum cache contents in MiB; least recently used entries are evicted.
     #[arg(long, default_value_t = 512, requires = "cache_dir")]
     cache_max_mib: u64,
-    /// Write per-script reconstruction stats (rebuilt calls by kind, helpers,
-    /// de-inline refusals) to this JSON file. Every input is decompiled, so
-    /// no cache may stand in for one.
     #[arg(long, conflicts_with = "cache_dir")]
     stats_json: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
 struct ValidateArgs {
-    /// Source directory containing saved-bytecode `.lua` files.
     src: PathBuf,
-    /// Output directory (mirrors SRC; `.lua` -> `.luau`).
     out: PathBuf,
-    /// Force the Roblox client key (203).
     #[arg(short = 'e', long)]
     encoded: bool,
-    /// Decode key: op = op * key % 256. Defaults to 203 (Roblox client).
     #[arg(short, long, default_value_t = 203)]
     key: u8,
-    /// Worker threads (0 = all logical CPUs).
     #[arg(short, long, default_value_t = 0)]
     threads: usize,
-    /// Print a timing line to stderr.
     #[arg(short, long)]
     verbose: bool,
-    /// Do not reuse generated regular local names across functions in one file.
-    ///
-    /// Loop header names such as `i`, `k`, and `v` remain reusable between loops.
     #[arg(long)]
     dont_reuse_var: bool,
-    /// Disable P1 terminal-helper synthesis (diagnostic/ablation switch).
     #[arg(long)]
     no_synth_helpers: bool,
-    /// Permit relational negation flips without proving operands non-NaN.
-    /// Default is off to preserve exact NaN semantics.
     #[arg(long)]
     assume_no_nan: bool,
-    /// Synthesize equivalent fixed-count arithmetic loops (experimental; source loop unknown).
     #[arg(long)]
     synthesize_arithmetic_loops: bool,
-    /// Fail closed when source-like structuring cannot avoid synthetic control
-    /// (the folder driver is already strict by default).
     #[arg(long)]
     strict_no_synthetic_control: bool,
-    /// Permit the certified synthetic dispatcher (diagnostic opt-in).
     #[arg(long, conflicts_with = "strict_no_synthetic_control")]
     allow_certified_dispatcher: bool,
-    /// Path to `luau-analyze.exe` (overrides LUAU_ANALYZE / --tool-dir / ROOT).
     #[arg(long)]
     analyze: Option<PathBuf>,
-    /// Directory holding `luau-analyze.exe` (used if --analyze is unset).
     #[arg(long)]
     tool_dir: Option<PathBuf>,
-    /// Output style: `default` or `compact` (see `decompile-folder --help`).
     #[arg(long, default_value = "default", value_parser = ["default", "compact"])]
     style: String,
-    /// luau-analyze typechecker: `new` (default, the validate_all.sh parity
-    /// baseline) or `old` (~8x faster, opt-in fast path; diagnostics may differ
-    /// on dirty corpora, so not for CI gating).
     #[arg(long, default_value = "new")]
     solver: String,
 }
 
 fn main() {
-    // One global quiet panic hook for the whole process (see lib.rs). Caught
-    // per-function panics stay silent and the parallel driver stays race-free.
     luau_lifter::install_quiet_panic_hook();
 
-    // Manual pre-dispatch on argv[1] so the legacy single-file invocation
-    // (`luau-lifter <file> [-e] [--script-name X]`) is untouched by clap.
     match std::env::args().nth(1).as_deref() {
         Some("decompile-folder") => match Cli::parse().command {
             Command::DecompileFolder(a) => {
@@ -267,24 +186,15 @@ fn main() {
             }
             _ => unreachable!("argv[1] dispatch guarantees the ValidateFolder variant"),
         },
-        // Route help/version through clap (prints and exits).
         Some("--help") | Some("-h") | Some("--version") | Some("-V") => {
             Cli::parse();
         }
         _ => {
-            // Configure the rayon pool inside `run_single_file` once `--threads`
-            // has been parsed so an explicit thread count is never silently
-            // overridden by an earlier default pool.
             luau_lifter::with_decompile_stack(run_single_file);
         }
     }
 }
 
-/// Select the folder driver's control-flow policy.  A normal folder run is
-/// fail-closed so an `ok` result can never contain the synthetic state-machine
-/// dispatcher.  The explicit allow switch is retained as a diagnostic escape
-/// hatch, while the existing strict flag remains accepted for CLI/API
-/// compatibility.
 fn folder_control_flow_policy(
     strict_requested: bool,
     allow_requested: bool,
@@ -370,21 +280,16 @@ mod policy_tests {
     }
 }
 
-/// The single-file mode's usage line (`luau-lifter --help` lists the folder
-/// subcommands).
 const SINGLE_FILE_USAGE: &str = "usage: luau-lifter <bytecode file> [-e] [-o PATH] [--threads N] [--script-name NAME] \
 [--stats-json PATH] [--style default|compact] [--strict-no-synthetic-control] \
 [--allow-certified-dispatcher] [--dont-reuse-var] [--no-synth-helpers] [--no-deinline] [--assume-no-nan] \
 [--assume-standard-libraries] [--synthesize-arithmetic-loops]\n       luau-lifter --help";
 
-/// Report a bad invocation and exit 2. The process-wide quiet panic hook
-/// swallows panic messages, so an `expect` here exited 101 with nothing said.
 fn usage_error(message: &str) -> ! {
     eprintln!("error: {message}\n{SINGLE_FILE_USAGE}");
     std::process::exit(2);
 }
 
-/// Legacy single-file mode: `luau-lifter <file> [-e] [--script-name NAME]`.
 fn run_single_file() {
     let mut args = std::env::args().skip(1);
     let Some(file_name) = args.next() else { usage_error("expected a bytecode file") };
@@ -464,9 +369,6 @@ fn run_single_file() {
     });
     let mut result =
         luau_lifter::try_decompile_bytecode_with_options(&bytecode, key, script_name.as_deref(), options);
-    // Roblox client bytecode (from getscriptbytecode) encodes its opcodes;
-    // without -e, a file the plain key cannot read is read once more with
-    // the Roblox key before giving up.
     if !encoded
         && let Err(error) = &result
         && error.starts_with("deserialize:")

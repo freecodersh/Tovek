@@ -61,8 +61,6 @@ fn fixture(seed: usize) -> Fixture {
     if seed % 11 == 0 { block.0.push(Assign::new(vec![legacy.clone().into()], vec![global("replacement")]).into()); }
     let captures = if seed & 1 != 0 { vec![Upvalue::Ref(arg.clone()), Upvalue::Copy(captured.clone())] }
         else { vec![Upvalue::Copy(arg.clone()), Upvalue::Ref(captured.clone())] };
-    // Indexed LHS roots, table keys and closure aliases are included by both
-    // capture censuses, but closure body writes retain occurrence semantics.
     block.0.push(Assign::new(vec![Index::new(
         closure(&child_fn, captures), closure(&child_fn, vec![Upvalue::Copy(arg.clone())])).into()],
         vec![crate::Table::new(vec![(Some(closure(&child_fn, vec![])), number(1.0))]).into()]).into());
@@ -115,7 +113,6 @@ type OriginSnapshot = Option<(Vec<std::sync::Arc<crate::node_origins::Input>>, b
 struct Snapshot {
     origins: Vec<OriginSnapshot>, bits: Vec<u64>, locals: Vec<u64>,
     closure_aliases: Vec<usize>, events: Vec<u32>,
-    // Kept outside PartialEq: only the occurrence classes above are compared.
     functions: Vec<usize>,
 }
 impl Snapshot {
@@ -169,8 +166,6 @@ fn snapshot(block: &Block) -> Snapshot {
     result.functions.clear();
     result
 }
-// Independent fixtures have different addresses. Number addresses by first
-// occurrence to retain the complete identity/alias pattern in the Debug shape.
 fn shape(block: &Block) -> String {
     let debug = format!("{block:?}");
     let mut remaining = debug.as_str();
@@ -188,7 +183,6 @@ fn shape(block: &Block) -> String {
     result.push_str(remaining);
     result
 }
-
 
 #[derive(Debug, PartialEq)]
 struct TargetSnapshot { binding: u64, function_class: usize, parameters: Vec<u64>, arithmetic: bool,
@@ -243,9 +237,6 @@ fn complete_shared_capture_proof_implies_legacy_arithmetic_gate() {
         let common = crate::deinline_safety::CaptureSafety::new(&fixture.block);
         assert!(common.complete());
         let legacy = reference::arithmetic::Safety::new(&fixture.block);
-        // The legacy gate refused every reference capture. A cell written
-        // only by its declaration never changes, so the shared proof admits
-        // the ones never assigned again.
         let rebound: Vec<u64> = fixture.block.0.iter().filter_map(|statement| match statement {
             Statement::Assign(assign) if !assign.prefix => Some(assign.left.iter().filter_map(|left| left.as_local().map(RcLocal::stable_id))),
             _ => None,
@@ -347,7 +338,6 @@ fn capture_implication_preserves_all_shallow_statement_domains() {
             }.into(),
             _ => If::new(global("condition"), Block::default(), Block(vec![Return::new(vec![captured_value()]).into()])).into(),
         };
-        // Rebound, so a reference capture anywhere makes it unstable.
         let block = Block(vec![Assign::new(vec![captured.clone().into()], vec![number(0.0)]).into(), statement]);
         let common = crate::deinline_safety::CaptureSafety::new(&block);
         let legacy = reference::arithmetic::Safety::new(&block);

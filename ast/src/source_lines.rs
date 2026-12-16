@@ -82,12 +82,7 @@ pub(crate) fn first_line(item: &Statement) -> Option<u32> {
     }
 }
 
-/// The line a statement ends on, given the line `next` a later one starts on.
-/// No instruction carries an `end` or a closing bracket: they stand on a line
-/// of their own, below the last line of what they close.
 fn last_line(item: &Statement, next: u32) -> Option<u32> {
-    // The line the last statement of `body` ends on and `end` follows; a body
-    // on its header's line is closed there.
     let closed = |body: &crate::Block, header: Option<u32>| -> Option<u32> {
         let last = body.iter().rposition(|item| !matches!(item, Statement::Comment(_)))?;
         let below = || match last.checked_sub(1) {
@@ -95,9 +90,7 @@ fn last_line(item: &Statement, next: u32) -> Option<u32> {
             None => header.filter(|header| next <= header + 2).or(header.map(|header| header + 1)),
         };
         let end = match &body[last] {
-            // No instruction carries its line.
             Statement::Break(_) | Statement::Continue(_) => below()?,
-            // Nor that of a constant stored where paths meet.
             item @ Statement::Assign(_) => last_line(item, next).or_else(below)?,
             item => last_line(item, next)?,
         };
@@ -109,7 +102,6 @@ fn last_line(item: &Statement, next: u32) -> Option<u32> {
             let (then, otherwise) = (node.then_block.lock(), node.else_block.lock());
             match otherwise.as_slice() {
                 [] => closed(&then, header),
-                // Printed as `elseif`, under the one `end`.
                 [chained @ Statement::If(_)] => last_line(chained, next),
                 _ => closed(&otherwise, header),
             }
@@ -142,7 +134,6 @@ fn last_line(item: &Statement, next: u32) -> Option<u32> {
     }
 }
 
-/// The line a value that starts on `start` ends on.
 fn end_of(item: &RValue, start: u32, next: u32) -> u32 {
     let origin = node_origins::value(item);
     let start = origin.and_then(|origin| origin.1.last()).unwrap_or(start);
@@ -156,7 +147,6 @@ fn end_of(item: &RValue, start: u32, next: u32) -> u32 {
                 return end + u32::from(entries.starts.iter().any(|start| *start != Start::SameLine));
             }
             let end = end_of_list(table.0.iter().map(|(_, value)| value), &table.1, start, next);
-            // Entries that carry no line may each have one of their own.
             let count = table.0.len() as u32;
             let spread = start + count + 1;
             if end == start && count > 0 && (count > 1 && next > spread || next == spread + 1) && table.0.iter().all(|(_, value)| leaf(value))
@@ -168,7 +158,6 @@ fn end_of(item: &RValue, start: u32, next: u32) -> u32 {
             let Some(last) = lines.last() else { return start };
             let body = function.body.iter().rev().find(|item| !matches!(item, Statement::Comment(_)))
                 .and_then(|item| last_line(item, next)).unwrap_or(last);
-            // A function that falls off its end returns on its `end`.
             if body >= last && last != start { body + 1 } else { last }
         }
         item => {
@@ -179,7 +168,6 @@ fn end_of(item: &RValue, start: u32, next: u32) -> u32 {
     }
 }
 
-/// How a part of a list starts in the source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Start {
     SameLine,
@@ -197,7 +185,6 @@ pub(crate) struct Entries {
 pub(crate) fn entries(table: &crate::Table) -> Option<Entries> {
     let (mut entries, _) = entry_lines(table)?;
     if entries.starts.iter().all(|start| *start == Start::SameLine) { return None; }
-    // Entries on several lines stand apart from the brackets.
     entries.starts[0] = Start::Line;
     Some(entries)
 }
@@ -207,16 +194,13 @@ pub(crate) fn entries(table: &crate::Table) -> Option<Entries> {
 pub(crate) fn spans_lines(table: &crate::Table, entries: Option<&Entries>, next: Option<u32>) -> Option<bool> {
     if entries.is_some() { return Some(true); }
     let start = table.1.1.first()?;
-    // The stores of entries below the first line carry theirs.
     let stored = |value: &RValue| matches!(value, RValue::Local(_) | RValue::Global(_) | RValue::Index(_) | RValue::Unary(_));
     if table.0.iter().any(|(_, value)| stored(value)) { return Some(false); }
-    // Constants are part of the constructor's template.
     let constant = |value: &RValue| matches!(value, RValue::Literal(_));
     let next = next.filter(|next| *next > start && table.0.iter().all(|(_, value)| constant(value)))?;
     Some(next - start >= table.0.len() as u32 + 2)
 }
 
-/// [`entries`], and the line the last entry ends on.
 fn entry_lines(table: &crate::Table) -> Option<(Entries, u32)> {
     if table.1.parts().is_empty() { return None; }
     let lines: rustc_hash::FxHashMap<u32, u32> = table.1.parts().iter().copied().collect();
@@ -234,7 +218,6 @@ fn entry_lines(table: &crate::Table) -> Option<(Entries, u32)> {
     let mut end = table.1.1.first()?;
     let starts = table.0.iter().enumerate().map(|(index, (_, item))| {
         let next = lines.get(index + 1).copied().flatten().unwrap_or(0);
-        // An entry whose store carries no line has one of its own.
         let line = lines[index].or_else(|| value(item).first().filter(|line| *line >= end)).unwrap_or(end + 1);
         let start = if line <= end { Start::SameLine }
             else if index > 0 && line > end + 1 { Start::AfterBlank }
@@ -250,7 +233,6 @@ fn entry_lines(table: &crate::Table) -> Option<(Entries, u32)> {
 pub(crate) fn ends_in_written_return(body: &crate::Block) -> bool {
     let mut items = body.iter().rev().filter(|item| !matches!(item, Statement::Empty(_) | Statement::Comment(_)));
     let (Some(Statement::Return(ret)), Some(before)) = (items.next(), items.next()) else { return false };
-    // The last one may be the function's end.
     ret.values.is_empty() && !ret.site.last && ret.node_origin.1.first()
         .is_some_and(|line| last_line(before, line).is_some_and(|end| end < line))
 }
@@ -263,7 +245,6 @@ pub(crate) fn ends_in_written_returns(body: &crate::Block) -> bool {
     !ret.site.last && ret.node_origin.1.first().is_some_and(|line| last_line(before, line).is_some_and(|end| end < line))
 }
 
-/// Whether a body is one simple statement on the line of its header.
 fn on_line(body: &crate::Block, header: Option<u32>) -> bool {
     let [item @ (Statement::Return(_) | Statement::Call(_) | Statement::MethodCall(_) | Statement::Assign(_))] = body.as_slice()
         else { return false };
@@ -289,7 +270,6 @@ pub(crate) fn method_on_next_line(call: &crate::MethodCall) -> bool {
         RValue::MethodCall(call) | RValue::Select(Select::MethodCall(call)) => &call.arguments,
         _ => return false,
     };
-    // Entries without lines hide where a constructor ends.
     if !is_chained(call) || matches!(arguments.last(), Some(RValue::Table(_))) { return false; }
     let (Some(start), Some(line)) = (value(&call.value).first(), call.node_origin.1.first()) else { return false };
     line > end_of(&call.value, start, line)
@@ -336,7 +316,6 @@ pub(crate) fn arguments_on_lines(arguments: &[RValue], origin: &node_origins::Or
     })
 }
 
-/// The line a parenthesized or bracketed list ends on.
 fn end_of_list<'a>(items: impl Iterator<Item = &'a RValue>, origin: &node_origins::Origin, start: u32, next: u32) -> u32 {
     let mut first = None;
     let mut end = start;
@@ -346,7 +325,6 @@ fn end_of_list<'a>(items: impl Iterator<Item = &'a RValue>, origin: &node_origin
         end = end.max(end_of(item, line.unwrap_or(start), next));
     }
     if let Some(last) = origin.parts().iter().map(|(_, line)| *line).max() { end = end.max(last); }
-    // Broken after the opening bracket, it closes on a line of its own.
     let broken = match first {
         Some(first) => first > start,
         None => origin.parts().iter().any(|(_, line)| *line > start),
@@ -371,7 +349,6 @@ pub fn seed_statement(statement: &mut Statement, lines: SourceLines) {
     statement.visit_rvalues_mut(&mut |value| { seed_value(value, lines); true });
 }
 
-/// A value that carries no lines and holds none that does.
 fn leaf(value: &RValue) -> bool {
     matches!(value, RValue::Local(_) | RValue::Global(_) | RValue::Literal(_) | RValue::VarArg(_))
 }
@@ -382,8 +359,6 @@ pub(crate) fn compound(statement: &Statement) -> bool {
 }
 
 pub fn statement(statement: &Statement) -> SourceLines {
-    // Fresh control syntax has no reliable header/closing location. Its body
-    // cannot establish where the surrounding source statement began or ended.
     if compound(statement) { return SourceLines::default(); }
     let mut result = crate::node_origins::statement(statement).map_or(SourceLines::default(), |origin| origin.1);
     statement.visit_lvalues(&mut |left| left.visit_rvalues(&mut |item| { result.merge(value(item)); true }));
@@ -400,8 +375,6 @@ pub fn value(item: &RValue) -> SourceLines {
         if let Some(parts) = node_origins::value(item).map(node_origins::Origin::parts) {
             parts.iter().for_each(|&(_, line)| result.merge(SourceLines::at(line)));
         }
-        // A function starts where it is defined (its closure's line): the
-        // copies Luau inlined into it keep their helpers' lines, above it.
         if let RValue::Closure(closure) = item { result.merge(closure.function.lock().source_lines.starting_at(origin)); }
         item.visit_rvalues(&mut |child| { visit(child, result); true });
     }

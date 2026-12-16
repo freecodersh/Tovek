@@ -8,8 +8,6 @@ use luau_lifter::{
 use serde::{Deserialize, Serialize};
 use worker::*;
 
-
-/// Roblox client bytecode decode key (`op = op * key % 256`).
 const CLIENT_KEY: u8 = 203;
 
 #[derive(Deserialize)]
@@ -30,13 +28,10 @@ struct DecompileResponse {
     decompilation: String,
 }
 
-/// One script in a `POST /decompile_batch` request.
 #[derive(Deserialize)]
 struct BatchItem {
-    /// Optional client-chosen correlation token, echoed back (defaults to the index).
     #[serde(default)]
     id: Option<String>,
-    /// base64-encoded bytecode.
     encoded_bytecode: String,
     #[serde(default, alias = "scriptName")]
     script_name: Option<String>,
@@ -44,7 +39,6 @@ struct BatchItem {
 
 #[derive(Deserialize)]
 struct BatchRequest {
-    /// Decode key for every script (default [`CLIENT_KEY`]).
     #[serde(default)]
     key: Option<u8>,
     #[serde(default, alias = "dontReuseVar")]
@@ -56,8 +50,6 @@ struct BatchRequest {
 
 #[derive(Serialize)]
 struct BatchResultItem {
-    /// Zero-based input position (matches the web-server's batch schema, so a
-    /// client can correlate results by index regardless of backend).
     index: usize,
     id: String,
     ok: bool,
@@ -77,8 +69,6 @@ struct BatchResponse {
 const MAX_BATCH_REUSE_ENTRIES: usize = 1024;
 const MAX_BATCH_REUSE_KEY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Retain only bounded, request-local input keys. Results already belong to the
-/// response; duplicate entries copy their payload from the original result.
 fn decompile_batch_items(
     scripts: Vec<BatchItem>,
     reuse_results: bool,
@@ -100,10 +90,6 @@ fn decompile_batch_items(
                 .saturating_add(item.script_name.as_ref().map_or(0, String::capacity));
             let can_retain = contexts.len() < MAX_BATCH_REUSE_ENTRIES
                 && retained_bytes <= MAX_BATCH_REUSE_KEY_BYTES.saturating_sub(key_bytes);
-            // Exact encoded text and the entire script name are conservative
-            // context keys. Decode key and options are shared by this batch.
-            // Hash collisions still compare both strings; nothing is interned
-            // or retained beyond this request.
             match contexts.entry((item.encoded_bytecode, item.script_name)) {
                 Entry::Occupied(entry) => {
                     let previous = &results[*entry.get()];
@@ -143,7 +129,6 @@ fn decompile_batch_items(
     }
 }
 
-/// Essence-based `application/octet-stream` detection (tolerates `; charset=...`).
 fn is_octet_stream(req: &Request) -> bool {
     req.headers()
         .get("Content-Type")
@@ -302,8 +287,6 @@ mod tests {
             input.encoded_bytecode = encoded;
             input
         };
-        // These short keys reserve far more than their lengths. One admitted
-        // key consumes half the byte budget; the second exceeds the remainder.
         let inputs = vec![
             reserved(1, MAX_BATCH_REUSE_KEY_BYTES / 2),
             reserved(2, MAX_BATCH_REUSE_KEY_BYTES / 2 + 1),
@@ -426,8 +409,6 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                 Ok(options) => options,
                 Err(e) => return Response::error(e, 400),
             };
-            // RAW: when the caller declares octet-stream, the body IS the bytecode
-            // (no base64). Otherwise decode base64 as before. Either way, key 203.
             let raw = is_octet_stream(&req);
             let body = req.bytes().await?;
             let bytecode = if raw {
@@ -438,7 +419,6 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                     Err(_) => return Response::error("invalid bytecode", 400),
                 }
             };
-            // `try_*` so malformed bytecode is a clean 422, not a panicked 500.
             match try_decompile_bytecode_with_options(
                 &bytecode,
                 CLIENT_KEY,
@@ -471,9 +451,6 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
             };
             let options = header_options.union(body_options);
 
-            // Single-threaded wasm: decompile sequentially. One bad script becomes a
-            // per-item error (via the `try_*` Result path) rather than aborting the
-            // whole batch.
             let reuse_results = request.scripts.len() > 1
                 && !luau_lifter::requires_fresh_decompilation();
             let response = decompile_batch_items(request.scripts, reuse_results, |bytecode, script_name| {

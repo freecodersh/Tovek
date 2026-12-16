@@ -13,7 +13,6 @@ const CONSTANT_IMPORT: u8 = 4;
 const CONSTANT_TABLE: u8 = 5;
 const CONSTANT_CLOSURE: u8 = 6;
 const CONSTANT_VECTOR: u8 = 7;
-// Added in Luau bytecode version 7+.
 const CONSTANT_TABLE_WITH_CONSTANTS: u8 = 8;
 const CONSTANT_INTEGER: u8 = 9;
 const CONSTANT_CLASS_SHAPE: u8 = 10;
@@ -29,7 +28,6 @@ pub enum Constant {
     Table(Vec<usize>),
     Closure(usize),
     Vector(f32, f32, f32, f32),
-    // A DUPTABLE template that also carries constant values: (key index, constant index).
     TableWithConstants(Vec<(usize, i32)>),
     Integer(i64),
     ClassShape,
@@ -85,7 +83,6 @@ impl Constant {
                 let (input, w) = le_f64(input)?;
                 Ok((input, Constant::VectorD(x, y, z, w)))
             }
-            // count, then per key: varint key index + int32 constant index
             CONSTANT_TABLE_WITH_CONSTANTS => {
                 let (input, pairs) = parse_list(input, |i| {
                     let (i, key) = leb128_usize(i)?;
@@ -94,12 +91,8 @@ impl Constant {
                 })?;
                 Ok((input, Constant::TableWithConstants(pairs)))
             }
-            // isNegative byte, then varint magnitude
             CONSTANT_INTEGER => {
                 let (input, is_negative) = le_u8(input)?;
-                // nom-leb128 0.2 accepts overflowing payload bits in the last
-                // byte. Reject them before a truncated magnitude can pass the
-                // signed-range check (e.g. 2^64 becoming zero).
                 if input.iter().take(9).all(|byte| byte & 0x80 != 0)
                     && input.get(9).is_some_and(|byte| *byte > 1)
                 {
@@ -120,7 +113,6 @@ impl Constant {
                 };
                 Ok((input, Constant::Integer(value)))
             }
-            // class name id, property count, method count, then one varint per member
             CONSTANT_CLASS_SHAPE => {
                 let (input, _class_name_id) = leb128_usize(input)?;
                 let (input, num_properties) = leb128_usize(input)?;

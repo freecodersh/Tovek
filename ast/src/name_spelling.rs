@@ -7,13 +7,6 @@
 //! and counters that never run into a name's own digits (`bit32` -> `bit32_2`,
 //! never `bit322`). Spelling only: nothing here decides whether a name is free.
 
-/// Builtin globals a derived name must not take, even where the script never
-/// reads them. A local `math` or `Vector3` would capture library spellings
-/// later passes print, and a local `type`, `error` or `shared` reads as the
-/// builtin itself. Names source code commonly gives its own locals (`task`,
-/// `time`, `delay`, `wait`) are deliberately absent, and so is `vector`, which
-/// is reserved exactly where vector literals print through it. Sorted, for
-/// binary search.
 const SOFT_RESERVED: &[&str] = &[
     "CFrame", "Color3", "Enum", "Instance", "UDim", "UDim2", "Vector2", "Vector3", "_ENV", "_G",
     "_VERSION", "assert", "bit32", "buffer", "coroutine", "debug", "error", "game", "getfenv",
@@ -156,7 +149,6 @@ pub(crate) fn lower_camel_in_place(chars: &mut [char]) {
         1 => 1,
         _ => {
             let next_lower = word.get(run).is_some_and(char::is_ascii_lowercase);
-            // `IDs`, `NPCsFolder`: a plural `s` belongs to the acronym.
             let plural = word.get(run) == Some(&'s') && !word.get(run + 1).is_some_and(char::is_ascii_lowercase);
             if next_lower && !plural { run - 1 } else { run }
         }

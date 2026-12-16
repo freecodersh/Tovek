@@ -34,16 +34,11 @@ const BYTECODE: &[u8] = include_bytes!("fixtures/closure_captured_nil_init.luaub
 fn closure_captured_nil_init_is_one_variable() {
     let out = luau_lifter::decompile_bytecode(BYTECODE, 1);
 
-    // The defining symptom: a captured connection whose result has no surviving
-    // reader was emitted as a throwaway `local _ = …`.
     assert!(
         !out.contains("local _ ="),
         "regressed: reader-less captured write collapsed to `local _ =`\n{out}"
     );
 
-    // Both connections must be declared once and then plain-assigned (not
-    // re-declared with a fresh `local`), and the closures must reference the
-    // assigned cell.
     assert!(
         out.contains("\tinputEndedConnection = "),
         "missing plain assignment for inputEndedConnection:\n{out}"
@@ -57,9 +52,6 @@ fn closure_captured_nil_init_is_one_variable() {
         "closures must reference the assigned connections, not dead nil locals:\n{out}"
     );
 
-    // There must be no leftover dead `nil` handle that a closure then disconnects
-    // (the pre-fix output declared `local v = nil` / `local v2 = nil` and called
-    // `v:Disconnect()` on them).
     assert!(
         !out.contains("v:Disconnect()") && !out.contains("v2:Disconnect()"),
         "a closure still disconnects a dead nil local:\n{out}"

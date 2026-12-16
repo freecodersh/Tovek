@@ -64,16 +64,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{Block, Index, LValue, Literal, LocalRw, RValue, RcLocal, Select, Statement, Traverse};
 
-/// Stable id-key for an `RcLocal` (mirrors name_locals::local_ptr): identity is
-/// the address of the inner `Arc<Mutex<Local>>`. Two clones of the same local
-/// share the `Arc`, so they share this key.
 fn local_ptr(local: &RcLocal) -> usize {
     &*local.0 .0 as *const _ as usize
 }
 
-/// `true` iff `name` is a valid (non-keyword) Lua identifier. Replicated from
-/// the private `Formatter::is_valid_name` so this module does not couple to the
-/// formatter.
 fn is_valid_name(name: &[u8]) -> bool {
     if name.is_empty() {
         return false;
@@ -93,9 +87,6 @@ fn is_valid_name(name: &[u8]) -> bool {
     !RESERVED_KEYWORDS.contains(&name_str)
 }
 
-/// `true` iff `value` is a legal prefix for a named-function definition: a
-/// Global, a Local, or an index-chain whose every key is a valid-name string.
-/// Replicated from the private `Formatter::is_valid_named_function_prefix`.
 fn is_valid_named_function_prefix(value: &RValue) -> bool {
     match value {
         RValue::Global(_) | RValue::Local(_) => true,
@@ -109,9 +100,6 @@ fn is_valid_named_function_prefix(value: &RValue) -> bool {
     }
 }
 
-/// If `name` is a method-definition LHS (`Prefix.method` with a valid name and a
-/// valid prefix), return `(prefix, method)`. Mirrors
-/// `Formatter::colon_method_target`.
 fn method_target(name: &LValue) -> Option<(&RValue, &str)> {
     let LValue::Index(index) = name else {
         return None;
@@ -125,28 +113,13 @@ fn method_target(name: &LValue) -> Option<(&RValue, &str)> {
     Some((&index.left, std::str::from_utf8(method).ok()?))
 }
 
-/// Module-level facts gathered in a single pre-scan of the whole body tree.
 #[derive(Default)]
 struct ScriptScan {
-    /// For every method definition in the script: methodName -> the set of
-    /// prefixes that define it. Keyed by name (a cheap hashable `String`) because
-    /// `RValue` is only `PartialEq` (it carries an `f64`), so prefixes are
-    /// compared linearly within the (tiny) per-name bucket. `RValue: PartialEq`
-    /// is id-based for locals and structural elsewhere, so prefixes compare
-    /// correctly. Used by receiver signal `sibling_a`.
     sibling_defs: FxHashMap<String, Vec<RValue>>,
-    /// Every method name called colon-style (`<expr>:method(`) anywhere — signal
-    /// `d`.
     colon_call_methods: FxHashSet<Vec<u8>>,
-    /// Every method name called as a *static dot-call* (`Prefix.method(arg, ..)`,
-    /// i.e. a plain `Call` whose callee is `Index{ .., String(method) }`) — used
-    /// to suppress signal `d`.
     static_dot_call_methods: FxHashSet<Vec<u8>>,
-    /// The method definitions, each before those in its own body.
     definitions: Vec<Definition>,
-    /// Prefixes used as a metatable: `P.__index = P`, `setmetatable(_, P)`.
     metatables: Vec<RValue>,
-    /// Prefixes declared as `Base:extend(...)`.
     components: Vec<RValue>,
 }
 
@@ -171,12 +144,6 @@ pub fn recover_methods(block: &mut Block) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pre-scan (read-only): gather sibling defs + colon/static-dot call method names
-// ---------------------------------------------------------------------------
-
-/// `called`: whether the calls here count, as they do but in the closures of
-/// an assignment's targets.
 fn scan_block(block: &Block, called: bool, scan: &mut ScriptScan) {
     for statement in block.iter() {
         scan_statement(statement, called, scan);
@@ -188,7 +155,6 @@ fn scan_statement(statement: &Statement, called: bool, scan: &mut ScriptScan) {
         && let ([left], [RValue::Closure(closure)]) = (assign.left.as_slice(), assign.right.as_slice())
         && let Some((prefix, method)) = method_target(left)
     {
-        // Method definitions (for sibling_a).
         if called {
             let bucket = scan.sibling_defs.entry(method.to_string()).or_default();
             if !bucket.contains(prefix) {
@@ -209,20 +175,14 @@ fn scan_statement(statement: &Statement, called: bool, scan: &mut ScriptScan) {
         }
     }
 
-    // Statement-position colon call: `obj:method(...)`.
     if let Statement::MethodCall(method_call) = statement {
         scan.note_colon_call(method_call, called);
     }
 
-    // Statement-position plain call: `Prefix.method(arg, ..)` (static dot-call).
-    // `statement.rvalues()` only yields the call's *children* (callee + args),
-    // never the `Call` node itself, so it must be matched here directly.
     if let Statement::Call(call) = statement {
         note_static_dot_call(call, called, scan);
     }
 
-    // Expression-position calls inside this statement (descends into nested
-    // closures too — a call there is still "somewhere in the script").
     statement.visit_rvalues(&mut |rvalue| {
         scan_rvalue(rvalue, called, scan);
         true
@@ -235,7 +195,6 @@ fn scan_statement(statement: &Statement, called: bool, scan: &mut ScriptScan) {
         }
     }
 
-    // Recurse into nested blocks.
     for_each_child_block(statement, |child| scan_block(child, called, scan));
 }
 
@@ -248,7 +207,6 @@ fn scan_rvalue(rvalue: &RValue, called: bool, scan: &mut ScriptScan) {
             note_static_dot_call(call, called, scan);
         }
         RValue::Table(table) => define_table_methods(table, scan),
-        // Descend into a closure body so calls nested inside lambdas are seen.
         RValue::Closure(closure) => scan_block(&closure.function.lock().body, called, scan),
         _ => {}
     }
@@ -277,8 +235,6 @@ impl ScriptScan {
     }
 }
 
-/// Record a static dot-call `Prefix.method(arg, ..)` — a plain `Call` whose
-/// callee is `Index{ .., String(method) }` — for signal-`d` suppression.
 fn note_static_dot_call(call: &crate::Call, called: bool, scan: &mut ScriptScan) {
     if let Some((_, table)) = set_metatable(call) {
         scan.note_metatable(table);
@@ -293,18 +249,11 @@ fn note_static_dot_call(call: &crate::Call, called: bool, scan: &mut ScriptScan)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Conversion pass
-// ---------------------------------------------------------------------------
-
-/// What a method is defined on: `Prefix.method = function` or a closure field
-/// of a table constructor, given the names of its closure fields.
 enum Owner {
     Prefix(RValue),
     Fields(std::rc::Rc<FxHashSet<String>>),
 }
 
-/// Methods written as closure fields of a table constructor.
 fn define_table_methods(table: &crate::Table, scan: &mut ScriptScan) {
     fn field_method<'a>(key: &'a Option<RValue>, value: &RValue) -> Option<&'a str> {
         match (key, value) {
@@ -324,7 +273,6 @@ fn define_table_methods(table: &crate::Table, scan: &mut ScriptScan) {
     }
 }
 
-/// The object and the metatable of `setmetatable(object, metatable)`.
 fn set_metatable(call: &crate::Call) -> Option<(&RValue, &RValue)> {
     match (call.value.as_ref(), call.arguments.as_slice()) {
         (RValue::Global(global), [object, table]) if global.0 == b"setmetatable" => Some((object, table)),
@@ -332,12 +280,10 @@ fn set_metatable(call: &crate::Call) -> Option<(&RValue, &RValue)> {
     }
 }
 
-/// What the code of one class tells about its methods.
 struct Class<'a> {
     prefix: &'a RValue,
     component: bool,
     has_methods: bool,
-    /// The fields its methods and constructor use on an object.
     fields: FxHashSet<Vec<u8>>,
 }
 
@@ -377,7 +323,6 @@ impl<'a> Class<'a> {
         if self.component {
             return !matches!(method, "getDerivedStateFromProps" | "validateProps");
         }
-        // A predicate or a conversion takes any value.
         if ["is", "from"].iter().any(|prefix| method.strip_prefix(prefix)
             .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_lowercase()))) {
             return false;
@@ -393,7 +338,6 @@ fn is_constructor(method: &str) -> bool {
     matches!(method, "new" | "New" | "create" | "Create")
 }
 
-/// Whether `test` holds for a statement of `block` or a function created in it.
 fn any_statement(block: &Block, test: &mut dyn FnMut(&Statement) -> bool) -> bool {
     block.any_statement(&mut |statement| {
         let mut found = test(statement);
@@ -402,7 +346,6 @@ fn any_statement(block: &Block, test: &mut dyn FnMut(&Statement) -> bool) -> boo
     })
 }
 
-/// The fields used on an `object`.
 fn note_fields(block: &Block, object: &dyn Fn(&RcLocal) -> bool, fields: &mut FxHashSet<Vec<u8>>) {
     let mut note = |index: &Index| {
         if let (RValue::Local(local), RValue::Literal(Literal::String(key))) = (index.left.as_ref(), index.right.as_ref())
@@ -420,7 +363,6 @@ fn note_fields(block: &Block, object: &dyn Fn(&RcLocal) -> bool, fields: &mut Fx
     });
 }
 
-/// The locals given a metatable, and the fields they are made with.
 fn note_objects(block: &Block, objects: &mut FxHashSet<RcLocal>, fields: &mut FxHashSet<Vec<u8>>) {
     fn note(value: &RValue, objects: &mut FxHashSet<RcLocal>, fields: &mut FxHashSet<Vec<u8>>) {
         match value {
@@ -450,27 +392,21 @@ fn note_objects(block: &Block, objects: &mut FxHashSet<RcLocal>, fields: &mut Fx
     });
 }
 
-/// Evaluate the AND-gate for one method definition and, if it passes, rename
-/// param[0] to `self`.
 fn try_convert_method(definition: &Definition, is_receiver: impl FnOnce(&crate::Function, &RcLocal) -> bool) {
     let function = definition.function.lock();
     let Some(p0) = function.parameters.first() else {
         return;
     };
-    // Recorded parameter spelling outranks a receiver-role inference.
     if p0.0.lock().source_name().is_some_and(|name| name != "self") {
         return;
     }
 
-    // Already a `self` receiver (idempotence / pre-existing) — nothing to do.
     if p0.0 .0.lock().0.as_deref() == Some("self") {
         return;
     }
 
     let p0_key = local_ptr(p0);
 
-    // ---- base gate ----
-    // B2: no OTHER parameter is named "self".
     if function
         .parameters
         .iter()
@@ -484,31 +420,20 @@ fn try_convert_method(definition: &Definition, is_receiver: impl FnOnce(&crate::
         return;
     }
 
-    // ---- base gate, the rest ----
-    // B3: body mentions no local/global "self".
     if block_mentions_self_name(&function.body) {
         return;
     }
-    // B4: no nested closure declaring its own `self` parameter captures/uses
-    // `p0`, otherwise renaming `p0` to `self` would be shadowed by that inner
-    // `self` parameter (changing upvalue reads of `p0` into inner `self` reads).
     if block_shadows_p0_with_self(&function.body, p0_key) {
         return;
     }
-    // B1: param[0] never reassigned in the body.
     if block_writes_local(&function.body, p0_key) {
         return;
     }
 
-    // All gates passed: declare param[0] as `self`. Leave it IN the parameters
-    // Vec — the formatter strips index 0 when rendering colon-form; popping it
-    // would desync param/arg counts.
     p0.0 .0.lock().0 = Some("self".into());
 }
 
-/// Whether a receiver signal fires.
 fn is_receiver(Definition { owner, method, .. }: &Definition, function: &crate::Function, p0: &RcLocal, scan: &ScriptScan) -> bool {
-    // signal d: method called colon-style anywhere, unless also a static dot-call.
     if scan.colon_call_methods.contains(method.as_bytes()) && !scan.static_dot_call_methods.contains(method.as_bytes()) {
         return true;
     }
@@ -524,9 +449,6 @@ struct ReceiverSignals {
     underscore_field: bool,
 }
 
-/// Walk a method body collecting the per-body receiver signals for param[0]
-/// (`p0_key`). Descends into nested blocks AND nested closures (a capture of the
-/// receiver counts).
 fn gather_receiver_signals(
     block: &Block,
     owner: &Owner,
@@ -535,31 +457,25 @@ fn gather_receiver_signals(
     out: &mut ReceiverSignals,
 ) {
     for statement in block.iter() {
-        // signal b: assignment-LHS index whose base is p0 (`p0.field = ..`).
         if let Statement::Assign(assign) = statement {
             for lvalue in &assign.left {
                 if let LValue::Index(index) = lvalue {
                     if rvalue_is_local(&index.left, p0_key) {
                         out.assign_lhs_index = true;
-                        // signal c: written underscore field.
                         if index_key_is_underscore(index) {
                             out.underscore_field = true;
                         }
                     }
-                    // A store's address is read too (`p0:remote(name).OnInvoke = f`).
                     gather_signals_in_rvalue(&index.left, owner, p0_key, scan, out);
                     gather_signals_in_rvalue(&index.right, owner, p0_key, scan, out);
                 }
             }
         }
 
-        // Statement-position method call: `p0:X(...)`.
         if let Statement::MethodCall(method_call) = statement {
             check_sibling_call(method_call, owner, p0_key, scan, out);
         }
 
-        // Expression-position signals (reads of `p0._x`, `p0:X(...)`, nested
-        // closures capturing p0, etc.).
         statement.visit_rvalues(&mut |rvalue| {
             gather_signals_in_rvalue(rvalue, owner, p0_key, scan, out);
             true
@@ -579,17 +495,14 @@ fn gather_signals_in_rvalue(
     out: &mut ReceiverSignals,
 ) {
     match rvalue {
-        // signal c (read): `p0._private`.
         RValue::Index(index) => {
             if rvalue_is_local(&index.left, p0_key) && index_key_is_underscore(index) {
                 out.underscore_field = true;
             }
         }
-        // signal a: `p0:X(...)` where X is a sibling method.
         RValue::MethodCall(method_call) | RValue::Select(Select::MethodCall(method_call)) => {
             check_sibling_call(method_call, owner, p0_key, scan, out);
         }
-        // Descend into nested closures (capture of the receiver counts).
         RValue::Closure(closure) => {
             gather_receiver_signals(
                 &closure.function.lock().body,
@@ -608,8 +521,6 @@ fn gather_signals_in_rvalue(
     });
 }
 
-/// signal a: a colon-call whose receiver is p0 AND whose method is defined on the
-/// SAME prefix as the current method (a genuine `self:otherMethod()` self-call).
 fn check_sibling_call(
     method_call: &crate::MethodCall,
     owner: &Owner,
@@ -629,15 +540,10 @@ fn check_sibling_call(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Small predicates
-// ---------------------------------------------------------------------------
-
 fn rvalue_is_local(rvalue: &RValue, key: usize) -> bool {
     matches!(rvalue, RValue::Local(local) if local_ptr(local) == key)
 }
 
-/// `true` iff the index key is an underscore-prefixed identifier (`p0._private`).
 fn index_key_is_underscore(index: &Index) -> bool {
     matches!(
         index.right.as_ref(),
@@ -646,9 +552,6 @@ fn index_key_is_underscore(index: &Index) -> bool {
     )
 }
 
-/// `true` iff some statement writes the local identified by `key` (full
-/// traversal incl. nested blocks AND nested closures — a write captured in a
-/// lambda still disqualifies B1).
 fn block_writes_local(block: &Block, key: usize) -> bool {
     block.iter().any(|s| statement_writes_local(s, key))
 }
@@ -658,7 +561,6 @@ fn statement_writes_local(statement: &Statement, key: usize) -> bool {
     {
         return true;
     }
-    // Writes nested inside closures captured by this statement.
     if !statement.visit_rvalues(&mut |r| !rvalue_writes_local(r, key))
     {
         return true;
@@ -679,9 +581,6 @@ fn rvalue_writes_local(rvalue: &RValue, key: usize) -> bool {
     !rvalue.visit_rvalues(&mut |child| !rvalue_writes_local(child, key))
 }
 
-/// `true` iff the block mentions any local/global named `"self"` (full traversal
-/// incl. nested blocks and closures). Mirrors the semantics of the formatter's
-/// private `block_mentions_self_name`.
 fn block_mentions_self_name(block: &Block) -> bool {
     block.iter().any(statement_mentions_self_name)
 }
@@ -724,9 +623,6 @@ fn rvalue_mentions_self_name(rvalue: &RValue) -> bool {
         RValue::Global(global) => global.0.as_slice() == b"self",
         RValue::Closure(closure) => {
             let function = closure.function.lock();
-            // A nested closure that itself declares a `self` parameter shadows the
-            // name, so its body's `self` references do not count for the OUTER
-            // method (matches Formatter::rvalue_mentions_self_name).
             !function.parameters.iter().any(local_is_named_self)
                 && block_mentions_self_name(&function.body)
         }
@@ -738,8 +634,6 @@ fn local_is_named_self(local: &RcLocal) -> bool {
     local.0 .0.lock().0.as_deref() == Some("self")
 }
 
-/// `true` iff `block` (including any nested blocks or closures) reads or writes
-/// the local identified by `key`.
 fn block_uses_local(block: &Block, key: usize) -> bool {
     block.iter().any(|s| statement_uses_local(s, key))
 }
@@ -783,9 +677,6 @@ fn rvalue_uses_local(rvalue: &RValue, key: usize) -> bool {
     }
 }
 
-/// `true` iff any nested closure inside `block` declares a parameter named
-/// `"self"` while referencing `p0_key` inside its body (directly or via deeper
-/// closures), which would shadow `p0` if `p0` were renamed to `"self"`.
 fn block_shadows_p0_with_self(block: &Block, p0_key: usize) -> bool {
     block.iter().any(|s| statement_shadows_p0_with_self(s, p0_key))
 }
@@ -829,10 +720,6 @@ fn rvalue_shadows_p0_with_self(rvalue: &RValue, p0_key: usize) -> bool {
         _ => !rvalue.visit_rvalues(&mut |child| !rvalue_shadows_p0_with_self(child, p0_key)),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Child-block traversal
-// ---------------------------------------------------------------------------
 
 fn for_each_child_block(statement: &Statement, mut f: impl FnMut(&Block)) {
     match statement {
@@ -879,7 +766,6 @@ mod tests {
         RValue::Literal(Literal::Number(value))
     }
 
-    /// `Prefix.method = function(params) body end`
     fn method_assignment(
         prefix: RValue,
         method: &str,
@@ -906,7 +792,6 @@ mod tests {
         MethodCall::new(receiver, method.to_string(), arguments).into()
     }
 
-    /// First-parameter name of the method-def assignment at `block[index]`.
     fn first_param_name(block: &Block, index: usize) -> Option<String> {
         let Statement::Assign(assign) = &block.0[index] else {
             panic!("expected assign");
@@ -933,12 +818,8 @@ mod tests {
         name
     }
 
-    // --- conversions ---
-
     #[test]
     fn converts_table_constructor_fields_by_strong_signals_only() {
-        // return { Remote = function(p) end, Connect = function(p) p:Remote() end,
-        //          Changed = function(p) p.Value = 1 end }
         let (remote, connect, changed) = (local("p"), local("p"), local("p"));
         let store = Assign::new(vec![LValue::Index(Index::new(local_value(&changed), string("Value")))], vec![number(1.0)]);
         let table = RValue::Table(crate::Table::new(vec![
@@ -950,14 +831,10 @@ mod tests {
         recover_methods(&mut block);
         let Statement::Return(ret) = &block.0[0] else { unreachable!() };
         let RValue::Table(table) = &ret.values[0] else { unreachable!() };
-        // `Remote` is called with `:` (signal d), `Connect` calls a sibling;
-        // a field store alone does not make a props callback a method.
         let names: Vec<_> = table.0.iter().map(|(_, value)| first_param(value)).collect();
         assert_eq!(names, vec![Some("self".into()), Some("self".into()), Some("p".into())]);
     }
 
-    /// `new` makes objects with `kind`; `describe` uses it, `reset` is unused
-    /// next to a method, `convert` uses a field no object has.
     #[test]
     fn a_class_tells_its_methods() {
         for class in [true, false] {
@@ -1005,7 +882,6 @@ mod tests {
 
     #[test]
     fn a_sibling_call_in_a_store_address_is_a_receiver_signal() {
-        // function T.Handle(p, f) p:Remote().OnInvoke = f end ; function T.Remote(p) end
         let t = global("T");
         let (p, f, p2) = (local("p"), local("f"), local("p"));
         let address = RValue::MethodCall(MethodCall::new(local_value(&p), "Remote".to_string(), vec![]));
@@ -1020,8 +896,6 @@ mod tests {
 
     #[test]
     fn converts_when_sibling_self_call() {
-        // function T.Update(p) p:Helper() end ; function T.Helper(p) end
-        // p:Helper is a sibling method on T -> signal a.
         let t = global("T");
         let p = local("p");
         let p2 = local("p");
@@ -1041,7 +915,6 @@ mod tests {
 
     #[test]
     fn converts_when_underscore_field_read() {
-        // function T.Get(p) return p._value end -> signal c.
         let t = global("T");
         let p = local("p");
         let block = Block(vec![method_assignment(
@@ -1061,7 +934,6 @@ mod tests {
 
     #[test]
     fn converts_when_field_assigned() {
-        // function T.Set(p) p.x = 1 end -> signal b.
         let t = global("T");
         let p = local("p");
         let block = Block(vec![method_assignment(
@@ -1081,8 +953,6 @@ mod tests {
 
     #[test]
     fn converts_when_method_called_colon_style_elsewhere() {
-        // function T.Run(p) ... (no per-body signal) ... and `obj:Run()` somewhere
-        // -> signal d. Body only reads a non-underscore field so b/c/a don't fire.
         let t = global("T");
         let p = local("p");
         let obj = local("obj");
@@ -1106,8 +976,6 @@ mod tests {
 
     #[test]
     fn converts_receiver_deref_inside_nested_closure() {
-        // function T.Get(p) local f = function() return p._x end end -> signal c
-        // fires only by descending into the nested closure.
         let t = global("T");
         let p = local("p");
         let inner = Function {
@@ -1140,15 +1008,8 @@ mod tests {
         assert_eq!(first_param_name(&block, 0).as_deref(), Some("self"));
     }
 
-    // --- correctly kept as dot ---
-
     #[test]
     fn keeps_dot_when_sibling_name_on_different_prefix() {
-        // function T.Update(p) p:Helper() end ; function U.Helper(p) end
-        // `Helper` is defined on U, not on p0's own prefix T, so sibling_a must
-        // NOT fire — this exercises the load-bearing prefix-equality check in
-        // check_sibling_call. "Update" is never colon-called, so signal d is
-        // absent too. T.Update must keep dot (first param stays "p").
         let t = global("T");
         let u = global("U");
         let p = local("p");
@@ -1168,9 +1029,6 @@ mod tests {
 
     #[test]
     fn keeps_dot_for_static_util_calling_roblox_api() {
-        // function Util.Validate(p) p:FindFirstChild("X") end
-        // FindFirstChild is NOT a sibling method on Util -> raw colon-call is
-        // banned, no other signal -> keep dot.
         let util = global("Util");
         let p = local("p");
         let block = Block(vec![method_assignment(
@@ -1190,8 +1048,6 @@ mod tests {
 
     #[test]
     fn keeps_dot_for_public_field_read_only() {
-        // function Vec.Mag(p) return p.X end -> only a public (non-underscore)
-        // field read, no other signal -> keep dot.
         let vec_ = global("Vec");
         let p = local("p");
         let block = Block(vec![method_assignment(
@@ -1211,7 +1067,6 @@ mod tests {
 
     #[test]
     fn keeps_dot_for_value_only_argument() {
-        // function Util.Apply(p) Util.Other(p) end -> p only forwarded as a value.
         let util = global("Util");
         let p = local("p");
         let block = Block(vec![method_assignment(
@@ -1231,7 +1086,6 @@ mod tests {
 
     #[test]
     fn keeps_dot_when_param_reassigned() {
-        // function T.Get(p) p._x ; p = nil end -> B1 fails even though c fires.
         let t = global("T");
         let p = local("p");
         let block = Block(vec![method_assignment(
@@ -1258,7 +1112,6 @@ mod tests {
 
     #[test]
     fn keeps_dot_when_later_param_is_self() {
-        // function T.Get(p, self) p._x end -> B2 fails.
         let t = global("T");
         let p = local("p");
         let self_param = local("self");
@@ -1279,7 +1132,6 @@ mod tests {
 
     #[test]
     fn keeps_dot_when_body_mentions_self() {
-        // function T.Get(p) local self = p ; return p._x end -> B3 fails.
         let t = global("T");
         let p = local("p");
         let self_local = local("self");
@@ -1303,9 +1155,6 @@ mod tests {
 
     #[test]
     fn suppresses_signal_d_when_also_static_dot_call() {
-        // function T.Create(p) return p.X end (only public read) and BOTH a
-        // colon-call `obj:Create()` and a static dot-call `TweenService.Create(x)`
-        // exist -> signal d suppressed, no other signal -> keep dot.
         let t = global("T");
         let p = local("p");
         let obj = local("obj");
@@ -1335,8 +1184,6 @@ mod tests {
 
     #[test]
     fn idempotent() {
-        // Running twice yields the same result, and an already-`self` param is
-        // left alone.
         let t = global("T");
         let p = local("p");
         let block = Block(vec![method_assignment(
@@ -1358,7 +1205,6 @@ mod tests {
 
     #[test]
     fn recurses_into_nested_method_def() {
-        // A method defined inside another function's body is still converted.
         let t = global("T");
         let p = local("p");
         let inner_def = method_assignment(
@@ -1389,7 +1235,6 @@ mod tests {
         .into()]);
         recover_methods(&mut block);
 
-        // Reach into the nested method def and check its first param.
         let Statement::Assign(outer_assign) = &block.0[0] else {
             panic!("expected outer assign");
         };

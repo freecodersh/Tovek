@@ -4,7 +4,6 @@ use crate::{
 
 use std::{fmt, iter};
 
-// shortcut: bound extra allocation syntax to 4096 entries; extend with large-allocation controls.
 pub(crate) const MAX_ALLOCATION_PADDING: usize = 4096;
 
 #[derive(Clone, PartialEq, Default)]
@@ -70,8 +69,6 @@ impl Table {
     /// None as the key means array slot 1, which already exists and is nil.
     pub(crate) fn hash_padding(&self) -> Result<(usize, Option<&RValue>), &'static str> {
         let TableShape::NewTable { hash, array } = self.2 else { return Ok((0, None)); };
-        // shortcut: preserve legacy empty-table output across compiler allocation
-        // prediction; upgrade when empty hash hints have an exact source encoding.
         if hash == 0 || self.0.is_empty() { return Ok((0, None)); }
         let listed = self.hash_keys();
         if listed > hash as usize {
@@ -88,20 +85,10 @@ impl Table {
                 return Ok((padding, Some(key)));
             }
         }
-        // shortcut: no field can carry the padding; print the legacy constructor
-        // (as for empty hash hints) instead of refusing the script; `pairs` order
-        // can then differ from the input. Upgrade with an exact padding spelling.
         Ok((0, None))
     }
 }
 
-/// How the bytecode built a table, which decides the order `next` and
-/// `pairs` visit its keys in: the size of its hash part, and whether a store
-/// of `nil` leaves a key in it. A DUPTABLE copies a template whose keys all
-/// exist before any store; in a NEWTABLE of hash size `hash`, a node whose
-/// value was stored `nil` can be reused by a later colliding insertion.
-/// A table grown past its hash part rehashes, which moves its keys. Layout
-/// is observable, so unlike source locations it participates in AST equality.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TableShape {
     #[default]
@@ -133,22 +120,18 @@ pub fn table_takes_another_key(table: &Table, key: &RValue) -> bool {
                 let slots = table.0.iter().filter(|(key, _)| key.as_ref().is_none_or(|key| table.array_index(key).is_some())).count();
                 let has_list = table.0.iter().any(|(key, _)| key.is_none());
                 if index == slots + 1 && !has_list { return true; }
-                // A nonsequential array key stays explicit and consumes hash syntax.
                 return (!has_list || index == slots + 1)
                     && table.0.iter().filter(|(key, _)| key.is_some()).count() < hash as usize;
             }
             hash
         }
         TableShape::Template { keys } => {
-            // A larger template pre-seeds the added key before any nil store.
             if table.0.iter().any(|(_, value)| !crate::return_types::is_proven_non_nil(value)) {
                 return false;
             }
             TableShape::nodes(keys)
         }
     };
-    // Mixed constructors cannot lower explicit array keys to list items:
-    // doing so shifts the later list stores. Luau counts those keys as hash fields.
     u32::try_from(table.hash_keys() + 1).is_ok_and(|after| after <= capacity)
 }
 
@@ -177,7 +160,6 @@ pub fn stores_record(table: &Table, object: &RcLocal, following: &[Statement]) -
         return false;
     }
     let (mut keys, mut functions) = (0, 0);
-    // shortcut: a key past 256 statements is not seen, scan on if one matters.
     for statement in following.iter().take(256) {
         if let Statement::SetList(list) = statement && list.object_local == *object {
             return false;
@@ -319,7 +301,6 @@ mod tests {
 
     #[test]
     fn explicit_array_keys_without_list_items_leave_the_hash_part_to_the_others() {
-        // `SellRewards = { [1] = ..., [5] = ..., Secret = ... }`: NEWTABLE hash 1, array 5.
         let mut fields: Vec<(Option<RValue>, RValue)> = (1..=5).map(|index| (Some(Literal::Number(f64::from(index)).into()), number())).collect();
         fields.push((Some(Literal::String(b"Secret".to_vec()).into()), number()));
         let t = Table(fields, Default::default(), TableShape::NewTable { hash: 1, array: 5 });
@@ -417,15 +398,9 @@ pub fn is_inert_entry_value(value: &RValue) -> bool {
     matches!(value, RValue::Literal(_))
 }
 
-/// Literal keys a constructor already lists. A later store to one of them
-/// mutates a finished table; folding it would print the key twice, which is
-/// never how a table is written. Hashes keep the check O(1) on long field runs,
-/// and a hit is confirmed against the entries.
 #[derive(Default)]
 pub struct ListedKeys {
     hashes: rustc_hash::FxHashSet<u64>,
-    /// The fields with a key, those of them in the allocated array part
-    /// ([`Table::array_index`]), and the list items.
     keyed: usize,
     array: usize,
     items: usize,
@@ -472,7 +447,6 @@ fn literal_key_hash(key: &RValue) -> Option<u64> {
     let mut hasher = rustc_hash::FxHasher::default();
     match key {
         RValue::Literal(Literal::String(bytes)) => (0u8, bytes).hash(&mut hasher),
-        // `t[0]` and `t[-0]` are the same slot.
         RValue::Literal(Literal::Number(number)) => {
             (1u8, if *number == 0.0 { 0 } else { number.to_bits() }).hash(&mut hasher)
         }
@@ -491,45 +465,10 @@ impl Reduce for Table {
         if crate::is_total_pure(&table) {
             Literal::Boolean(true).into()
         } else {
-            // TODO: remove all members w/o side effects
             table
         }
     }
 }
-
-/*impl Infer for Table {
-    fn infer<'a: 'b, 'b>(&'a mut self, system: &mut TypeSystem<'b>) -> Type {
-        let elements: BTreeSet<_> = self
-            .0
-            .iter_mut()
-            .map(|(f, v)| (f.clone(), v.infer(system)))
-            .collect();
-        let elements: BTreeSet<_> = elements
-            .iter()
-            .filter(|(f, t)| {
-                f.is_some() || !elements.iter().any(|(_, x)| t != x && t.is_subtype_of(x))
-            })
-            .cloned()
-            .collect();
-        let (elements, fields): (BTreeSet<_>, BTreeMap<_, _>) =
-            elements.into_iter().partition_map(|(f, t)| match f {
-                None => Either::Left(t),
-                Some(f) => Either::Right((f, t)),
-            });
-
-        Type::Table {
-            indexer: Box::new((
-                Type::Any,
-                if elements.len() > 1 {
-                    Type::Union(elements)
-                } else {
-                    elements.into_iter().next().unwrap_or(Type::Any)
-                },
-            )),
-            fields,
-        }
-    }
-}*/
 
 impl LocalRw for Table {
     fn visit_local_reads<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
@@ -591,22 +530,6 @@ impl SideEffects for Table {
             .any(|r| r.has_side_effects())
     }
 }
-
-/*impl fmt::Display for Table {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "{{{}}}",
-            self.0
-                .iter()
-                .map(|(key, value)| match key {
-                    Some(key) => format!("{} = {}", key, value),
-                    None => value.to_string(),
-                })
-                .join(", ")
-        )
-    }
-}*/
 
 impl fmt::Display for Table {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {

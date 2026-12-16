@@ -21,7 +21,6 @@ impl CaptureEffects {
     pub fn build(chunk: &Chunk) -> Self {
         match analyze(chunk) {
             Ok((readonly, written)) => Self {
-                // Moving reads on these certificates is proven for version 9.
                 readonly: if chunk.version == 9 { readonly } else { Vec::new() },
                 written,
                 refusal: None,
@@ -63,11 +62,9 @@ fn compute(chunk: &Chunk) -> Result<Vec<Vec<bool>>, &'static str> {
     analyze(chunk).map(|(readonly, _)| readonly)
 }
 
-/// Per prototype and slot: readonly incoming cells and assigned slots.
 type SlotTables = (Vec<Vec<bool>>, Vec<Vec<bool>>);
 
 fn analyze(chunk: &Chunk) -> Result<SlotTables, &'static str> {
-    // Every version decoded captures and assigns upvalues alike.
     if !(4..=14).contains(&chunk.version) {
         return Err("unsupported bytecode version");
     }
@@ -154,9 +151,6 @@ fn analyze(chunk: &Chunk) -> Result<SlotTables, &'static str> {
                                 if b >= parent.max_stack_size {
                                     return Err("capture register");
                                 }
-                                // A REF can share a parent/sibling mutable cell.
-                                // VAL owns a fresh copied cell, even if its source
-                                // register or referenced table changes later.
                                 blocked[target] |= a == 1;
                             }
                             2 => {
@@ -178,8 +172,6 @@ fn analyze(chunk: &Chunk) -> Result<SlotTables, &'static str> {
             pc += 1;
         }
     }
-    // A descendant SETUPVAL also writes each UPVAL ancestor cell. VAL/REF
-    // edges do not alias an incoming parent upvalue through this relation.
     let mut queue: VecDeque<_> = writes
         .iter()
         .enumerate()
@@ -200,9 +192,6 @@ fn analyze(chunk: &Chunk) -> Result<SlotTables, &'static str> {
             queue.push_back(id);
         }
     }
-    // AND over every static constructor, seeded only by copied cells. Cycles
-    // without an established immutable root remain unknown rather than assume
-    // their own conclusion. Each edge is processed at most once per worklist.
     while let Some(parent) = queue.pop_front() {
         for &child in &children[parent] {
             pending[child] -= 1;

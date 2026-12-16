@@ -15,9 +15,6 @@ use crate::function::Function;
 type CaptureSite = (NodeIndex, usize, RcLocal);
 
 fn ref_captures(statement: &Statement) -> impl Iterator<Item = &RcLocal> {
-    // NEWCLOSURE is still a separate assignment at this point. Its child
-    // function is a different CFG; only the parent's capture operands belong
-    // to this lifetime analysis.
     statement
         .as_assign()
         .into_iter()
@@ -60,10 +57,6 @@ fn prove_result(
             continue;
         }
         let range = function.block_pc_range(node)?;
-        // Leaving the original bytecode body ends the source iteration, on a
-        // backedge/continue as well as break. The VM must already have closed
-        // every cell captured on that path. RETURN is checked below because it
-        // closes all open cells itself.
         if node == header || range.start < origin.body_pc || range.start >= origin.step_pc {
             if state == CellState::Open {
                 return None;
@@ -87,8 +80,6 @@ fn prove_result(
                     .iter()
                     .any(|local| old_locals.get(*local) == Some(register))
             {
-                // Closing early and then using/writing/recapturing the VM
-                // register cannot be represented by one source loop binding.
                 return None;
             }
             for local in ref_captures(statement) {
@@ -101,8 +92,6 @@ fn prove_result(
                 returned = true;
                 break;
             }
-            // The lifter has not built nested statement blocks yet. Refuse a
-            // different input dialect rather than silently miss nested uses.
             if matches!(statement, Statement::If(branch)
                 if !branch.then_block.lock().is_empty() || !branch.else_block.lock().is_empty())
                 || matches!(
@@ -123,8 +112,6 @@ fn prove_result(
         if successors.is_empty() {
             return None;
         }
-        // SSA edge arguments have no original VM operation. All original
-        // reads/writes/captures, including CLOSEUPVALS, were checked above.
         work.extend(successors.into_iter().map(|target| (target, state)));
     }
     Some(captures)
@@ -210,8 +197,6 @@ pub(super) fn apply_local_map(function: &mut Function, local_map: &FxHashMap<RcL
         let mut seen = FxHashSet::default();
         while let Some(next) = local_map.get(&local) {
             if !seen.insert(local.clone()) {
-                // Other SSA consumers require acyclic maps. Do not retain a
-                // lifetime certificate if that invariant was violated.
                 function.iteration_capture_proofs.clear();
                 return;
             }

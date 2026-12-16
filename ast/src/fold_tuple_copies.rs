@@ -33,11 +33,9 @@
 //! right = v3
 //! ```
 
-
 use crate::{inline_temps::Usages, Block, LValue, RValue, RcLocal, Statement};
 
 pub fn fold_tuple_copies(block: &mut Block) {
-    // The shape is rare; count usage only when some block contains it.
     if crate::functions::any(block, has_shape) {
         let usage = crate::inline_temps::collect_usage(block);
         crate::functions::each(block, |body, _| fold_block(body, &usage));
@@ -112,7 +110,6 @@ fn fold_block(block: &mut Block, usage: &Usages) {
     }
 }
 
-/// `local t = a; a = b; b = t` for distinct locals: (t, a, b).
 fn swap_shape(statements: &[Statement]) -> Option<(&RcLocal, &RcLocal, &RcLocal)> {
     let [Statement::Assign(save), Statement::Assign(shift), Statement::Assign(restore)] = statements else {
         return None;
@@ -129,13 +126,10 @@ fn swap_shape(statements: &[Statement]) -> Option<(&RcLocal, &RcLocal, &RcLocal)
         .then_some((temporary, first, second))
 }
 
-/// `local t`.
 fn bare(declaration: &crate::Assign) -> bool {
     declaration.prefix && declaration.right.is_empty()
 }
 
-/// The locals `t1, t2, ... = <call or ...>` assigns, if it is that, and
-/// whether it declares them.
 fn tuple(statement: &Statement) -> Option<(bool, Vec<&RcLocal>)> {
     let Statement::Assign(assign) = statement else { return None };
     let [value] = assign.right.as_slice() else { return None };
@@ -154,8 +148,6 @@ fn is_temporary(local: &RcLocal, usage: &Usages, writes: usize) -> bool {
         && usage.get(local).is_some_and(|usage| usage.reads == 1 && usage.writes == writes && !usage.captured)
 }
 
-/// `target = t` for one of `temporaries`: (target, position of `t`). A field
-/// of a local stored on the line of the call (`ok, state.value = f()`) too.
 fn copied_from<'a>(statement: &'a Statement, temporaries: &[&RcLocal], line: Option<u32>) -> Option<(&'a LValue, usize)> {
     let Statement::Assign(copy) = statement else { return None };
     let ([target], [RValue::Local(source)]) = (copy.left.as_slice(), copy.right.as_slice()) else {
@@ -174,14 +166,10 @@ fn copied_from<'a>(statement: &'a Statement, temporaries: &[&RcLocal], line: Opt
     Some((target, temporaries.iter().position(|temporary| *temporary == source)?))
 }
 
-/// The line of a statement.
 fn line(statement: &Statement) -> Option<u32> {
     crate::node_origins::statement(statement).and_then(|origin| origin.1.first())
 }
 
-/// The targets, in declaration order, of a tuple declaration at `index` whose
-/// generated temporaries are each stored once into a distinct local by the
-/// statements right after it and read nowhere else.
 fn targets(stmts: &[Statement], index: usize, usage: &Usages) -> Option<Vec<LValue>> {
     let (true, temporaries) = tuple(&stmts[index])? else { return None };
     let copies = stmts.get(index + 1..=index + temporaries.len())?;
@@ -197,8 +185,6 @@ fn targets(stmts: &[Statement], index: usize, usage: &Usages) -> Option<Vec<LVal
         .then(|| targets.into_iter().map(|target| target.unwrap().clone()).collect())
 }
 
-/// Which of the locals a tuple at `index` assigns the statements right after
-/// it store elsewhere, and where: generated ones the block declares above.
 fn stored(stmts: &[Statement], index: usize, usage: &Usages) -> Option<Vec<(usize, LValue)>> {
     let (false, locals) = tuple(&stmts[index])? else { return None };
     let mut stored: Vec<(usize, LValue)> = Vec::new();

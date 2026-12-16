@@ -32,7 +32,6 @@ fn distributed_guard_recovers_run_without_rewriting_loose_truthiness() {
 
 #[test]
 fn pi_argument_recovers_with_either_numeric_spelling() {
-    // `math.pi` is a constant import, read the same wherever the argument goes.
     for library_spelling in [false, true] {
         let options = DecompileOptions { assume_standard_libraries: library_spelling, ..Default::default() };
         let source = try_decompile_bytecode_with_options(include_bytes!("fixtures/helper_shape_number.luaubc"),

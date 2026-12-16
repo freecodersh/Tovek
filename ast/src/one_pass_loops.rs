@@ -23,7 +23,6 @@ fn unwrap(block: &mut Block) {
             }
             _ => None,
         };
-        // A name of its own could hide one the code after it reads.
         if let Some(body) = body.filter(|body| !body.iter().any(|statement| matches!(statement, Statement::Assign(assign) if assign.prefix))) {
             let length = body.len();
             block.0.splice(index..=index, body);
@@ -38,7 +37,6 @@ fn trivia(statement: &Statement) -> bool {
     matches!(statement, Statement::Comment(_) | Statement::Empty(_))
 }
 
-/// Whether the statement may end the loop body it is in.
 fn exits(statement: &Statement) -> bool {
     match statement {
         Statement::Break(_) | Statement::Continue(_) => true,
@@ -55,7 +53,6 @@ fn never_falls_through(statements: &[Statement]) -> bool {
     }
 }
 
-/// The loop body without its `break`s, the code after each in the other arm.
 fn fold(mut statements: Vec<Statement>) -> Option<Vec<Statement>> {
     let Some(exit) = statements.iter().position(exits) else { return Some(statements) };
     let rest = statements.split_off(exit + 1);

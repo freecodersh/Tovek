@@ -6,8 +6,6 @@ use nom_leb128::leb128_usize;
 #[derive(Debug)]
 pub struct Chunk<'a> {
     pub version: u8,
-    // String bytes stay in the caller's bytecode until lifting finishes. AST
-    // literals and public reports still take ownership of the bytes they need.
     pub string_table: Vec<&'a [u8]>,
     pub functions: Vec<Function>,
     pub main: usize,
@@ -58,9 +56,6 @@ impl<'a> Chunk<'a> {
                 return Function::parse(i, encode_key, version);
             }
 
-            // v12+ prefixes every prototype with its exact encoded size. Parse
-            // only within that slice, then resume at the declared boundary so
-            // unknown trailing fields remain forward-compatible.
             let (input, proto_size) = leb128_usize(i)?;
             if proto_size > input.len() {
                 return Err(nom::Err::Failure(nom::error::Error::new(
@@ -70,9 +65,6 @@ impl<'a> Chunk<'a> {
             }
             let (rest, proto) = take(proto_size)(input)?;
             let (unconsumed, function) = Function::parse(proto, encode_key, version)?;
-            // A declared size smaller than the known proto body is rejected by
-            // Function::parse above. Any remaining bytes are unknown extension
-            // fields and are intentionally skipped at the proto boundary.
             let _extension = unconsumed;
             Ok((rest, function))
         })?;

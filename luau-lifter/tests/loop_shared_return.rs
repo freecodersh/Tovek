@@ -11,9 +11,6 @@
 //! path, phi transfers and closure/capture checks retain their usual proof.
 
 const EVENTS: &[u8] = include_bytes!("fixtures/events_shared_return.luaubc");
-// Source: docs/failure_fixtures/semantic_roundtrip/loop_shared_return.luau,
-// compiled with --binary -O2 -g1 --fflags=false. The semantic runner also
-// compiles and executes all three optimization levels against the original.
 const LOOPS: &[u8] = include_bytes!("fixtures/loop_shared_return.luaubc");
 
 #[test]

@@ -10,9 +10,6 @@ use petgraph::{
 
 use crate::block::{BlockEdge, BranchType};
 
-/// Optional bytecode PC envelope for a lifted CFG block.  Hand-built CFGs may
-/// leave this unset; production Luau lifting records it so provenance-seeded
-/// region proofs can distinguish a loop body from an outer continuation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockPcRange {
     pub start: usize,
@@ -27,7 +24,6 @@ pub struct Function {
     pub is_variadic: bool,
     graph: StableDiGraph<ast::Block, BlockEdge>,
     entry: Option<NodeIndex>,
-    /// Per node index.
     block_pc_ranges: Vec<Option<BlockPcRange>>,
     /// Bytecode-type naming hints for the locals WRITTEN by lifted statements,
     /// keyed by `(block, statement index, index into values_written())`.  Filled
@@ -153,9 +149,6 @@ impl Function {
     /// built an output tree.  Locals and closure-function identities remain
     /// shared, exactly as they do for ordinary AST cloning.
     pub fn deep_clone(&self) -> Self {
-        // Map preserves stable indices, adjacency order and free-slot lists.
-        // Clone each AST weight deeply once; cloning the whole graph first
-        // would build and immediately discard a second copy of every expression.
         Self {
             id: self.id,
             name: self.name.clone(),
@@ -298,7 +291,6 @@ impl Function {
         edges
     }
 
-    // returns previous edges
     pub fn set_edges(
         &mut self,
         node: NodeIndex,
@@ -338,7 +330,6 @@ impl Function {
         }
     }
 
-    // TODO: disable_contracts for production builds
     #[requires(self.has_block(node))]
     pub fn values_read(&self, node: NodeIndex) -> impl Iterator<Item = &RcLocal> {
         self.block(node)
@@ -456,9 +447,6 @@ mod tests {
             assert_eq!(actual.local_capture_bindings, expected.local_capture_bindings);
             for ((node, block), (other, expected_block)) in actual.blocks().zip(expected.blocks()) {
                 assert_eq!(node, other);
-                // If::PartialEq deliberately returns false even for equal
-                // trees. Debug exposes shape/closure identity; origins below
-                // are compared separately because semantic Debug hides them.
                 assert_eq!(format!("{block:?}"), format!("{expected_block:?}"));
                 assert_eq!(origins(block), origins(expected_block));
                 let edges = |function: &Function| function.edges(node).map(|edge|
@@ -466,8 +454,6 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(edges(&actual), edges(&expected));
             }
-            // Probe allocation order after holes: preserving only live topology
-            // is insufficient if a later pass reuses different node/edge slots.
             for _ in 0..12 {
                 let a = actual.new_block();
                 let b = expected.new_block();

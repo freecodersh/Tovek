@@ -29,9 +29,6 @@ struct FunctionContext {
 }
 
 impl FunctionContext {
-    /// Only a receiver rewrite mints a local, and rewriting never creates a
-    /// receiver call in the same function. The name snapshot precedes the
-    /// rewrites of the functions below.
     fn new(block: &mut Block, parameter_count: usize) -> Self {
         let mut reserved = FxHashSet::default();
         crate::rehoist_constants::collect_reserved_identifiers(block, &mut reserved);
@@ -167,9 +164,6 @@ fn take_receiver_call(statement: &mut Statement, local: &RcLocal) -> Option<RVal
     }
 }
 
-/// The name `name_locals` would give the call's result
-/// (`script:WaitForChild("PlayEmote")` -> `playEmote`), else the callee's name
-/// without its verb (`createLabel(...)` -> `label`), else the callee's name.
 fn call_result_hint(value: &RValue) -> Option<String> {
     if let Some(hint) = crate::name_locals::rvalue_hint(value) {
         return sanitize_hint(&hint);

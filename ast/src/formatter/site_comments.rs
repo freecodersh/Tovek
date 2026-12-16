@@ -28,36 +28,23 @@ struct HelperCalls {
     arithmetic: usize,
 }
 
-/// What the walk found: inferred calls per helper binding, and the nodes
-/// (by address; the tree does not move while it prints) whose own values
-/// hold one, a block statement's header node for its header.
 #[derive(Default)]
 struct Census {
     helpers: FxHashMap<u64, HelperCalls>,
     sites: FxHashSet<usize>,
 }
 
-/// The inferred calls of a whole tree, found before emission (a helper's
-/// definition prints before its calls), and where the site comment of the
-/// statement printing now stands.
 #[derive(Clone, Default)]
 pub(crate) struct InferredCalls {
     census: Option<Rc<Census>>,
     site: Site,
 }
 
-/// Where the site comment of the statement printing now stands.
 #[derive(Clone, Copy, Default)]
 pub(crate) enum Site {
-    /// The statement's own values hold no inferred call (or nothing tracks
-    /// them: a layout preview, a rendered sub-expression).
     #[default]
     Off,
-    /// They hold one, and every inferred call printed so far ends a
-    /// commented line; `commented`: some comment is printed already.
     Armed { commented: bool },
-    /// An inferred call printed since: the next line break ends its line
-    /// with the comment, or the statement's end does.
     Pending,
 }
 
@@ -137,8 +124,6 @@ impl InferredCalls {
     }
 }
 
-/// The node a statement's site comment is looked up by: the header node of a
-/// block statement (what `format_if` and friends receive), else the statement.
 fn own_address(statement: &Statement) -> usize {
     match statement {
         Statement::If(r#if) => r#if as *const If as usize,
@@ -170,8 +155,6 @@ fn count_block(block: &Block, census: &mut Census) {
     }
 }
 
-/// Counts the inferred calls in `value`; whether one sits outside nested
-/// function bodies.
 fn count_value(value: &RValue, census: &mut Census) -> bool {
     let mut holds = match value {
         RValue::Call(call) | RValue::Select(Select::Call(call)) => count_call(call, census),
@@ -188,7 +171,6 @@ fn count_value(value: &RValue, census: &mut Census) -> bool {
     holds
 }
 
-/// Counts `call` on its helper when inferred; whether it is.
 fn count_call(call: &Call, census: &mut Census) -> bool {
     if !call.is_inferred() {
         return false;
@@ -201,8 +183,6 @@ fn count_call(call: &Call, census: &mut Census) -> bool {
     true
 }
 
-/// Visits the values a statement evaluates itself, outside its nested blocks:
-/// a block statement's header values, an assignment's target addresses too.
 fn visit_own_values<'a>(statement: &'a Statement, visit: &mut dyn FnMut(&'a RValue)) {
     statement.visit_rvalues(&mut |value| {
         visit(value);
@@ -262,8 +242,6 @@ mod tests {
         Call::new(RValue::Global(Global::from("print")), vec![value]).into()
     }
 
-    /// Each line holding inferred calls ends with one comment, a block
-    /// statement's on its header line; the definition line counts them all.
     #[test]
     fn site_comments_end_their_lines_and_the_definition_counts_every_call() {
         let helper = local("helper");
@@ -293,8 +271,6 @@ mod tests {
         );
     }
 
-    /// A call inside a function body ends that body's line, not the line
-    /// of the statement holding the function.
     #[test]
     fn a_call_in_a_nested_function_marks_its_own_line() {
         let helper = local("helper");
@@ -310,10 +286,6 @@ mod tests {
         );
     }
 
-    /// A call followed by a function or a hugged table goes on past its
-    /// first line: its comment ends that line, not the statement's last one,
-    /// where it would read as a comment on the function. A call nested in the
-    /// function keeps its own.
     #[test]
     fn a_call_that_goes_on_past_its_first_line_comments_that_line() {
         let helper = local("helper");
@@ -335,8 +307,6 @@ mod tests {
         assert_eq!(text.matches("-- inferred equivalent call").count(), 3, "{text}");
     }
 
-    /// Arithmetic matches keep their kind on the definition line; a call to
-    /// a synthesized helper is no inference and carries no comment.
     #[test]
     fn arithmetic_helpers_say_so_and_synthesized_calls_stay_bare() {
         let helper = local("scale");

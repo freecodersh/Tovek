@@ -49,9 +49,6 @@ pub struct MapEvent {
     pub to: u64,
 }
 
-/// Immutable nested-value occurrence in the initial SSA snapshot. Paths refer
-/// to that snapshot only; later syntax is related by bindings/events, never by
-/// assuming a statement index survives mutation.
 #[derive(Debug, Clone)]
 pub struct ValueOrigin {
     pub id: usize,

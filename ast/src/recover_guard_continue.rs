@@ -54,21 +54,10 @@ use crate::{
     UnaryOperation,
 };
 
-/// A single heavy predicate (e.g. a `string.find(...)` call) over an otherwise
-/// trivial body is still worth turning into a guard. Calibrated against
-/// `expression_cost` (a `Call`/`MethodCall` costs 8): ~24 ≈ "more than one call,
-/// or a call plus a comparison", so a lone cheap `if a.b then ...` stays untouched
-/// while a genuinely heavy single condition fires.
 const COND_COST_THRESHOLD: usize = 24;
 
-/// Keep folded guard conditions compact enough to scan at a glance. This is a
-/// condition-leaf cap rather than a statement cap, so re-running the pass cannot
-/// grow an already-folded four-way guard.
 const MAX_MERGED_GUARD_DISJUNCTS: usize = 4;
 
-/// Four syntactically tiny checks are readable on one line; two call-heavy
-/// predicates often are not. The AST cost gate prevents guard folding from
-/// trading vertical noise for an opaque, extremely long condition.
 const MAX_MERGED_GUARD_COST: usize = 48;
 
 /// See module docs.
@@ -76,10 +65,6 @@ pub fn recover_guard_continue(block: &mut Block) {
     crate::functions::each(block, |body, _| process_block(body, false));
 }
 
-/// Recurse into every nested structure to (a) process nested loops/closures and
-/// (b), when this block is a loop body, peel its trailing guard chain. Children
-/// are processed before the current block is peeled, so a hoisted body's nested
-/// loops have already had their own guards recovered.
 fn process_block(block: &mut Block, is_loop_body: bool) {
     for statement in &mut block.0 {
         descend_into(statement);
@@ -92,7 +77,6 @@ fn process_block(block: &mut Block, is_loop_body: bool) {
 
 fn descend_into(statement: &mut Statement) {
     match statement {
-        // An `if` is not a loop body; recurse only to reach nested loops/closures.
         Statement::If(r#if) => {
             process_block(&mut r#if.then_block.lock(), false);
             process_block(&mut r#if.else_block.lock(), false);
@@ -104,36 +88,23 @@ fn descend_into(statement: &mut Statement) {
         Statement::While(r#while) => process_block(&mut r#while.block.lock(), true),
         Statement::NumericFor(numeric_for) => process_block(&mut numeric_for.block.lock(), true),
         Statement::GenericFor(generic_for) => process_block(&mut generic_for.block.lock(), true),
-        // `repeat`: a `continue` that jumps over a body-local read by the `until`
-        // condition is a Luau *compile* error (not caught by the parser-based test
-        // gate), so we never synthesize a `continue` targeting a repeat. We still
-        // descend so nested `for`/`while` loops inside the repeat are recovered.
         Statement::Repeat(repeat) => process_block(&mut repeat.block.lock(), false),
         _ => {}
     }
 }
 
-/// Peel every trailing `if cond then BODY end` from a loop body into guard
-/// clauses. Only the *last* statement can ever be a guard (otherwise the
-/// introduced `continue` would skip the statements after it), so after each hoist
-/// we re-examine the newly exposed tail, collapsing a whole nested staircase.
 fn peel_trailing_guards(body: &mut Vec<Statement>) {
     loop {
         let mut written = None;
         let fire = match body.last() {
             Some(Statement::If(r#if)) => {
                 if !r#if.else_block.lock().0.is_empty() {
-                    false // one-sided guards only; an else branch would be lost
+                    false
                 } else {
                     let then = r#if.then_block.lock();
                     !then.0.is_empty()
-                        // a lone `continue`/`break`/`return` is already the
-                        // idiomatic form — nothing to hoist, keep it
                         && !is_bare_terminator(&then.0)
-                        // `if c then r = -1 break end` is the loop's exit: as a
-                        // guard the body would seem to always end in `break`
                         && !matches!(then.0.last(), Some(Statement::Break(_) | Statement::Return(_)))
-                        // never entangle with goto/label structure
                         && !contains_goto_or_label(&then.0)
                         && {
                             written = written_guards(r#if, &then);
@@ -177,14 +148,9 @@ fn peel_trailing_guards(body: &mut Vec<Statement>) {
             }
             None => body.extend(body_stmts),
         }
-        // loop: the appended BODY tail may itself be a trailing guard
     }
 }
 
-/// Fold a maximal readable prefix of adjacent, one-sided guards that perform
-/// exactly the same terminal action. The conditions remain in their original
-/// left-to-right order, and `or` preserves the original conditional evaluation
-/// of every later predicate (including side effects).
 fn merge_adjacent_terminal_guards(body: &mut Vec<Statement>) {
     if !body.windows(2).any(|pair| guards_have_same_terminal(&pair[0], &pair[1])) {
         return;
@@ -255,10 +221,6 @@ fn merge_guard_run(guards: Vec<Statement>) -> Statement {
     .into()
 }
 
-/// Prefer the positive-source shape `not (a and b)` when every guard predicate
-/// can be inverted without introducing another wrapper. Otherwise retain the
-/// direct `guard1 or guard2` form, which is always exact and usually clearer for
-/// already-positive predicates such as `failedCheck()`.
 fn merge_guard_conditions(conditions: Vec<RValue>) -> RValue {
     if conditions.iter().all(can_invert_guard_cleanly) {
         let mut iter = conditions.into_iter().map(negate);
@@ -356,9 +318,6 @@ fn guards_have_same_terminal(left: &Statement, right: &Statement) -> bool {
     }
 }
 
-/// How many conjuncts each guard of the source tests, where the lines of the
-/// conjuncts and the body are known: a guard's `continue` and `end` take two
-/// lines before what follows it.
 fn written_guards(branch: &If, body: &Block) -> Option<Vec<usize>> {
     let mut conjuncts = Vec::new();
     flatten_and(branch.condition.clone(), &mut conjuncts);
@@ -381,28 +340,12 @@ fn written_guards(branch: &If, body: &Block) -> Option<Vec<usize>> {
     Some(guards)
 }
 
-/// Refusal-by-default: fire only when the rewrite buys readability.
-///
-/// * Gate A (`block_size > 1`) counts AST nodes recursively, so a single but
-///   heavily nested body (one `if/elseif` block of many lines) still qualifies —
-///   de-nesting a real body is always a win.
-/// * Gate B catches a lone heavy predicate (e.g. a `string.find(...)` filter)
-///   even over a tiny body.
-/// * Gate C splits a multi-predicate filter over a trivial body only when the
-///   condition carries an explicit negation (see [`has_negated_conjunct`]). A
-///   conjunction with `not`s is what hand-written source expresses as guard
-///   `continue`s; an all-positive `a and b and c` reads cleanly as one compact
-///   `if`, so those are left as the source author wrote them.
 fn heuristics_fire(condition: &RValue, body: &[Statement]) -> bool {
     block_size(body) > 1
         || expression_cost(condition) > COND_COST_THRESHOLD
         || (conjunct_count(condition) >= 2 && has_negated_conjunct(condition))
 }
 
-/// True when any top-level `and` conjunct is a `not X`. Such a conjunction
-/// (`... and not x and not y`) reads awkwardly positively and is the De-Morgan'd
-/// shape the structurer leaves from a source guard, so it is worth recovering;
-/// an all-positive conjunction is not (over a trivial body — gates A/B still apply).
 fn has_negated_conjunct(condition: &RValue) -> bool {
     match condition {
         RValue::Binary(binary) if binary.operation == BinaryOperation::And => {
@@ -412,10 +355,6 @@ fn has_negated_conjunct(condition: &RValue) -> bool {
     }
 }
 
-/// Build the guard clauses for a hoisted condition. Splits the top-level `and`
-/// spine; a maximal run of adjacent `not X` conjuncts collapses to one
-/// `if X1 or X2 ... then continue end` (De Morgan); every other conjunct becomes
-/// `if negate(c) then continue end`.
 fn build_guards(condition: RValue) -> Vec<Statement> {
     let mut conjuncts = Vec::new();
     flatten_and(condition, &mut conjuncts);
@@ -424,8 +363,6 @@ fn build_guards(condition: RValue) -> Vec<Statement> {
     let mut iter = conjuncts.into_iter().peekable();
     while let Some(conjunct) = iter.next() {
         match strip_not(conjunct) {
-            // `not X` starts a run; greedily absorb following `not Y` conjuncts and
-            // emit a single positive `if X or Y or ... then continue end`.
             Ok(mut disjunction) => {
                 while iter.peek().is_some_and(is_not) {
                     let next = strip_not(iter.next().unwrap()).unwrap();
@@ -443,8 +380,6 @@ fn guard(condition: RValue) -> Statement {
     If::new(condition, Block(vec![Continue {}.into()]), Block::default()).into()
 }
 
-/// Flatten the top-level `and` spine into conjuncts in left-to-right (i.e.
-/// short-circuit) order, regardless of associativity. `or` is never split.
 fn flatten_and(condition: RValue, out: &mut Vec<RValue>) {
     match condition {
         RValue::Binary(binary) if binary.operation == BinaryOperation::And => {
@@ -468,9 +403,6 @@ fn is_not(value: &RValue) -> bool {
     matches!(value, RValue::Unary(unary) if unary.operation == UnaryOperation::Not)
 }
 
-/// `Ok(inner)` when `value` is `not inner` (the caller may start/extend an
-/// `or`-run with `inner`), otherwise `Err(value)` unchanged (the caller emits a
-/// single `negate(value)` guard). Not an error channel — just "was it negated?".
 fn strip_not(value: RValue) -> Result<RValue, RValue> {
     match value {
         RValue::Unary(unary) if unary.operation == UnaryOperation::Not => Ok(*unary.value),
@@ -541,8 +473,6 @@ mod tests {
         If::new(condition, Block(then), Block(els)).into()
     }
 
-    // --- assertion helpers ---
-
     fn loop_body(block: &Block) -> Vec<Statement> {
         match &block.0[0] {
             Statement::GenericFor(gf) => gf.block.lock().0.clone(),
@@ -551,7 +481,6 @@ mod tests {
         }
     }
 
-    /// True iff `stmt` is `if <cond> then continue end` (empty else).
     fn is_continue_guard(stmt: &Statement) -> bool {
         let Statement::If(r#if) = stmt else {
             return false;
@@ -612,7 +541,6 @@ mod tests {
 
     #[test]
     fn demorgan_run_groups_into_single_or_guard() {
-        // if (not f1) and (not f2) then big1(); big2() end  ->  if f1 or f2 then continue end; ...
         let mut block = Block(vec![gen_for(vec![if_then(
             and(not(call_val("f1")), not(call_val("f2"))),
             vec![call_stmt("big1"), call_stmt("big2")],
@@ -638,7 +566,6 @@ mod tests {
 
     #[test]
     fn mixed_condition_groups_negations_and_splits_rest() {
-        // A and (not f1) and (not f2) and (c == d)
         let a = local("a");
         let c = local("c");
         let d = local("d");
@@ -654,7 +581,6 @@ mod tests {
         recover_guard_continue(&mut block);
 
         let body = loop_body(&block);
-        // Four disjuncts fit the readability cap and become one guard + body.
         assert_eq!(body.len(), 2, "one four-way guard + body:\n{}", block);
         assert!(is_continue_guard(&body[0]));
         let condition = guard_condition(&body[0]);
@@ -685,7 +611,6 @@ mod tests {
             block
         );
         assert!(is_continue_guard(&body[0]));
-        // condition is `not (a or b)`
         assert!(matches!(guard_condition(&body[0]),
             RValue::Unary(u) if u.operation == UnaryOperation::Not));
     }
@@ -717,7 +642,6 @@ mod tests {
         let a = local("a");
         let b = local("b");
         let c = local("c");
-        // non-trivial body so gate A fires regardless of the negation gate
         let mut block = Block(vec![gen_for(vec![if_then(
             and(eq(lv(&a), lv(&b)), lv(&c)),
             vec![call_stmt("body1"), call_stmt("body2")],
@@ -737,8 +661,6 @@ mod tests {
 
     #[test]
     fn refuses_positive_conjunction_over_trivial_body() {
-        // `if a and b then oneThing() end` — all-positive, cheap, single-statement
-        // body: source keeps this compact, so we must not churn it into guards.
         let a = local("a");
         let b = local("b");
         let mut block = Block(vec![gen_for(vec![if_then(
@@ -760,8 +682,6 @@ mod tests {
 
     #[test]
     fn fires_negated_conjunction_over_trivial_body() {
-        // `if not f1 and not f2 then oneThing() end` — the De-Morgan'd guard shape;
-        // worth recovering even over a one-statement body.
         let mut block = Block(vec![gen_for(vec![if_then(
             and(not(call_val("f1")), not(call_val("f2"))),
             vec![call_stmt("one")],
@@ -917,8 +837,6 @@ mod tests {
         assert!(matches!(guard.then_block.lock().0.as_slice(),
             [Statement::Return(ret)] if ret.values == vec![lv(&result)]));
 
-        // Keep these locals alive in the constructed function and ensure local
-        // identity does not accidentally affect condition folding.
         let _ = (a, b);
     }
 
@@ -1004,8 +922,6 @@ mod tests {
         assert_eq!(or_disjunct_count(&guard_condition(&body[1])), 1);
     }
 
-    // --- refusal cases ---
-
     #[test]
     fn refuses_trivial_one_liner() {
         let c = local("c");
@@ -1075,7 +991,6 @@ mod tests {
 
         recover_guard_continue(&mut block);
 
-        // no enclosing loop -> nothing peeled
         assert_eq!(block.0.len(), 1);
         assert!(
             !is_continue_guard(&block.0[0]),
@@ -1105,13 +1020,11 @@ mod tests {
         recover_guard_continue(&mut block);
 
         let body = loop_body(&block);
-        // the repeat's own trailing-ish if must be untouched...
         assert!(
             !is_continue_guard(&body[0]),
             "must not synthesize continue targeting a repeat:\n{}",
             block
         );
-        // ...but the nested for must have its guards recovered
         let Statement::GenericFor(gf) = &body[1] else {
             panic!("expected nested for");
         };
@@ -1144,7 +1057,6 @@ mod tests {
             block
         );
         assert!(is_continue_guard(&body[0]));
-        // still guarded by `bad`, not `not bad`
         assert!(matches!(guard_condition(&body[0]), RValue::Local(l) if l == bad));
     }
 
@@ -1198,7 +1110,6 @@ mod tests {
     fn fires_inside_nested_for_with_own_context() {
         let a = local("a");
         let b = local("b");
-        // outer for whose body is just an inner for with a trailing guard
         let inner = gen_for(vec![if_then(
             and(lv(&a), lv(&b)),
             vec![call_stmt("t1"), call_stmt("t2")],
@@ -1207,7 +1118,6 @@ mod tests {
 
         recover_guard_continue(&mut block);
 
-        // outer body: just the inner for (outer's last stmt is a loop, not an if -> untouched)
         let outer = loop_body(&block);
         assert_eq!(outer.len(), 1);
         let Statement::GenericFor(gf) = &outer[0] else {

@@ -36,38 +36,25 @@ use crate::{deinline::kept_constants::Kept, Block, Closure, Function, LocalRw, R
 
 type FnPtr = *const Mutex<Function>;
 
-/// One function literal.
 struct Literal {
-    /// The function around it (`None`: the chunk).
     parent: Option<FnPtr>,
-    /// It may run more than once: in a function, or in a loop of the chunk.
-    /// One made once is one object whether Luau shares it or not.
     repeats: bool,
-    /// The occurrences of each local declared outside it in its code, the
-    /// captures of the literals in it included.
     free: FxHashMap<u64, u32>,
 }
 
-/// Where and how a local is declared.
 #[derive(Clone, Copy)]
 struct Declared {
-    /// The function declaring it (`None`: the chunk).
     home: Option<FnPtr>,
-    /// In the chunk's own code outside any loop.
     top_level: bool,
-    /// Bound to a value Luau folds (a literal, an operation on literals).
     constant: bool,
-    /// Bound to a function literal (`local function f`).
     literal: Option<FnPtr>,
 }
 
-/// Locals by their [`RcLocal::stable_id`].
 #[derive(Default)]
 pub(crate) struct LiteralSharing {
     literals: FxHashMap<FnPtr, Literal>,
     declared: FxHashMap<u64, Declared>,
     written: FxHashSet<u64>,
-    /// The literal each orphan's binder stands for.
     orphans: FxHashMap<u64, FnPtr>,
 }
 
@@ -180,8 +167,6 @@ fn child_block(statement: &Statement, child: u8) -> Option<&Arc<Mutex<Block>>> {
     }
 }
 
-/// A value Luau's constant folding folds: a literal, or an operator over
-/// such values.
 fn folds(value: &RValue) -> bool {
     match value {
         RValue::Literal(_) => true,
@@ -191,24 +176,16 @@ fn folds(value: &RValue) -> bool {
     }
 }
 
-/// The two rules Luau may share a literal under: `-g0`/`-g1` fold a constant
-/// local away; `-g2` keeps it as a capture.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Debug {
     FoldsConstants,
     KeepsConstants,
 }
 
-/// One walk of the tree: the literals, their parents and code, every
-/// declaration and write.
 struct Census<'a> {
     sharing: &'a mut LiteralSharing,
-    /// Each literal's occurrences of locals, sorted out once every
-    /// declaration is known.
     occurrences: Vec<(FnPtr, Vec<u64>)>,
     visited: FxHashSet<FnPtr>,
-    /// Constants whose declarations are out of the tree, right before the
-    /// statement with the closure that captures them.
     kept: &'a Kept,
 }
 
@@ -224,8 +201,6 @@ impl Census<'_> {
         }
     }
 
-    /// The literals `scope` kept aside, each declared there once its binder
-    /// is read; made where the function runs, so perhaps more than once.
     fn orphans(&mut self, orphans: &[(RcLocal, Closure)], scope: Option<FnPtr>) {
         for (binder, closure) in orphans {
             let orphan = Arc::as_ptr(&closure.function.0);
@@ -263,7 +238,6 @@ impl Census<'_> {
                 _ => {}
             });
             match statement {
-                // Reads that are no expressions.
                 Statement::SetList(list) => occurrences.push(list.object_local.stable_id()),
                 Statement::GenericForNext(next) => occurrences.push(next.control.stable_id()),
                 _ => {}
@@ -352,13 +326,10 @@ impl LiteralSharing {
         sharing
     }
 
-    /// Whether Luau shares literal `pointer` as printed now, under `debug`.
     fn shared(&self, pointer: FnPtr, debug: Debug, memo: &mut FxHashMap<(FnPtr, Debug), bool>) -> bool {
         if let Some(&shared) = memo.get(&(pointer, debug)) {
             return shared;
         }
-        // A literal reached again through its own captures: Luau checks a
-        // literal bound to the local it captures as shared.
         memo.insert((pointer, debug), true);
         let Some(literal) = self.literals.get(&pointer) else { return false };
         let shared = literal
@@ -370,7 +341,6 @@ impl LiteralSharing {
         shared
     }
 
-    /// Whether literal `pointer` capturing `local` may still be shared.
     fn shareable(&self, local: u64, pointer: FnPtr, debug: Debug, memo: &mut FxHashMap<(FnPtr, Debug), bool>) -> bool {
         let Some(declared) = self.declared.get(&local) else { return false };
         if self.written.contains(&local) {
@@ -392,7 +362,6 @@ impl LiteralSharing {
         for (locals, sign) in [(added, 1), (removed, -1)] {
             for local in locals {
                 *deltas.entry(local.stable_id()).or_default() += sign;
-                // An orphan's binder read: its literal's captures are.
                 if let Some(orphan) = self.orphans.get(&local.stable_id()).and_then(|pointer| self.literals.get(pointer)) {
                     for (&capture, &count) in &orphan.free {
                         if count > 0 {
@@ -402,8 +371,6 @@ impl LiteralSharing {
                 }
             }
         }
-        // The occurrence counts each changed local takes in each literal
-        // from `function` out to the local's declaration.
         let local_to_rewrite: FxHashSet<u64> = local_to_rewrite.iter().map(RcLocal::stable_id).collect();
         let mut changes: Vec<(FnPtr, u64, u32)> = Vec::new();
         let mut affected: Vec<FnPtr> = Vec::new();
@@ -430,8 +397,6 @@ impl LiteralSharing {
         if changes.is_empty() {
             return true;
         }
-        // Only a capture gained or lost can change a verdict, and only one of
-        // a literal made more than once can be seen.
         let verdicts = |sharing: &Self, affected: &[FnPtr]| -> Vec<(bool, bool)> {
             let mut memo = FxHashMap::default();
             affected
@@ -486,11 +451,6 @@ mod tests {
         assign.into()
     }
 
-    /// `local selected; local function read() return selected end;
-    /// selected = {}; local function nested() return function() return
-    /// selected end end`: the inner literal captures the written `selected`
-    /// (new on every run). Rebuilt as `return read()` it would capture only
-    /// `read`, a top-level local never written: shared. Refused.
     #[test]
     fn a_rewrite_making_a_fresh_literal_shared_is_refused() {
         let selected = local("selected");
@@ -508,18 +468,12 @@ mod tests {
         let mut sharing = LiteralSharing::of(&body, &[], &Kept::default());
         let none = FxHashSet::default();
         assert!(!sharing.admit(Some(inner_ptr), &[selected.clone()], &[read.clone()], &none));
-        // A rewrite keeping a written capture keeps it new.
         assert!(sharing.admit(Some(inner_ptr), &[], &[read.clone()], &none));
         let _ = outer_ptr;
         let call = Call::new(read.clone().into(), vec![]);
         let _ = call;
     }
 
-    /// `local function outer(k) local function step(t) ... return k end;
-    /// return function(t) <copy of step without `return k`> end end`: the
-    /// literal captures nothing (shared); rebuilt as `step(t)` it would
-    /// capture `step`, bound to a literal capturing the parameter `k`: new on
-    /// every run. Refused; a top-level helper is shareable and admitted.
     #[test]
     fn a_rewrite_making_a_shared_literal_fresh_is_refused() {
         let k = local("k");

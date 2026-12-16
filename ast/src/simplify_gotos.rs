@@ -8,19 +8,6 @@ use crate::{
     Traverse, Unary, While,
 };
 
-// ===================================================================
-// Deep clone — duplicating a goto's continuation must not share the
-// `Arc<Mutex<Block>>`/closure containers with the original, or later
-// passes (LocalDeclarer, naming) would see aliased mutable state.
-// `RcLocal`s ARE shared on purpose: the copy must reference the same
-// variables. Regions containing closure literals are never cloned
-// (see `seq_duplicable`), so the closure arm keeps the shared handle.
-// (NB: a NESTED closure is deliberately NOT deep-cloned here — callers that
-// need to mutate a closure tree after identity maps have been consumed use a
-// dedicated clone. Keeping this generic goto clone shallow preserves the
-// identity-sharing contract expected by the earlier linking/de-inline passes.)
-// ===================================================================
-
 /// `pub(crate)` so AST passes can duplicate structured blocks without sharing
 /// mutable block containers. Rebuilds nested `Arc<Mutex<Block>>` sub-blocks
 /// (`dc_arc`); nested CLOSURE Arcs stay shared (`dc_rvalue` catch-all) so the
@@ -102,9 +89,6 @@ fn dc_rvalue(rvalue: &RValue) -> RValue {
             Select::MethodCall(method_call) => Select::MethodCall(dc_method_call(method_call)),
             Select::VarArg(v) => Select::VarArg(v.clone()),
         }),
-        // Local/Global/Literal/VarArg/Closure: shared handle. A nested closure keeps its
-        // shared `Function` Arc on purpose — later passes key on its `Arc::as_ptr`
-        // identity (see the header note), so a fresh Arc would panic.
         _ => rvalue.clone(),
     };
     if let (Some(source), Some(target)) = (crate::node_origins::value(rvalue), crate::node_origins::value_mut(&mut copy)) {
@@ -164,8 +148,6 @@ fn dc_stmt(statement: &Statement) -> Statement {
             values: set_list.values.iter().map(dc_rvalue).collect(),
             tail: set_list.tail.as_ref().map(dc_rvalue),
         }),
-        // Goto/Label/Break/Continue/Comment/Empty/Close and unused for-internals
-        // hold no nested block containers, so a shallow clone is already deep.
         _ => statement.clone(),
     };
     if let (Some(source), Some(target)) = (crate::node_origins::statement(statement), crate::node_origins::statement_mut(&mut copy)) {
@@ -174,10 +156,6 @@ fn dc_stmt(statement: &Statement) -> Statement {
     copy
 }
 
-// ===================================================================
-// Region analysis
-// ===================================================================
-
 fn is_terminator(statement: &Statement) -> bool {
     matches!(
         statement,
@@ -185,10 +163,6 @@ fn is_terminator(statement: &Statement) -> bool {
     )
 }
 
-// A region is safe to duplicate unless it contains an upvalue-closing `Close`
-// or the lowering-internal for-loop nodes (which assume a single occurrence).
-// Closures ARE allowed: duplicating shares the function `Arc`, which keeps
-// upvalue linking (keyed by that Arc) working and is idempotent.
 fn seq_duplicable(stmts: &[Statement]) -> bool {
     stmts.iter().all(|s| match s {
         Statement::Close(_)
@@ -207,18 +181,8 @@ fn seq_duplicable(stmts: &[Statement]) -> bool {
     })
 }
 
-// Rough statement count (descending into nested blocks and closure bodies) used
-// to avoid duplicating very large continuations, which would bloat the output.
 fn seq_size(stmts: &[Statement]) -> usize {
     fn rvalue_size(_r: &RValue) -> usize {
-        // A `Closure`'s body is decompiled by its OWN per-function pass, which is
-        // ordered strictly AFTER this (enclosing) function in the serial lift
-        // order — so when `simplify_gotos` runs here the child body is always
-        // still empty and contributed 0. Returning 0 directly preserves that
-        // exactly while NOT locking the child's `Arc<Mutex<Block>>`: under the
-        // parallelized per-function loop the child may be decompiling
-        // concurrently, and reading its half-written body would be a race that
-        // makes goto-duplication (and thus the output) scheduling-dependent.
         0
     }
     stmts
@@ -241,16 +205,12 @@ fn seq_size(stmts: &[Statement]) -> usize {
 
 const MAX_DUP_SIZE: usize = 200;
 
-// Does this sequence contain a break/continue that targets an *enclosing* loop
-// (i.e. not nested inside a loop within the sequence)? If so it can only be
-// duplicated into a site that is itself inside a loop.
 fn seq_needs_loop(stmts: &[Statement]) -> bool {
     stmts.iter().any(|s| match s {
         Statement::Break(_) | Statement::Continue(_) => true,
         Statement::If(f) => {
             seq_needs_loop(&f.then_block.lock().0) || seq_needs_loop(&f.else_block.lock().0)
         }
-        // a loop captures its own break/continue
         Statement::While(_)
         | Statement::Repeat(_)
         | Statement::NumericFor(_)
@@ -313,8 +273,6 @@ fn seq_contains_label_or_other_goto(stmts: &[Statement], allowed_goto: &str) -> 
     })
 }
 
-// Rename labels *defined* within `stmts` to fresh names (and rewrite the gotos
-// inside `stmts` that target them) so an inlined copy never duplicates a label.
 fn relabel(stmts: &mut [Statement], rename: &FxHashMap<String, String>) {
     for s in stmts.iter_mut() {
         match s {
@@ -341,34 +299,16 @@ fn relabel(stmts: &mut [Statement], rename: &FxHashMap<String, String>) {
     }
 }
 
-// ===================================================================
-// The pass
-// ===================================================================
-
 struct GotoFixer {
-    // label name -> the statement sequence that executes starting at the label,
-    // continued (across fall-through) until a hard terminator.
     continuations: FxHashMap<String, Vec<Statement>>,
-    // If a continuation ends with a synthesized loop-body fall-through
-    // `continue`, this records which loop owns that continue.
     continue_owner: FxHashMap<String, usize>,
-    // Labels whose resolved continuation reaches the synthetic fall-through of
-    // a finite `for`.  An edge emitted after that owner loop has already
-    // exhausted must execute the shared tail once and then resume at the edge's
-    // own continuation; it must not retry the iterator.  This provenance is
-    // distinct from a source-level goto into a loop (which Luau cannot express).
     exhausted_for_tail: FxHashSet<String>,
-    // Function-wide across every fixpoint iteration.  A copied continuation can
-    // itself expose a goto only on the next snapshot, so resetting freshness per
-    // iteration can collide with an earlier `dupN` and silently retarget edges.
     reserved_labels: FxHashSet<String>,
     fresh_counter: usize,
     loop_counter: usize,
 }
 
 impl GotoFixer {
-    // Take statements until (and including) the first top-level terminator;
-    // if none, fall through to `after`.
     fn resolve(stmts: &[Statement], after: &[Statement]) -> Vec<Statement> {
         let mut out = Vec::new();
         for s in stmts {
@@ -424,9 +364,6 @@ impl GotoFixer {
                         current_loop,
                     );
                 }
-                // Falling off a loop body re-enters that loop. Only a finite
-                // numeric/generic for also has an exhausted continuation that
-                // can own an outside shared-tail edge.
                 Statement::While(w) => {
                     let loop_id = self.next_loop_id();
                     self.collect(&w.block.lock(), &[Continue {}.into()], false, Some(loop_id));
@@ -491,9 +428,6 @@ impl GotoFixer {
         copy
     }
 
-    // Replaces each eliminable `goto` with a copy of its continuation. `after`
-    // is the continuation of the current block (terminator-ended); `in_loop`
-    // tracks whether the current scope is inside a loop.
     fn rewrite(
         &mut self,
         block: &mut Block,
@@ -616,14 +550,10 @@ impl GotoFixer {
     }
 }
 
-// A continuation safe to inline outside its loop: its only loop-control is the
-// single trailing `continue` (the synthesized fall-through), which gets swapped
-// for the inline site's own continuation.
 fn trailing_continue_only(cont: &[Statement]) -> bool {
     matches!(cont.last(), Some(Statement::Continue(_))) && !seq_needs_loop(&cont[..cont.len() - 1])
 }
 
-/// The value an assignment gives the local `next` branches on.
 fn constant_condition(statement: &Statement, next: &Statement) -> Option<bool> {
     let (Statement::Assign(assign), Statement::If(branch)) = (statement, next) else { return None };
     match (&assign.left[..], &assign.right[..], &branch.condition) {
@@ -633,10 +563,6 @@ fn constant_condition(statement: &Statement, next: &Statement) -> Option<bool> {
     }
 }
 
-// Tail duplication can leave `x = <bool>` immediately followed by `if x then ...`,
-// where the condition is now constant. Replace such an `if` with the branch that
-// actually runs, dropping the dead one. Pure cleanup — the assignment is kept in
-// case `x` is read elsewhere.
 fn fold_constant_conditions(block: &mut Block) {
     for s in block.0.iter_mut() {
         match s {
@@ -658,14 +584,10 @@ fn fold_constant_conditions(block: &mut Block) {
     let mut it = block.0.split_off(first).into_iter().peekable();
     let out = &mut block.0;
     while let Some(s) = it.next() {
-        // Is `s` a `x = <bool>` whose value the next `if x` tests?
         let taken = it.peek().and_then(|next| constant_condition(&s, next));
         out.push(s);
         let Some(b) = taken else { continue };
 
-        // Only fold when it stays valid: either the chosen branch doesn't end in
-        // a terminator, or the `if` is the last statement (so nothing illegally
-        // follows the inlined `return`/`break`/`continue`).
         let terminates = if let Some(Statement::If(f)) = it.peek() {
             let branch = if b { &f.then_block } else { &f.else_block };
             matches!(branch.lock().0.last(), Some(last) if is_terminator(last))
@@ -674,7 +596,7 @@ fn fold_constant_conditions(block: &mut Block) {
         };
         let if_stmt = it.next().unwrap();
         if terminates && it.peek().is_some() {
-            out.push(if_stmt); // not safe to fold; keep the (still-correct) if
+            out.push(if_stmt);
         } else if let Statement::If(f) = if_stmt {
             let branch = if b { f.then_block } else { f.else_block };
             out.extend(std::mem::take(&mut branch.lock().0));
@@ -719,29 +641,6 @@ fn remove_dead_labels(block: &mut Block, targets: &FxHashSet<String>) {
         }
     }
 }
-
-// ===================================================================
-// Forward-edge structuring without tail duplication
-// ===================================================================
-//
-// Tail duplication is the cleanest representation for a small continuation,
-// but deliberately stops at `MAX_DUP_SIZE` to avoid turning one cross-edge into
-// hundreds or thousands of repeated source lines.  A forward goto whose label
-// is in the same lexical block has a compact structured representation instead:
-// use a one-bit escape flag and guard only the statements the jump skips.
-//
-//     if C then goto L end; A; ::L::; B
-//
-// becomes
-//
-//     escaped = false
-//     if C then escaped = true end
-//     if not escaped then A end
-//     B
-//
-// The recursive rewrite propagates an escape through nested loops with `break`;
-// this is effectively a single-target, zero-dispatch Relooper Multiple region.
-// It is both smaller and more readable than duplicating a large `B` tail.
 
 fn set_local_number(local: &RcLocal, value: usize) -> Statement {
     Assign::new(vec![LValue::Local(local.clone())], vec![
@@ -799,11 +698,8 @@ impl EscapeMode<'_> {
 
 #[derive(Clone, Copy)]
 enum EscapeBoundary {
-    /// Reaching the end of this lexical sequence is enough to reach the target.
     FallThrough,
-    /// The sequence is directly inside the synthetic restart/dispatcher loop.
     Continue,
-    /// The sequence is inside an original nested loop; escape it one level.
     Break,
 }
 
@@ -910,10 +806,6 @@ fn rewrite_escape_sequence(
     (output, 0)
 }
 
-/// Structure one direct forward label in `block`.  Returns true only after at
-/// least one goto was removed.  Back-edges (a goto in the label's continuation)
-/// are left for the loop structurer; mixing the two would turn iteration into a
-/// one-shot guard.
 fn structure_one_forward_label(block: &mut Block) -> bool {
     for label_index in 0..block.0.len() {
         let Statement::Label(label_statement) = &block.0[label_index] else {
@@ -932,16 +824,9 @@ fn structure_one_forward_label(block: &mut Block) -> bool {
         let mut intervening_labels = FxHashSet::default();
         collect_defined_labels(&block.0[first_source..label_index], &mut intervening_labels);
         if !intervening_labels.is_empty() {
-            // Guarding this region would nest another entry label inside an
-            // `if`, turning outside edges to that label into illegal scope
-            // entries.  The Multiple dispatcher below handles the combined
-            // multi-label region without changing lexical visibility.
             continue;
         }
 
-        // Most forward edges are a one-branch skip.  Recover the source-like
-        // guard directly before reaching for an escape flag:
-        // `if C then goto L end; A; ::L::` -> `if not C then A end`.
         let simple_guard = match &block.0[first_source] {
             Statement::If(node)
                 if node.else_block.lock().0.is_empty()
@@ -1026,17 +911,6 @@ fn structure_forward_gotos(block: &mut Block) -> usize {
     changed
 }
 
-// A single-entry backward edge is a natural loop.  This is the cyclic sibling
-// of the forward guard above and handles residual shapes that the CFG loop
-// matcher could not recognize after other regions were collapsed:
-//
-//     ::head::; BODY; if C then goto head end; TAIL
-//
-// becomes a compact `while true` around BODY.  A restart flag is only needed to
-// propagate the back-edge through nested loops; direct back-edges become
-// `continue`.  Regions containing control for an *enclosing* loop or another
-// label/goto are intentionally left to the more general structurer.
-
 fn structure_one_backward_label(block: &mut Block) -> bool {
     for label_index in 0..block.0.len() {
         let Statement::Label(label_statement) = &block.0[label_index] else {
@@ -1044,7 +918,7 @@ fn structure_one_backward_label(block: &mut Block) -> bool {
         };
         let label = label_statement.0.clone();
         if seq_contains_goto(&block.0[..label_index], &label) {
-            continue; // multiple entry: not a natural single-entry loop
+            continue;
         }
         let Some(last_source_offset) = block.0[label_index + 1..]
             .iter()
@@ -1105,15 +979,10 @@ fn structure_backward_gotos(block: &mut Block) -> usize {
     changed
 }
 
-// General irreducible-region fallback (Relooper "Multiple" shape).  The common
-// reducible cases above stay as ordinary guards/loops; only a lexical block with
-// several mutually-entered direct labels receives a tiny local dispatcher.
-// This avoids both source-level goto and whole-function state machines.
-
 fn direct_dispatch_labels(block: &Block) -> Option<FxHashMap<String, usize>> {
     let mut direct = FxHashMap::default();
     let mut all = FxHashSet::default();
-    let mut next_state = 1usize; // state 0 is entry before the first label
+    let mut next_state = 1usize;
     for statement in &block.0 {
         if let Statement::Label(label) = statement {
             if direct.insert(label.0.clone(), next_state).is_some() {
@@ -1132,10 +1001,6 @@ struct EnclosingControlCounts {
     continues: usize,
 }
 
-/// A dispatcher adds a synthetic `while`, which would capture `break` and
-/// `continue` originally targeting the enclosing source loop.  Encode those
-/// exits, leave all controls owned by nested original loops untouched, then
-/// replay the requested action immediately after the dispatcher.
 fn encode_enclosing_loop_controls(
     statements: Vec<Statement>,
     action: &RcLocal,
@@ -1165,7 +1030,6 @@ fn encode_enclosing_loop_controls(
                     encode_enclosing_loop_controls(else_body, action, counts);
                 output.push(statement);
             }
-            // These loops own their own break/continue.
             Statement::While(_)
             | Statement::Repeat(_)
             | Statement::NumericFor(_)
@@ -1187,8 +1051,6 @@ fn structure_direct_label_dispatcher(
         .keys()
         .any(|label| externally_targeted.contains(label))
     {
-        // A parent/sibling edge still needs this lexical label. Consuming it in
-        // a child-only dispatcher would leave a dangling goto in the ancestor.
         return false;
     }
     let mut targets = FxHashSet::default();
@@ -1201,24 +1063,12 @@ fn structure_direct_label_dispatcher(
         return false;
     }
 
-    // This pass runs after local naming in the production pipeline, so every
-    // synthetic dispatcher binding must choose a name that is fresh against
-    // both locals and globals already present in this lexical scope.  A fixed
-    // spelling would let the program counter or escape flags shadow a user
-    // binding (or a global lookup) when callers use this public AST pass
-    // directly.
     let mut reserved = FxHashSet::default();
     crate::rehoist_constants::collect_reserved_identifiers(block, &mut reserved);
     let state = crate::rehoist_constants::unique_local("controlFlowState", &mut reserved);
     let jumped = crate::rehoist_constants::unique_local("controlFlowJumped", &mut reserved);
     let exit_action = crate::rehoist_constants::unique_local("controlFlowExit", &mut reserved);
 
-    // This fallback runs after LocalDeclarer.  Pull declarations at this lexical
-    // level outside the synthetic loop so a state transition cannot redeclare
-    // and nil-out a value on the next dispatcher iteration.  Initializers remain
-    // in their original segment as ordinary assignments.  Declarations inside
-    // original nested loops/branches stay there; a nested dispatcher handles its
-    // own direct declaration level recursively.
     let mut declarations = Vec::new();
     let mut original = Vec::with_capacity(block.0.len());
     for statement in std::mem::take(&mut block.0) {
@@ -1436,23 +1286,6 @@ pub fn structure_irreducible_dispatchers(block: &mut Block) -> usize {
     structure_irreducible_dispatchers_inner(block, &FxHashSet::default())
 }
 
-// ===================================================================
-// Reloop shared tails — the graph structurer can leave this shape:
-//
-//      while true do
-//          ...
-//          if C then break end
-//          ::tail::
-//          TAIL
-//      end
-//      FALLBACK
-//      goto tail
-//
-// The `break` is not a source-level loop exit; it is an edge to a fallback
-// branch that rejoins at the loop tail. Move that fallback back into the break
-// site so the loop stays structured and no Luau-incompatible label is needed.
-// ===================================================================
-
 fn direct_label_names(stmts: &[Statement]) -> FxHashSet<String> {
     stmts
         .iter()
@@ -1630,7 +1463,6 @@ fn replace_current_loop_breaks(
                     replace_current_loop_breaks(&mut f.else_block.lock().0, replacement, tail);
                 out.push(s);
             }
-            // Nested loops capture their own `break`, so do not rewrite inside.
             Statement::While(_)
             | Statement::Repeat(_)
             | Statement::NumericFor(_)
@@ -1731,22 +1563,6 @@ fn structure_loop_entry_gotos(block: &mut Block) -> usize {
     changed
 }
 
-// ===================================================================
-// Label raising — for gotos that survive duplication (real loops whose
-// header sits in a nested scope). Lua forbids jumping *into* a block, but a
-// backward goto to a label in an *enclosing* block is fine. So we raise such
-// labels to the function's top level, where every goto can see them.
-//
-// Raising a label out of an `if` branch, preserving semantics:
-//      if C then A; ::L::; R end ; rest
-//   becomes
-//      if C then A; goto L end ; goto AFTER ; ::L:: R ; ::AFTER:: ; rest
-// The fall-through into the label is replaced by an explicit goto; the
-// not-taken paths jump over the raised region via a fresh AFTER label.
-// Labels inside a structured loop body are NOT raised out (that would change
-// the loop), only up to the loop body's own top.
-// ===================================================================
-
 fn compute_needy(block: &Block, visible: &mut FxHashSet<String>, needy: &mut FxHashSet<String>) {
     let mut inserted = Vec::new();
     for statement in &block.0 {
@@ -1775,7 +1591,6 @@ fn compute_needy(block: &Block, visible: &mut FxHashSet<String>, needy: &mut FxH
     for name in inserted { visible.remove(&name); }
 }
 
-// Raise one needy label one level up into `block`. Returns true if it did.
 fn fresh_generated_label(
     prefix: &str,
     counter: &mut usize,
@@ -1796,9 +1611,6 @@ fn raise_needy_labels(
     counter: &mut usize,
     reserved: &mut FxHashSet<String>,
 ) -> bool {
-    // Finish each subtree before visiting its parent. A deep label can rise
-    // through every enclosing If in this one walk; independent sibling labels
-    // no longer restart compute_needy and the entire root traversal.
     let mut changed = false;
     for statement in &mut block.0 {
         match statement {
@@ -1837,14 +1649,11 @@ fn raise_needy_labels(
             insert.push(crate::Label(after).into());
             block.0.splice(index + 1..index + 1, insert);
             changed = true;
-            // The other arm can also contain labels; inspect this If again.
         } else { index += 1; }
     }
     changed
 }
 
-// Convert `break`/`continue` that target THIS loop into gotos. Stops at nested
-// loops (which capture their own break/continue).
 fn convert_break_continue(stmts: &mut [Statement], exit: &str, head: &str) {
     for s in stmts.iter_mut() {
         match s {
@@ -1865,9 +1674,6 @@ fn body_has_needy(body: &Block, needy: &FxHashSet<String>) -> bool {
     defined.intersection(needy).next().is_some()
 }
 
-// Turn a `while`/`repeat` that traps a needy label into explicit goto form, so
-// the label rises to the loop's parent scope. Returns true if it un-structured
-// one. (Numeric/generic `for` loops are left intact.)
 fn unstructure_one_loop(
     block: &mut Block,
     needy: &FxHashSet<String>,
@@ -1968,7 +1774,7 @@ fn raise_labels(block: &mut Block, counter: &mut usize, reserved: &mut FxHashSet
         if unstructure_one_loop(block, &needy, counter, reserved) {
             continue;
         }
-        break; // remaining needy labels are trapped in `for` loops
+        break;
     }
 }
 
@@ -1980,16 +1786,6 @@ fn raise_labels(block: &mut Block, counter: &mut usize, reserved: &mut FxHashSet
 /// become valid backward jumps. The result is structured Lua that is both more
 /// readable and free of the invalid goto-scoping the structurer can emit.
 pub fn simplify_gotos(block: &mut Block) {
-    // Skip-guard: the entire goto machinery (the 256× collect/rewrite fixpoint,
-    // the 128× loop-entry structurer, `raise_labels`, `collect_goto_targets` and
-    // `remove_dead_labels`) is provably a no-op on a function that contains no
-    // `goto` and no `::label::` anywhere — `collect` finds no continuations and
-    // breaks, `structure_loop_entry_gotos`/`try_structure_loop_entry_goto_at`
-    // need a goto to a loop-body label (returns 0), and `compute_needy` only
-    // populates from `Goto` statements (so `raise_labels` breaks immediately).
-    // The majority of the ~250 functions in a large script are goto-free, yet
-    // each previously paid ~5 full-tree walks here. Only `fold_constant_conditions`
-    // has a goto-independent effect, so on goto-free input we run just it.
     if !block_has_goto_or_label(block) {
         fold_constant_conditions(block);
         return;
@@ -2022,9 +1818,6 @@ pub fn simplify_gotos(block: &mut Block) {
             break;
         }
     }
-    // Large forward continuations deliberately rejected by tail duplication
-    // are cheaper and clearer as guarded regions.  Run this only after the
-    // duplication fixpoint so the common small-tail output stays unchanged.
     structure_forward_gotos(block);
     structure_backward_gotos(block);
     for _ in 0..128 {
@@ -2033,10 +1826,6 @@ pub fn simplify_gotos(block: &mut Block) {
         }
     }
     raise_labels(block, &mut fresh_counter, &mut reserved_labels);
-    // Raising exposes the last cross-scope edges at one lexical level.  Prefer
-    // ordinary forward guards and natural loops once more; if an irreducible
-    // multi-entry region remains, localize a Relooper Multiple dispatcher to
-    // exactly that block.
     for _ in 0..128 {
         let changed = structure_forward_gotos(block) + structure_backward_gotos(block);
         if changed == 0 {
@@ -2156,10 +1945,6 @@ pub fn function_tree_has_unlowered_control(block: &Block) -> bool {
                 return true;
             }
 
-            // `deinline::stmt_rvalues` also includes expressions embedded in
-            // index l-values, which `Traverse::rvalues` intentionally exposes
-            // only as direct expression roots.  Inspect both sets so a marker
-            // hidden in a closure cannot evade the final invariant.
             if !crate::deinline::visit_stmt_rvalues(statement, &mut |value| !value_has_unlowered(value, visited))
                 || !statement.visit_rvalues(&mut |value| !value_has_unlowered(value, visited))
             {
@@ -2283,7 +2068,6 @@ pub fn hoist_locals_for_gotos(block: &mut Block) {
         match s {
             Statement::Assign(mut a) if a.prefix => {
                 if a.right.is_empty() {
-                    // bare declaration, now provided at the top — drop it
                 } else {
                     a.prefix = false;
                     rebuilt.push(Statement::Assign(a));
@@ -2546,9 +2330,6 @@ mod tests {
         simplify_gotos(&mut block);
         assert!(contains_goto_or_label(&block.0));
 
-        // Production ordering: declarations first, then the irreducible
-        // dispatcher.  `stage` must be declared outside its synthetic while so
-        // the fallback assignment survives the state transition to `tail`.
         let block = Arc::new(Mutex::new(block));
         crate::local_declarations::LocalDeclarer::default()
             .declare_locals(block.clone(), &FxHashSet::default());
@@ -3070,10 +2851,6 @@ pub fn function_tree_has_unlowered_control(block: &Block) -> bool {
                 return true;
             }
 
-            // `deinline::stmt_rvalues` also includes expressions embedded in
-            // index l-values, which `Traverse::rvalues` intentionally exposes
-            // only as direct expression roots.  Inspect both sets so a marker
-            // hidden in a closure cannot evade the final invariant.
             if crate::deinline::stmt_rvalues(statement)
                 .into_iter()
                 .any(|value| value_has_unlowered(value, visited))
@@ -3109,7 +2886,6 @@ pub fn function_tree_has_unlowered_control(block: &Block) -> bool {
 
     tree_block_has_unlowered(block, &mut FxHashSet::default())
 }
-
 
     #[test]
     fn allocation_free_invariants_match_legacy_selector_domains_and_aliases() {
@@ -3150,8 +2926,6 @@ pub fn function_tree_has_unlowered_control(block: &Block) -> bool {
                     function_tree_has_goto_or_label(&block) || function_tree_has_unlowered_control(&block),
                     "residual terminal {terminal}, location {location}");
                 assert_eq!(Arc::strong_count(&function), owners);
-                // Re-query after publication must observe the new child state;
-                // neither implementation may retain a cross-query cache.
                 function.lock().body = Block(vec![crate::Label::from("published").into()]);
                 assert_eq!(super::function_tree_has_goto_or_label(&block), function_tree_has_goto_or_label(&block));
                 assert_eq!(super::function_tree_has_unlowered_control(&block), function_tree_has_unlowered_control(&block));

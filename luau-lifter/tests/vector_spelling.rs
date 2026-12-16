@@ -52,8 +52,6 @@ fn roblox_client_bytecode_spells_constants_as_vector3_new() {
 
 #[test]
 fn other_chunks_keep_the_constructor_snapshot() {
-    // Code outside the chunk may replace a function's environment after it
-    // loaded; a constant must not look the constructor up when it runs.
     let source = decompile(INLINE, 1);
     assert!(source.starts_with("local createVector = vector.create"), "{source}");
     assert!(source.contains("createVector(0, 0.5, 0)") && !source.contains("Vector3"), "{source}");

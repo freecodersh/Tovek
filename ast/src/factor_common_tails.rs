@@ -57,12 +57,6 @@ enum FactorMode<'a> {
     BeforeDeclarations(&'a FxHashSet<crate::RcLocal>),
 }
 
-/// The statement that is a semantic NO-OP when appended to a block in tail
-/// position: falling off the end of a function body returns nothing (`return`),
-/// falling off the end of a `while`/`for` body starts the next iteration
-/// (`continue`). A `repeat` body is excluded (`continue` there jumps to the
-/// `until` condition with extra scoping rules). Tail position propagates to both
-/// arms of an `if` that is the LAST statement of a tail block.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Tail {
     Return,
@@ -122,13 +116,9 @@ fn ensure_unique(block: &mut Arc<Mutex<Block>>) {
     }
 }
 
-// The false specialization is exercised by differential tests as the original
-// full-rescan algorithm. Release callers instantiate only the dirty-range path.
 fn factor_block<const DIRTY_ONLY: bool>(stmts: &mut Vec<Statement>, tail: Option<Tail>, mode: FactorMode<'_>) -> bool {
     let mut changed = false;
 
-    // Work bottom-up.  Shrinking an inner continuation often exposes a larger
-    // common tail in its parent on the next local fixed-point iteration.
     let n = stmts.len();
     crate::telemetry::count("tail_initial_child_visits", n as u64);
     for (index, stmt) in stmts.iter_mut().enumerate() {
@@ -145,16 +135,6 @@ fn factor_block<const DIRTY_ONLY: bool>(stmts: &mut Vec<Statement>, tail: Option
         crate::telemetry::count("tail_actions", 1);
         changed = true;
 
-        // Every action mutates only this if's arms and inserts a contiguous
-        // tail immediately after it (or inserts nothing for ReuseParent).
-        // Revisit that interval, including the changed if's new tail context.
-        // Other statements retain their child trees and tail contexts, already
-        // at a fixed point from the bottom-up walk. Unsharing at the entrypoint
-        // is essential: no sibling block owner may change through these arms.
-        // Closure identities/captures are unchanged; matching does not inspect
-        // shared closure bodies, whose root context is always Return.
-        // Keep scanning the ENTIRE parent: moved statements can match a new
-        // following continuation, and an earlier if can now reuse this region.
         let n = stmts.len();
         let dirty_end = at + 1 + (n - before_len);
         let revisit = if DIRTY_ONLY { at..dirty_end } else { 0..n };
@@ -168,8 +148,6 @@ fn factor_block<const DIRTY_ONLY: bool>(stmts: &mut Vec<Statement>, tail: Option
     changed
 }
 
-/// `tail` is the tail context of `stmt`'s own position: `Some` only when `stmt`
-/// is the last statement of a tail block (so its `if` arms are tail blocks too).
 fn factor_children<const DIRTY_ONLY: bool>(stmt: &mut Statement, tail: Option<Tail>, mode: FactorMode<'_>) -> bool {
     match stmt {
         Statement::If(node) => {
@@ -192,28 +170,12 @@ fn factor_children<const DIRTY_ONLY: bool>(stmt: &mut Statement, tail: Option<Ta
 
 #[derive(Clone, Debug)]
 enum Action {
-    /// Both arms end in the same sequence.  Move one copy after the `if`.
     MergeArms { at: usize, count: usize },
-    /// Tail-position `if` (the last statement of a tail block) whose ENTIRE else
-    /// arm `S` is duplicated at the end of one or more LEAF paths of the then arm
-    /// (a leaf = the deepest arm block reached by descending through
-    /// last-statement `if`s). Hoist `S` after the `if`: strip it from the leaves
-    /// that end with it (they now fall through into the hoisted copy) and append
-    /// the tail terminator to every other fall-through leaf (a semantic no-op in
-    /// tail position, keeping those paths away from `S`). This is the structured
-    /// inverse of the CFG-to-tree cloning of a multi-entry shared continuation
-    /// (a `continue`-guarded fall-through in the source), which `MergeArms`
-    /// cannot see because the clones sit at different nesting depths.
     HoistLeafTails {
         at: usize,
-        /// Leaf paths of the then arm as then/else choices from the arm's own
-        /// last `if` downwards, with whether the leaf ends in `S` (strip) or
-        /// needs the terminator.
         leaves: Vec<(Vec<bool>, bool)>,
         terminator: Tail,
     },
-    /// One or both arms end in the terminal prefix immediately following the
-    /// `if`.  Let those arms fall through to the parent copy instead.
     ReuseParent {
         at: usize,
         then_count: usize,
@@ -225,9 +187,6 @@ fn should_factor_tail(stmts: &[Statement], mode: FactorMode<'_>) -> bool {
     let FactorMode::BeforeDeclarations(protected) = mode else {
         return true;
     };
-    // An early pass is needed only for duplicated local definitions. Factoring
-    // a shared return, call, property store, or captured-cell cleanup has no
-    // declaration benefit and can prevent the existing guard normalization.
     stmts.iter().any(|stmt| match stmt {
         Statement::Assign(assign) => assign
             .left
@@ -274,8 +233,6 @@ fn find_action(stmts: &[Statement], tail: Option<Tail>, mode: FactorMode<'_>) ->
             });
         }
 
-        // Prefer an already-present parent continuation over manufacturing a
-        // second adjacent copy by first merging the arm tails.
         let parent = &stmts[at + 1..];
         if !parent.is_empty() {
             let overlap = |arm: &Block| match terminal_parent_overlap(&arm.0, parent) {
@@ -300,11 +257,7 @@ fn find_action(stmts: &[Statement], tail: Option<Tail>, mode: FactorMode<'_>) ->
         if common > 0 && !written && should_factor_tail(&then_block.0[then_block.len() - common..], mode) {
             let then_prefix = &then_block.0[..then_block.0.len() - common];
             let else_prefix = &else_block.0[..else_block.0.len() - common];
-            // A local declared before the shared tail is branch-scoped.  Moving
-            // uses of it outside the branch would produce invalid Lua.  The
-            // common compiler-generated continuations use hoisted locals, so this
             // conservative gate costs little recall while making scope safety
-            // structural rather than heuristic.
             if !has_local_declaration(then_prefix) && !has_local_declaration(else_prefix) {
                 return Some(Action::MergeArms { at, count: common });
             }
@@ -313,11 +266,6 @@ fn find_action(stmts: &[Statement], tail: Option<Tail>, mode: FactorMode<'_>) ->
     None
 }
 
-/// Leaf paths of `then_block` (see `Action::HoistLeafTails`) with their strip /
-/// terminate decision against `S = else_block`, when the hoist pays off: at least
-/// one leaf ends in `S`, and the statements removed outweigh the terminators
-/// added. `None` when any leaf path is empty (its fall-through cannot be given a
-/// terminator without inventing an arm) or `S` is empty.
 fn find_leaf_hoist(then_block: &[Statement], else_block: &[Statement]) -> Option<Vec<(Vec<bool>, bool)>> {
     if then_block.is_empty() || !is_hoistable_tail(else_block) {
         return None;
@@ -352,11 +300,6 @@ fn find_leaf_hoist(then_block: &[Statement], else_block: &[Statement]) -> Option
     (weight * strips > terminators).then_some(decided)
 }
 
-/// Descend through last-statement `if`s collecting the leaf decisions. A block
-/// whose suffix already equals `tail` is a STRIP leaf (no further descent — the
-/// copy's own inner `if`s are not paths of their own); otherwise a block ending
-/// in an `if` descends into both arms, and any other block is a TERMINATE leaf
-/// (unless it already terminates). `false` when a leaf block is empty.
 fn collect_leaves(
     block: &[Statement],
     tail: &[Statement],
@@ -396,7 +339,6 @@ fn collect_leaves(
     true
 }
 
-/// Recursive statement count — the size a hoisted copy saves.
 fn statement_weight(stmt: &Statement) -> usize {
     1 + match stmt {
         Statement::If(node) => {
@@ -411,8 +353,6 @@ fn statement_weight(stmt: &Statement) -> usize {
     }
 }
 
-/// Navigate `path` (then/else choices from `block`'s last `if` downwards) to the
-/// leaf block and apply `f` to it.
 fn with_leaf(block: &mut Vec<Statement>, path: &[bool], f: &mut dyn FnMut(&mut Vec<Statement>)) {
     match path.split_first() {
         None => f(block),
@@ -430,8 +370,6 @@ fn with_leaf(block: &mut Vec<Statement>, path: &[bool], f: &mut dyn FnMut(&mut V
     }
 }
 
-/// `MEDAL_TRACE_FCT=1`: print every applied action (and each leaf-hoist
-/// decision) to stderr.
 fn trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("MEDAL_TRACE_FCT").is_some())
@@ -515,11 +453,6 @@ fn apply_action(stmts: &mut Vec<Statement>, action: Action) {
     }
 }
 
-/// `kept` and `dropped` are equal copies of a tail, and the merge keeps the
-/// first. Call equality ignores `rebuilt`, so the copy dropped may hold the
-/// calls a de-inliner rebuilt: each kept call takes its twin's `rebuilt`, and
-/// the merged tail keeps their site comments and counts. Equal copies have
-/// equal shapes, so the two walks meet the calls in the same order.
 fn carry_rebuilt(kept: &mut [Statement], dropped: &[Statement]) {
     let mut producers = Vec::new();
     calls(dropped, &mut |call| producers.push(call.rebuilt));
@@ -534,7 +467,6 @@ fn carry_rebuilt(kept: &mut [Statement], dropped: &[Statement]) {
     });
 }
 
-/// Every call in `stmts`, function bodies included, in tree order.
 fn calls(stmts: &[Statement], visit: &mut dyn FnMut(&Call)) {
     for statement in stmts {
         if let Statement::Call(call) = statement {
@@ -549,7 +481,6 @@ fn calls(stmts: &[Statement], visit: &mut dyn FnMut(&Call)) {
     }
 }
 
-/// [`calls`], mutable.
 fn calls_mut(stmts: &mut [Statement], visit: &mut dyn FnMut(&mut Call)) {
     for statement in stmts {
         if let Statement::Call(call) = statement {
@@ -564,7 +495,6 @@ fn calls_mut(stmts: &mut [Statement], visit: &mut dyn FnMut(&mut Call)) {
     }
 }
 
-/// The nested blocks of a block statement.
 fn for_each_child(statement: &Statement, visit: &mut dyn FnMut(&Arc<Mutex<Block>>)) {
     match statement {
         Statement::If(node) => {
@@ -590,11 +520,6 @@ fn common_suffix_len(a: &[Statement], b: &[Statement]) -> usize {
         .unwrap_or(0)
 }
 
-/// A tail worth (and safe to) hoist: a trailing (same-line) comment annotates the
-/// statement BEFORE it — it is not a statement of its own — so a tail that STARTS
-/// at one would carry the annotation away from its statement (the de-inliner's
-/// `-- inlined by Luau -O2` marker migrated from both reconstructed calls to the
-/// `end` of the enclosing `if`), and a trivia-only tail merges no code at all.
 fn is_hoistable_tail(suffix: &[Statement]) -> bool {
     !matches!(suffix.first(), Some(Statement::Comment(c)) if c.trailing)
         && suffix
@@ -602,9 +527,6 @@ fn is_hoistable_tail(suffix: &[Statement]) -> bool {
             .any(|s| !matches!(s, Statement::Empty(_) | Statement::Comment(_)))
 }
 
-/// Length of the branch suffix equal to a prefix of the parent continuation,
-/// provided that equal prefix always transfers control.  We select the longest
-/// terminal prefix so one rewrite removes as much duplicated code as possible.
 fn terminal_parent_overlap(branch: &[Statement], parent: &[Statement]) -> usize {
     let limit = branch.len().min(parent.len());
     let mut best = 0;
@@ -805,8 +727,6 @@ fn alpha_stmt(a: &Statement, b: &Statement, ctx: &MatchCtx, bindings: &mut Bindi
                     _ => false,
                 }
         }
-        // Low-level/goto/close nodes should not survive to this pass.  Refusing
-        // equality is safer than cross-jumping across labels or close boundaries.
         _ => false,
     }
 }
@@ -836,9 +756,6 @@ mod tests {
         ))
     }
 
-    /// A merged tail keeps the calls a de-inliner rebuilt, whichever arm
-    /// held them: `Call` equality ignores `rebuilt`, and the merge keeps the
-    /// then arm's copy.
     #[test]
     fn a_merged_tail_keeps_the_rebuilt_attribute_of_either_copy() {
         let helper = RcLocal::new(crate::Local::new(Some("helper".into())));
@@ -918,8 +835,6 @@ mod tests {
         ]);
         assert!(factor_function_tails(&mut body, &FxHashSet::default()));
         assert_eq!(body.len(), 3);
-        // The same closure can be under construction in another lifter worker.
-        // Parent factoring must not alter its tree or depend on its completion.
         assert_eq!(child.function.0.lock().body.len(), 1);
         assert!(factor_common_tails(&mut body));
         assert_eq!(child.function.0.lock().body.len(), 2);
@@ -1099,11 +1014,6 @@ mod tests {
 
     #[test]
     fn hoists_leaf_tail_out_of_nested_arms_with_continue() {
-        // while true do
-        //   if c then
-        //     if d then a else b; S end        -- S cloned into a leaf
-        //   else S end
-        // end
         let big_tail = vec![call("s1"), call("s2"), call("s3")];
         let inner = cond_if(vec![call("a")], vec![call("b"), call("s1"), call("s2"), call("s3")]);
         let mut body = Block(vec![loop_body(vec![cond_if(vec![inner], big_tail.clone())])]);
@@ -1123,7 +1033,6 @@ mod tests {
         let Statement::If(inner) = &then.0[0] else {
             panic!()
         };
-        // the non-S leaf got the loop terminator; the S leaf was stripped and falls through
         assert!(block_alpha_eq(
             &inner.then_block.lock().0,
             &[call("a"), Statement::Continue(Continue {})]
@@ -1133,8 +1042,6 @@ mod tests {
 
     #[test]
     fn leaf_hoist_needs_tail_position() {
-        // Same shape but the `if` is followed by another statement: falling
-        // through the arms no longer reaches the end of the loop body.
         let inner = cond_if(vec![call("a")], vec![call("b"), call("s1"), call("s2"), call("s3")]);
         let mut body = Block(vec![loop_body(vec![
             cond_if(vec![inner], vec![call("s1"), call("s2"), call("s3")]),
@@ -1170,18 +1077,12 @@ mod tests {
         let expected_changed = factor_block::<false>(&mut reference.0, tail, mode);
         let actual_changed = factor_block::<true>(&mut body.0, tail, mode);
         assert_eq!(actual_changed, expected_changed);
-        // Block equality includes structured-container identity; the oracle
-        // intentionally owns different containers. Debug retains local IDs,
-        // statement/value kinds, literals and structure without Arc addresses.
         assert_eq!(format!("{body:?}"), format!("{reference:?}"));
         assert!(!factor_block::<true>(&mut body.0, tail, mode));
     }
 
     #[test]
     fn dirty_tail_revisits_new_parent_adjacency_and_earlier_candidates() {
-        // Hoisting the common inner if creates a NEW parent continuation for
-        // that if; revisiting only the original if (or scanning only earlier
-        // parent statements) misses its ReuseParent opportunity.
         let inner = cond_if(vec![call("work"), ret("done")], vec![call("other")]);
         let outer = cond_if(vec![call("left"), inner.clone()], vec![call("right"), inner]);
         let body = Block(vec![
@@ -1196,9 +1097,6 @@ mod tests {
 
     #[test]
     fn dirty_tail_matches_full_rescan_on_generated_structured_trees() {
-        // A fixed seed generates both refusals and overlapping opportunities.
-        // This oracle differs in scheduling at EVERY recursive block; it keeps
-        // the original full child walk after each committed action.
         fn next(seed: &mut u64) -> usize {
             *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (*seed >> 32) as usize
@@ -1262,8 +1160,6 @@ mod tests {
             (Block(vec![use_child.clone(), cond_if(vec![use_child.clone(), ret("done")], vec![ret("done")]),
                         use_child, ret("done")]), child)
         }
-        // Construct independent closure graphs: ordinary dc_block deliberately
-        // retains function identities and would not isolate this comparison.
         let (mut body, child) = make();
         let (mut reference, reference_child) = make();
         unshare_blocks(&mut body);

@@ -9,18 +9,9 @@ use std::{
 };
 use triomphe::Arc;
 
-/// A local variable: its (eventual) source name, plus an optional naming hint
-/// derived from the compiler's bytecode type information (`vector`, `buffer`,
-/// `cframe`, ...).  The hint is attached by SSA construction from the lifter's
-/// typed-register ranges and survives local coalescing (`apply_local_map`),
-/// so the AST namer can consult it as the lowest-priority evidence once every
-/// usage-based hint has had its chance.
 #[derive(Debug, Default, Clone, PartialEq, PartialOrd, Ord, Eq, Hash)]
 pub struct Local(pub Option<String>, pub Option<String>, pub Vec<SourceBinding>, pub Option<Box<BindingLineage>>, pub BindingRoles);
 
-/// Naming override order: source > evidence > type fallback > generated.
-/// Within Evidence the namer's rule priorities apply; equal priorities keep
-/// the first candidate. These tiers carry no type or ownership proof.
 #[derive(Debug, Default, Clone, Copy, PartialEq, PartialOrd, Ord, Eq, Hash)]
 pub enum NameTier {
     #[default]
@@ -49,8 +40,6 @@ impl NameTier {
     }
 }
 
-/// Source presentation constraints, independent of storage ancestry and cell
-/// ownership. A conditional result is inferred, never a recovered source local.
 #[derive(Debug, Default, Clone, Copy, PartialEq, PartialOrd, Ord, Eq, Hash)]
 pub struct BindingRoles {
     pub name_tier: NameTier,
@@ -84,9 +73,6 @@ pub struct BindingRoles {
     pub private_stem: bool,
 }
 
-/// Diagnostic ancestry of storage/SSA identities, not an equality or lifetime
-/// certificate. IDs are scoped to one decompilation. An incomplete set may be
-/// displayed, but must never be used to justify a rewrite.
 #[derive(Debug, Default, Clone, PartialEq, PartialOrd, Ord, Eq, Hash)]
 pub struct BindingLineage {
     pub definitions: Vec<u64>,
@@ -105,7 +91,6 @@ impl BindingLineage {
                 self.definitions.insert(index, id);
             } else {
                 self.incomplete = true;
-                // A bounded union must be independent of local-map iteration.
                 if index < Self::LIMIT {
                     self.definitions.insert(index, id);
                     self.definitions.pop();
@@ -121,8 +106,6 @@ impl BindingLineage {
     }
 }
 
-/// Compiler-recorded identity, independent of spelling and SSA/storage identity.
-/// Several origins are retained when a mandatory local map merges evidence.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Ord, Eq, Hash)]
 pub enum BindingOrigin {
     DebugLocal { prototype: usize, register: u8, start_pc: usize, end_pc: usize },
@@ -183,9 +166,6 @@ pub(crate) fn constructor_preserves_function_name(statement: &crate::Statement, 
     fn field(value: &crate::RValue, local: &RcLocal, name: &[u8], budget: &mut usize, depth: usize) -> bool {
         if depth >= 32 || *budget == 0 { return false; }
         let crate::RValue::Table(table) = value else { return false; };
-        // Keep a uniform list of named helpers (and a lone helper) as source
-        // structure. This exception repairs a mixed constructor that already
-        // contains inline callbacks; it does not start nesting every function.
         let mixed_callbacks = table.0.iter().any(|(_, value)| matches!(value, crate::RValue::Closure(_)));
         for (key, value) in &table.0 {
             if *budget == 0 { return false; }
@@ -257,10 +237,6 @@ impl Local {
     }
 
     pub fn source_name(&self) -> Option<&str> {
-        // A local's own debug interval outranks names recorded at capture sites
-        // and the weaker function-prototype name. Intervals spelling different
-        // names refuse; several of one name (a variable reused across the
-        // source's `do` blocks) agree.
         let mut locals = self.2.iter().filter(|b| matches!(b.origin, BindingOrigin::DebugLocal { .. }));
         if let Some(local) = locals.next() {
             return locals.all(|other| other.name == local.name).then_some(local.name.as_str());
@@ -280,33 +256,6 @@ impl fmt::Display for Local {
 }
 
 thread_local! {
-    /// Per-thread monotonic id sequence, counting up once per `RcLocal::new` on
-    /// this thread, reset to 0 at the start of every top-level decompilation by
-    /// [`reset_local_ids`].
-    ///
-    /// Why per-thread + reset rather than one process-global atomic counter:
-    /// `RcLocal`'s `Eq`/`Ord`/`Hash` are keyed on this id, and crucially
-    /// `FxHashMap<RcLocal, _>` / `FxHashSet<RcLocal>` iteration order (used in
-    /// several ordering-significant passes) depends on the *absolute* id value
-    /// (the hash), not merely the relative creation order. The `decompile-folder`
-    /// driver decompiles files concurrently on a rayon pool; a single shared
-    /// counter let the `RcLocal::new` calls of concurrently-running files
-    /// interleave, so a given file's locals got different absolute ids run-to-run,
-    /// permuting their hashed iteration order and therefore their generated names.
-    ///
-    /// Each file is an independent decompilation unit: it `reset_local_ids()` at
-    /// entry, lifts its functions sequentially on the calling thread (minting the
-    /// monotonic high-water mark), then decompiles those functions *in parallel*.
-    /// Each per-function task re-bases this counter to a disjoint, stride-spaced
-    /// range keyed by the function's lift-order index (see [`set_local_id_base`])
-    /// before it mints any `RcLocal`, so the ids a file assigns depend only on its
-    /// own lift order — never on which rayon worker runs a function, how many ran
-    /// before it, or what other files run concurrently on the shared pool. That
-    /// makes every file's output byte-identical to decompiling it alone (`-e`),
-    /// the determinism the `decompile-folder`/batch drivers rely on. Ids only ever
-    /// need to be unique *within* one decompilation unit (locals from different
-    /// files are never compared), which the per-file monotonic sequence (plus the
-    /// strided per-function bases) guarantees.
     static NEXT_LOCAL_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -347,19 +296,6 @@ fn next_local_id() -> u64 {
     })
 }
 
-/// A reference-counted local. Its identity (`Eq`/`Ord`/`Hash`) is keyed on a
-/// stable, monotonically-assigned `id` (field `.1`) rather than the `Arc`'s
-/// memory address.
-///
-/// Previously these traits were derived through `ByAddress`, i.e. keyed on the
-/// heap address of the `Arc`. Addresses are randomized per process (ASLR /
-/// allocator), so address-ordered phi-parameter sorting (`destruct::sort_params`)
-/// and `FxHashMap<RcLocal, _>` / `FxHashSet<RcLocal>` iteration order varied
-/// run-to-run, permuting the generated local names in the output. Keying on a
-/// creation-order id makes decompilation deterministic without changing any
-/// semantics: the id is assigned once at construction and copied by `Clone`
-/// (clones share the same `Arc`), so id-equality is *exactly* the old
-/// pointer-identity equality.
 #[derive(Debug, Clone)]
 pub struct RcLocal(pub ByAddress<Arc<Mutex<Local>>>, u64);
 
@@ -475,8 +411,6 @@ impl RcLocal {
 
     pub fn source_bindings_compatible(&self, other: &Self) -> bool {
         if self == other { return true; }
-        // Compare borrowed evidence without allocating or cloning its strings.
-        // Lock by stable identity to keep the order consistent across workers.
         let (first, second) = if self < other { (self, other) } else { (other, self) };
         let first = first.0.lock();
         let second = second.0.lock();
@@ -484,7 +418,6 @@ impl RcLocal {
             || (second.4.parameter && first.4.separate_from_parameter) {
             return false;
         }
-        // Keep separately recorded locals distinct, even for equal spelling.
         let own = |b: &&SourceBinding| matches!(b.origin, BindingOrigin::DebugLocal { .. });
         let mut left = first.2.iter().filter(own).peekable();
         let mut right = second.2.iter().filter(own).peekable();
@@ -512,8 +445,6 @@ impl LocalRw for RcLocal {
 
 #[enum_dispatch]
 pub trait LocalRw {
-    /// Visit reads in evaluation order, stopping when `visit` returns false.
-    /// Closure captures are reads; nested block and closure bodies are separate.
     fn visit_local_reads<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         self.values_read().into_iter().all(visit)
     }
@@ -526,10 +457,6 @@ pub trait LocalRw {
         !self.visit_local_reads(&mut |local| !predicate(local))
     }
 
-    /// Visit definite local-write slots in the same order as `values_written`,
-    /// including duplicate destinations. Nested bodies are separate. Returning
-    /// false stops the traversal immediately; the default preserves compatibility
-    /// with implementations that only override the original vector API.
     fn visit_local_writes<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
         self.values_written().into_iter().all(visit)
     }
@@ -606,8 +533,6 @@ mod source_binding_tests {
         assert!(!a.source_bindings_compatible(&b));
         b.inherit_source_bindings(&a);
         assert_eq!(b.0.lock().2.len(), 2);
-        // Once joined (storage shared past the local limit), intervals of one
-        // spelling still name the local; different spellings do not.
         assert_eq!(b.0.lock().source_name(), Some("value"));
         let c = RcLocal::default();
         c.0.lock().add_source_binding(binding(16, "other"));
@@ -657,8 +582,6 @@ mod write_visitor_tests {
     use super::{LocalRw, RcLocal};
     use crate::{Assign, Block, LValue, RValue, Statement};
 
-    // The original vector implementations remain independent of the new write
-    // visitors, so they serve as an ordering and mutation oracle here.
     fn assert_conformance<T: LocalRw + Clone + std::fmt::Debug>(node: T) {
         let expected: Vec<_> = node.values_written().into_iter().map(RcLocal::stable_id).collect();
         let expected_values: Vec<_> = node.values_read().into_iter()
@@ -690,8 +613,6 @@ mod write_visitor_tests {
             });
             assert_eq!(count, expected.len().min(limit));
             assert_eq!(completed, expected.len() < limit);
-            // Some structured nodes intentionally have non-reflexive PartialEq.
-            // Semantic Debug also checks the unchanged read slots/nested bodies.
             assert_eq!(format!("{actual:?}"), format!("{reference:?}"));
         }
         let absent = RcLocal::default();
@@ -714,12 +635,12 @@ mod write_visitor_tests {
             locals[0].clone().into(),
             crate::Index::new(locals[1].clone().into(), locals[2].clone().into()).into(),
             crate::Global::from("global").into(),
-            locals[0].clone().into(), // repeated identity, separate write slot
+            locals[0].clone().into(),
             locals[3].clone().into(),
         ];
         let assign = Assign::new(left, vec![locals[0].clone().into(), locals[4].clone().into()]);
         for value in &assign.left { assert_conformance(value.clone()); }
-        assert_conformance(locals[0].clone()); // An RValue local is a read, not a write.
+        assert_conformance(locals[0].clone());
         let nested: Block = vec![assign.clone().into()].into();
         let mut next = crate::GenericForNext::new(
             vec![locals[0].clone(), locals[0].clone(), locals[3].clone()],

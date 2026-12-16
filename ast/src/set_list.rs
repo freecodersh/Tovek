@@ -1,14 +1,10 @@
 use crate::{formatter, LocalRw, RValue, RcLocal, SideEffects, Traverse};
 
-/// Where the decompile on this thread rebuilds inlined calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Calls {
     #[default]
     Everywhere,
-    /// Not in list stores: a constructor whose items did not all fold into it
-    /// can still be one whose items are locals made before.
     OutOfLists,
-    /// Nowhere.
     Inlined,
 }
 
@@ -114,9 +110,6 @@ impl Traverse for SetList {
 
 impl std::fmt::Display for SetList {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        // Evaluate every value before writing any slot. The explicit count is
-        // essential: nil results must overwrite existing entries, and a tail
-        // callback must still observe the table before the fixed-value stores.
         if let Some(tail) = &self.tail {
             let object_name = self.object_local.to_string();
             let values_name = if object_name == "_values" {

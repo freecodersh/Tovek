@@ -13,10 +13,8 @@ use rustc_hash::FxHashMap;
 
 use crate::RcLocal;
 
-/// Ids reserved for one function's minted locals (`base + func_idx * 2^40`).
 const SEGMENT: u64 = 1 << 40;
 
-/// Where a local's facts live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot {
     Lifted(u32),
@@ -48,7 +46,6 @@ impl LocalIndex {
         }
     }
 
-    /// The slot of `local`, registering an outside local on first sight.
     #[inline]
     pub fn slot(&mut self, local: &RcLocal) -> Slot {
         let id = local.stable_id();
@@ -60,15 +57,12 @@ impl LocalIndex {
         Slot::Other(next)
     }
 
-    /// The slot of `local` if it is a register, a minted version or an
-    /// already registered outside local.
     #[inline]
     pub fn find(&self, local: &RcLocal) -> Option<Slot> {
         self.classify(local.stable_id())
     }
 }
 
-/// A value per local slot; unset slots read as `fill`.
 #[derive(Clone, Debug, Default)]
 pub struct LocalVec<T> {
     lifted: Vec<T>,

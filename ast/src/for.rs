@@ -6,7 +6,6 @@ use parking_lot::Mutex;
 use std::fmt;
 use triomphe::Arc;
 
-/// The bytecode preparation strategy used by a generic-for loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ForPrepKind {
     Generic,
@@ -14,27 +13,17 @@ pub enum ForPrepKind {
     Inext,
 }
 
-/// VM semantics profile used to interpret the protocol metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VmProfileId {
     Luau,
 }
 
-/// Stable identity for one generic-for protocol pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ForId {
     pub prep_pc: usize,
     pub step_pc: usize,
 }
 
-/// Provenance for a compiler-emitted generic-for protocol.
-///
-/// The pair `(prep_pc, step_pc)` is a stable loop identity.  The remaining
-/// fields preserve the exact control-flow and result shape that produced the
-/// internal marker, allowing structuring passes to reject ambiguous pairs.
-/// Metadata is optional only for compatibility with hand-built AST fixtures;
-/// production bytecode lifting always attaches it, and the typed source-like
-/// structurer rejects a reachable marker when the identity is absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ForOrigin {
     pub prep_pc: usize,
@@ -64,8 +53,6 @@ impl ForOrigin {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct NumForInit {
-    // TODO: REFACTOR: store 3 `Assign`s instead
-    // TODO: STYLE: rename to `control`? that's what lua calls it
     pub counter: (LValue, RValue),
     pub limit: (LValue, RValue),
     pub step: (LValue, RValue),
@@ -81,8 +68,6 @@ impl NumForInit {
     }
 }
 
-// NumForInit checks if counter, limit and step are numbers
-// this can result in an error, so it has side effects.
 has_side_effects!(NumForInit);
 
 impl Traverse for NumForInit {
@@ -185,15 +170,11 @@ impl fmt::Display for NumForInit {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct NumForNext {
-    // TODO: REFACTOR: store an `Assign` and an `If` instead?
-    // TODO: REFACTOR: this is the worst s$H##()WT ever literally
-    // TODO: STYLE: rename to `control`? that's what lua calls it
-    pub counter: (LValue, RValue), // RcLocal, // cant be of type RcLocal because Traverse
+    pub counter: (LValue, RValue),
     pub limit: RValue,
     pub step: RValue,
 }
 
-// NumForNext can error if the types of counter, limit and step are wrong
 has_side_effects!(NumForNext);
 
 impl NumForNext {
@@ -288,20 +269,17 @@ impl fmt::Display for NumForNext {
     }
 }
 
-// TODO: STYLE: this should probably be named "NumFor"
 #[derive(Debug, Clone)]
 pub struct NumericFor {
     pub initial: RValue,
     pub limit: RValue,
     pub step: RValue,
-    // TODO: STYLE: rename to `control`? (thats what lua calls it)
     pub counter: RcLocal,
     pub block: Arc<Mutex<Block>>,
 }
 
 impl PartialEq for NumericFor {
     fn eq(&self, _other: &Self) -> bool {
-        // TODO: compare block
         false
     }
 }
@@ -518,12 +496,8 @@ impl fmt::Display for GenericForInit {
     }
 }
 
-// TODO: STYLE: i think GenericFor is a bad name, lua calls iterators "generators",
-// so maybe uh GenerativeFor? LOL
-// or GenFor?
 #[derive(Debug, PartialEq, Clone)]
 pub struct GenericForNext {
-    // TODO: REFACTOR: store an `Assign` with a `Call` and an `If` instead?
     pub res_locals: Vec<LValue>,
     pub generator: RValue,
     pub state: RValue,
@@ -569,7 +543,6 @@ impl GenericForNext {
     }
 }
 
-// GenericForNext can error
 has_side_effects!(GenericForNext);
 
 impl Traverse for GenericForNext {
@@ -598,9 +571,6 @@ impl Traverse for GenericForNext {
     }
 
     fn rvalues_mut(&mut self) -> Vec<&mut RValue> {
-        // `control` is a hidden register represented as an RcLocal rather than
-        // an expression.  It is still exposed through `LocalRw::values_read`
-        // below so SSA/local-renaming passes cannot miss it.
         vec![&mut self.generator, &mut self.state]
     }
 
@@ -611,8 +581,6 @@ impl Traverse for GenericForNext {
 
 impl LocalRw for GenericForNext {
     fn visit_local_writes<'a, F: FnMut(&'a RcLocal) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
-        // The hidden control update belongs only to the non-nil edge. These
-        // visitors, like values_written below, expose definite block writes.
         self.res_locals.iter().all(|local| local.visit_local_writes(visit))
     }
 
@@ -641,13 +609,6 @@ impl LocalRw for GenericForNext {
     }
 
     fn values_written(&self) -> Vec<&RcLocal> {
-        // `control` is updated only on the Then/non-nil edge.  LocalRw has no
-        // edge-sensitive write representation, and its callers treat this
-        // list as definite block writes, so including `control` here would be
-        // unsound on the exhaustion edge.  The CFG fallback materializes the
-        // conditional `control = first_result` explicitly; the source-shaped
-        // structurer separately validates that the hidden protocol local is
-        // not observable outside the marker pair.
         self.res_locals
             .iter()
             .flat_map(|l| l.values_written())
@@ -688,7 +649,6 @@ pub struct GenericFor {
 
 impl PartialEq for GenericFor {
     fn eq(&self, _other: &Self) -> bool {
-        // TODO: compare block
         false
     }
 }

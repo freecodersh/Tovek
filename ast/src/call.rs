@@ -46,7 +46,6 @@ impl PartialEq for Call {
 }
 impl fmt::Debug for Call {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Preserve semantic debug fingerprints used by existing diagnostics.
         let mut debug = f.debug_struct("Call");
         debug.field("value", &self.value).field("arguments", &self.arguments);
         if self.group_callee { debug.field("group_callee", &true); }
@@ -120,15 +119,7 @@ impl Call {
     }
 }
 
-// call can error
 has_side_effects!(Call);
-// impl SideEffects for Call {
-//     fn has_side_effects(&self) -> bool {
-//         matches!(self.value, box RValue::Local(_))
-//             || self.value.has_side_effects()
-//             || self.arguments.iter().any(|arg| arg.has_side_effects())
-//     }
-// }
 
 impl Traverse for Call {
     fn visit_rvalues<'a, F: FnMut(&'a crate::RValue) -> bool + ?Sized>(&'a self, visit: &mut F) -> bool {
@@ -194,7 +185,6 @@ impl fmt::Display for Call {
 #[derive(Clone, PartialEq)]
 pub struct MethodCall {
     pub node_origin: crate::node_origins::Origin,
-    // TODO: STYLE: rename to object?
     pub value: Box<RValue>,
     pub method: String,
     pub arguments: Vec<RValue>,
@@ -211,7 +201,6 @@ impl MethodCall {
     }
 }
 
-// this should reflect Index
 has_side_effects!(MethodCall);
 
 impl Traverse for MethodCall {

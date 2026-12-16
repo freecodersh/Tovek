@@ -36,14 +36,12 @@ pub(crate) fn unfold(function: &mut Function, lines: &[Option<u32>], inlined: &[
     let Some(units) = Units::of(&function.instructions) else { return };
     let jumps = returns.iter().enumerate().filter_map(|(index, &(pc, register))| {
         let target = returns[index + 1..].iter().find(|&&(_, other)| other == register)?.0;
-        // Its line is that of the statement before the jump.
         let unit = units.at.iter().position(|unit| unit.pc == pc)?;
         let before = units.at[..unit].last()?;
         let line = |pc: usize| lines.get(pc).copied().flatten();
         if line(pc)? != line(before.pc + before.length - 1)? || line(target)? <= line(pc)?
             || inlined.get(line(pc)? as usize).is_some_and(|inlined| *inlined) { return None; }
         let stored = units.at[..unit].iter().rposition(|unit| unit.writes.contains(register))?;
-        // Stored on the way to it.
         if units.at[stored + 1..=unit].iter().any(|unit| units.leaders.contains(&unit.pc)) { return None; }
         units.declared(function, stored, register).then_some((pc, target))
     }).collect::<Vec<_>>();
@@ -66,7 +64,6 @@ struct Units {
 }
 
 impl Units {
-    /// `None` where an instruction is unknown.
     fn of(instructions: &[Instruction]) -> Option<Self> {
         let mut units = Self { at: Vec::new(), leaders: FxHashSet::default() };
         let mut open = None;
@@ -87,12 +84,9 @@ impl Units {
         Some(units)
     }
 
-    /// Whether the register of the value stored at `stored` is one a `local`
-    /// without a value declares, which nothing has read.
     fn declared(&self, function: &Function, stored: usize, register: u8) -> bool {
         let Some(declared) = self.at[..stored].iter().rposition(|unit| matches!(function.instructions[unit.pc],
             Instruction::BC { op_code: LOP_LOADNIL, a, .. } if a == register)) else { return false };
-        // `return nil` loads one too.
         let returns = |unit: &Unit| matches!(function.instructions[unit.pc], Instruction::BC { op_code: LOP_RETURN, a, b: 2, .. } if a == register);
         !returns(&self.at[declared + 1])
             && self.at[declared + 1..stored].iter().all(|unit| !unit.reads.contains(register) || returns(unit))

@@ -4,7 +4,6 @@ use triomphe::Arc;
 use crate::{Block, LocalRw, RValue, RcLocal, Traverse, formatter::Formatter, has_side_effects};
 use std::fmt;
 
-// TODO: move condition after block
 #[derive(Debug, Clone)]
 pub struct Repeat {
     pub condition: RValue,
@@ -13,7 +12,6 @@ pub struct Repeat {
 
 impl PartialEq for Repeat {
     fn eq(&self, _other: &Self) -> bool {
-        // TODO: compare block
         false
     }
 }

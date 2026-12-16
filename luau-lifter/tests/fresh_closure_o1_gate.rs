@@ -25,8 +25,6 @@ fn the_fresh_literal_captures_a_written_local() {
         try_decompile_bytecode_artifact_with_diagnostics(BYTECODE, 1, None, DecompileOptions::default())
             .expect("decompiles");
     let source = &artifact.source;
-    // The captured local is declared first and assigned after: written, Luau
-    // captures it by reference and never shares the literal.
     let assigned = source.lines().find_map(|line| {
         let (left, right) = line.trim().split_once(" = ")?;
         (right == "print" && !left.starts_with("local ")).then_some(left)

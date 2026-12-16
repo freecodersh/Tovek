@@ -200,8 +200,6 @@ fn choose(block: &Block, active: usize, tail: Option<&RValue>, info: &Constraint
     }
     let need = peak - LOCAL_LIMIT;
     let mut best: Option<Run> = None;
-    // Only a declaration's last use can improve the choice. At most
-    // LOCAL_LIMIT declarations precede the first overflowing statement.
     for bound in &declarations {
         let end = bound.end;
         if end >= heights.len() || end + 1 >= n {

@@ -88,23 +88,11 @@ struct Node {
     type_evidence: Vec<TypeEvidence>,
     overflow: bool,
     changed_round: u8,
-    /// The byte length of the base a namer counted from to spell `before`, and
-    /// its counter (`part` and 2 for `part2`; `v` and 7 for `v7`): what suffix
-    /// compaction may return to.
     stem: Option<(usize, usize)>,
-    /// The spelling compaction tries before counting from the base: the
-    /// private field the base was read from (`_light` for `light2` of
-    /// `self._light`). Never for a recorded source name.
     alternative: Option<String>,
-    /// Clock at which the binding becomes visible: the end of its declaring
-    /// statement, or the start of a parameter's or loop variable's body.
     visible_from: Option<u32>,
-    /// `[visible_from, exit of its scope]` on the graph clock (`Graph::tick`).
     region: Option<(u32, u32)>,
-    /// The clock of every reference (read, write or capture) and of the
-    /// declaration itself, in order.
     references: Vec<u32>,
-    /// Where the binding was first met in the walk (its index in `order`).
     position: usize,
 }
 
@@ -115,9 +103,6 @@ enum ReturnRole {
 
 struct FunctionRoles {
     parameters: Vec<u64>,
-    // Only a straight-line body with a fixed tuple of scalar local/field
-    // reads. Field names describe result roles, not effect-free value aliases.
-    // Never a guessed open pack, implicit nil, branch or nested-function return.
     returns: Option<Vec<ReturnRole>>,
     variadic: bool,
 }
@@ -133,17 +118,9 @@ struct Graph {
     nodes: crate::FxIndexMap<u64, Node>,
     order: Vec<u64>,
     scopes: Vec<Option<usize>>,
-    /// One preorder clock over statements, references and scope exits. Two
-    /// statements of one scope are ordered, and a binding's region is never
-    /// empty (it holds at least its scope's exit).
     clock: u32,
-    /// The bindings each scope declares, closed into regions at its exit.
     scope_declarations: Vec<Vec<u64>>,
-    /// Globals the output prints without a node for them (`table.pack` of an
-    /// open SETLIST, `vector.create` of a vector literal, ...): no binding may
-    /// take these names anywhere.
     globals: BTreeSet<String>,
-    /// The clocks at which the tree reads or writes each global.
     global_references: FxHashMap<String, Vec<u32>>,
     copies: Vec<(u64, u64)>,
     functions: BTreeMap<u64, FunctionRoles>,
@@ -151,23 +128,14 @@ struct Graph {
     reads: Vec<(u64, String)>,
     joins: Vec<(u64, u64, u64)>,
     calls: Vec<(Option<u64>, Vec<Option<u64>>)>,
-    /// `local value = use(state)`: (value, state).
     state_reads: Vec<(u64, u64)>,
-    /// Locals declared as a table constructor.
     tables: BTreeSet<u64>,
-    /// The locals `merge(table, props)` calls start from.
     merge_bases: Vec<u64>,
-    /// `local a, b = helper(...)` calls the de-inliner rebuilt: (helper,
-    /// result locals, the constant arguments by position).
     rebuilt_results: Vec<(u64, Vec<Option<u64>>, Vec<Option<RValue>>)>,
-    /// The function each local is declared as, read only for the helpers of
-    /// `rebuilt_results`.
     closures: BTreeMap<u64, Arc<Mutex<Function>>>,
     report: Report,
 }
 
-// Explanations never participate in candidate ranking, deduplication or budgets.
-// Source-only callers still collect all naming evidence, but need no report text.
 fn report_witness(emit: bool, build: impl FnOnce() -> String) -> String {
     if emit { build() } else { String::new() }
 }
@@ -177,27 +145,20 @@ pub(crate) fn generated(name: &str) -> bool {
     matches!(chars.next(), Some('p' | 'v')) && chars.all(|c| c.is_ascii_digit())
 }
 
-/// `v7` counts from `v`, `p3` from `p`.
 fn generated_stem(name: &str) -> Option<(usize, usize)> {
     let stem = name.get(..1).filter(|_| generated(name))?;
     Some((1, crate::name_spelling::suffix_of(name, stem)?))
 }
 
-/// A local named only after the Fusion constructor that made it (`computed`
-/// for `scope:Computed(..)`, `value` for `scope:Value(..)`): strong role
-/// evidence, such as the property it is bound to, names it better.
 fn weak(node: &Node) -> bool {
     node.name_tier == crate::NameTier::TypeFallback
         || node.kind == "local" && matches!(node.before.trim_end_matches(|c: char| c.is_ascii_digit()), "computed" | "value")
 }
 
-/// The name `node` carries before any counter a namer added (`part` for
-/// `part2`): what its role is when another binding borrows it.
 fn base_name(node: &Node) -> &str {
     node.stem.map_or(&node.before, |(stem, _)| &node.before[..stem])
 }
 
-/// The lowest priority that renames `node`'s current name.
 fn rename_floor(node: &Node) -> u8 {
     if node.name_tier == crate::NameTier::TypeFallback { 21 }
     else if weak(node) { 80 } else { 40 }
@@ -219,10 +180,6 @@ fn string(value: &RValue) -> Option<&str> {
 }
 
 fn field_role(key: &str) -> Option<String> {
-    // Internal warning/constant keys with shouting underscore-separated words
-    // are poor parameter roles (and lowercasing only their first letter yields
-    // names such as eXTREMELY_DANGEROUS_usedAsValue). Keep the prior name instead.
-    // Ordinary private fields such as `_scope` still carry useful role evidence.
     if key.contains('_')
         && key.split('_').any(|word| {
             word.len() > 1
@@ -236,14 +193,12 @@ fn field_role(key: &str) -> Option<String> {
     crate::name_locals::param_name_from_field_key(key)
 }
 
-/// `FrameClock()` builds a `frameClock` (`name_locals::type_call_name`).
 fn type_call_role(value: &RValue) -> Option<String> {
     let RValue::Local(callee) = as_call(value)?.value.as_ref() else { return None; };
     let name = callee.0.lock().0.clone()?;
     crate::name_locals::type_call_name(&name)
 }
 
-/// `Utils.merge` or a local `merge`: a call merging tables into a new one.
 fn is_merge(callee: &RValue) -> bool {
     match callee {
         RValue::Index(index) => matches!(string(&index.right), Some("merge" | "Merge")),
@@ -252,7 +207,6 @@ fn is_merge(callee: &RValue) -> bool {
     }
 }
 
-/// The state a Fusion read `use(state)` (or `use(state) or default`) reads.
 fn state_read_source(value: &RValue) -> Option<u64> {
     let value = match value {
         RValue::Binary(binary) if binary.operation == crate::BinaryOperation::Or => &*binary.left,
@@ -273,10 +227,6 @@ fn local_id(value: &RValue) -> Option<u64> {
     value.as_local().map(RcLocal::stable_id)
 }
 
-/// Describe a retained arithmetic snapshot after motion has finished. These
-/// names describe syntax, not recovered source names or runtime numeric facts.
-/// Keep this deliberately small: generic `sum/product/value` labels obscure
-/// dependencies, while midpoint and half-of-a-named-quantity carry a role.
 fn arithmetic_snapshot_role(value: &RValue) -> Option<String> {
     let RValue::Binary(binary) = value else { return None; };
     if binary.operation != crate::BinaryOperation::Div
@@ -316,8 +266,6 @@ fn as_call(value: &RValue) -> Option<&Call> {
     }
 }
 
-// Only a syntactically static script path. This is naming context, not module
-// resolution or a claim that require is pure or that exports have known types.
 fn module_leaf(value: &RValue) -> Option<String> {
     let call = as_call(value)?;
     if !matches!(&*call.value, RValue::Global(g) if g.0 == b"require") || call.arguments.len() != 1
@@ -349,8 +297,6 @@ fn module_leaf(value: &RValue) -> Option<String> {
     None
 }
 
-// Assertion messages must name exactly one identifier, and the guard must
-// refer to exactly one local through supported expressions. No free-text guess.
 fn assertion_name(message: &str) -> Option<&str> {
     let parts: Vec<_> = message.split('`').take(4).collect();
     (parts.len() == 3 && useful(parts[1])).then(|| parts[1])
@@ -422,9 +368,6 @@ impl Graph {
             let data = local.0.lock();
             let before = data.0.clone().unwrap_or_default();
             let source_protected = !data.2.is_empty();
-            // Only a counter some pass appended (and recorded) is one: in
-            // `wheel_2` for the child `Wheel_2` the number is evidence. A
-            // recorded source name only ever compacts back to itself.
             let stem = data
                 .namer_stem()
                 .map(|(stem, counter)| (stem.len(), counter))
@@ -512,7 +455,6 @@ impl Graph {
         self.clock
     }
 
-    /// A read, write or capture of `local` at the current point.
     fn reference(&mut self, local: &RcLocal) -> Option<&mut Node> {
         let at = self.tick();
         let node = self.node(local)?;
@@ -522,7 +464,6 @@ impl Graph {
 
     fn global_reference(&mut self, name: &[u8]) {
         let at = self.tick();
-        // A name no identifier spells prints as `getfenv(1)["name"]`.
         if !crate::formatter::Formatter::<std::fmt::Formatter>::is_valid_name(name) {
             self.globals.insert("getfenv".into());
         }
@@ -535,23 +476,18 @@ impl Graph {
         }
     }
 
-    /// The bindings `locals` become visible at `at`. The declaration counts
-    /// as a reference too, so two bindings of one name never overlap, even
-    /// unread: no output shadows a binding.
     fn make_visible<'b>(&mut self, locals: impl IntoIterator<Item = &'b RcLocal>, at: u32) {
         for local in locals {
             if let Some(node) = self.nodes.get_mut(&local.stable_id())
                 && node.visible_from.is_none()
             {
                 node.visible_from = Some(at);
-                // A local function's body references it before its statement ends.
                 let position = node.references.partition_point(|&earlier| earlier < at);
                 node.references.insert(position, at);
             }
         }
     }
 
-    /// Close the regions of the bindings `scope` declared.
     fn exit_scope(&mut self, scope: usize) {
         let exit = self.tick();
         for id in std::mem::take(&mut self.scope_declarations[scope]) {
@@ -662,7 +598,6 @@ impl Graph {
                 }
             }
             RValue::Global(global) => self.global_reference(&global.0),
-            // Vector literals print through the `vector` library.
             RValue::Literal(Literal::Vector(..) | Literal::VectorD(..)) => {
                 self.globals.insert("vector".into());
             }
@@ -778,9 +713,6 @@ impl Graph {
                     }
                     if assign.right.len() == 1 {
                         if let Some(call) = as_call(&assign.right[0]) {
-                            // In assignment position the lifter also uses
-                            // Select::Call for a fixed multi-result CALL. The
-                            // formatter emits it bare; the LHS fixes its arity.
                             self.results.push(ResultUse { callee: local_id(&call.value),
                                 arguments: call.arguments.last().is_none_or(|arg| !matches!(arg, RValue::Call(_) | RValue::MethodCall(_) | RValue::VarArg(_))).then_some(call.arguments.len()),
                                 destinations: assign.left.iter().map(|v| v.as_local().map(RcLocal::stable_id)).collect() });
@@ -884,7 +816,6 @@ impl Graph {
                     }
                     self.globals.insert("__close_uv".into());
                 }
-                // Repeat's condition is in its body's scope.
                 Statement::Repeat(repeat) => {
                     let child = self.child_scope(scope);
                     self.block(&repeat.block.lock(), child, depth + 1);
@@ -924,9 +855,6 @@ impl Graph {
                 }
                 _ => {}
             }
-            // A declared local is visible after its statement, except that
-            // `local f = function ... end` prints as `local function f`, whose
-            // body already sees `f`.
             if let Statement::Assign(assign) = statement
                 && assign.prefix
             {
@@ -954,16 +882,10 @@ impl Graph {
     }
 
     fn resolvable_function(&self, id: u64) -> bool {
-        // A Ref capture alone does not rebind a function. Resolve only a
-        // lexically owned closure declaration with exactly one write in the
-        // entire graph, including nested closures. Value-role copy edges still
-        // use the stricter immutable() gate and never unify capture cells.
         self.functions.contains_key(&id) && self.nodes.get(&id).is_some_and(|node|
             node.kind == "local" && node.writes == 1 && node.scope.is_some() && !node.ambiguous_owner)
     }
 
-    /// The one name the best useful candidates of `id` agree on, if they rank
-    /// at 40 or above.
     fn best(&self, id: u64) -> Option<(String, u8)> {
         let candidates = &self.nodes[&id].candidates;
         let priority = candidates.iter().filter(|c| useful(&c.name)).map(|c| c.priority).max()?;
@@ -990,8 +912,6 @@ impl Graph {
                 self.report.unresolved_calls += 1;
                 continue;
             };
-            // Only exact-arity local arguments are connected, never guessed tail
-            // results, dynamic dispatch, writes or mutable capture cells.
             let parameters = &function.parameters;
             if function.variadic || parameters.len() != arguments.len() {
                 self.report.refused_edges += 1;
@@ -1049,10 +969,6 @@ impl Graph {
             if !valid { self.report.refused_edges += 1; }
             valid
         }).collect();
-        // Keep exactly four synchronous rounds and the original join/edge order.
-        // Candidates are only appended or replaced by a strictly higher priority.
-        // Re-emitting an unchanged source cannot change a target, even at its cap:
-        // an earlier refusal already set overflow, and candidates are never removed.
         for round in 0..4 {
             let mut pending = Vec::new();
             for &(dest, a, b) in &joins {
@@ -1093,12 +1009,6 @@ impl Graph {
         }
     }
 
-    /// The results of a call the de-inliner rebuilt take the names of the
-    /// locals the helper returns (`local track = loadTrack(...)` for a
-    /// helper ending `return track`), else the subject its name gives
-    /// (`loadTrack` -> `track`): the inlined copy held the value in that
-    /// local before the call was rebuilt. Priority 40, the rename floor, so
-    /// any other role evidence of the result decides first.
     fn name_rebuilt_results(&mut self) {
         let mut returned: BTreeMap<(u64, usize), Vec<Option<u64>>> = BTreeMap::new();
         for (callee, destinations, constants) in std::mem::take(&mut self.rebuilt_results) {
@@ -1132,16 +1042,7 @@ impl Graph {
         }
     }
 
-    /// Final spellings, each checked against declared regions (`NameIndex`):
-    /// - an unread generated local becomes `_`, as source spells a discarded
-    ///   value (`local _, value = f()`), unless another `_` overlaps it;
-    /// - a role proposal takes its name, or the first free counted spelling;
-    /// - a counted name returns to the lowest free spelling of its base:
-    ///   `part2` -> `part` once the binding that held `part` there is gone,
-    ///   `p2` -> `p` after the receiver became `self`, a nested `i2` -> `j`.
     fn respell(&mut self, proposals: &BTreeMap<u64, String>, statuses: &mut BTreeMap<u64, &'static str>) {
-        // Every reference must lie in the binding's own region, or printing
-        // could resolve it elsewhere.
         fn renamable(node: &Node) -> bool {
             !node.ambiguous_owner
                 && node.scope.is_some()
@@ -1151,8 +1052,6 @@ impl Graph {
                 })
         }
         let emit = self.options.emit_report;
-        // The bases every query below spells from: only names counted from one
-        // of them are ever asked about, so only those are indexed.
         let mut bases: FxHashSet<Cow<str>> = proposals.values().map(|base| Cow::Owned(proposal_base(base))).collect();
         let mut underscore_unread = !self.global_references.contains_key("_");
         let mut unread = Vec::new();
@@ -1168,8 +1067,6 @@ impl Graph {
                 compactions.push((node.position, id));
             }
         }
-        // Unread temps become `_` unless the script reads a `_`; one whose
-        // region another `_` overlaps keeps its counted name instead.
         if !underscore_unread {
             compactions.extend(unread.drain(..).filter(|(_, id)| self.nodes[id].stem.is_some()));
         }
@@ -1191,8 +1088,6 @@ impl Graph {
                 bases.insert(Cow::Borrowed(alternative));
             }
         }
-        // Every candidate is a base, or a base and a counter (`part2`,
-        // `bit32_2`, `clone_2`).
         let relevant = |name: &str| {
             let counted = name.trim_end_matches(|c: char| c.is_ascii_digit());
             bases.contains(name) || bases.contains(counted) || counted.strip_suffix('_').is_some_and(|base| bases.contains(base))
@@ -1212,7 +1107,6 @@ impl Graph {
             if emit { statuses.insert(id, "discarded_unread"); }
             self.report.renamed += 1;
         }
-        // Earlier bindings take the lower counts.
         compactions.sort_unstable();
         let mut candidate = String::new();
         let mut proposed: Vec<_> = proposals.iter().map(|(id, base)| (self.nodes[id].position, *id, base)).collect();
@@ -1245,9 +1139,7 @@ impl Graph {
             let node = &self.nodes[&id];
             let Some((stem, counter)) = node.stem else { continue };
             let stem = &node.before[..stem];
-            // Nested loop counters read `i`, `j`, `k`, as source spells them.
             let ladder: &[&str] = if node.kind == "iteration" && stem == "i" { &["i", "j", "k"] } else { &[stem] };
-            // The base's distinct spelling comes before any counter.
             let rungs = ladder.len() + usize::from(node.alternative.is_some());
             let attempts = rungs + counter.saturating_sub(2);
             for attempt in 0..attempts.min(32) {
@@ -1260,7 +1152,6 @@ impl Graph {
                         candidate.clear();
                         candidate.push_str(alternative);
                     }
-                    // A `clone_3` family stays spelled with `_`.
                     _ if node.before.as_bytes()[stem.len()] == b'_' && !stem.ends_with(|c: char| c.is_ascii_digit()) => {
                         candidate.clear();
                         let _ = write!(candidate, "{stem}_{}", attempt - rungs + 2);
@@ -1282,7 +1173,6 @@ impl Graph {
         }
     }
 
-    /// The names other scripts give locals used like those no rule names.
     fn propose_learned_names(&self, block: &Block, proposals: &mut BTreeMap<u64, String>) {
         let wanted = self.nodes.iter().filter_map(|(&id, node)| {
             let current = proposals.get(&id).map_or_else(|| base_name(node), String::as_str);
@@ -1294,7 +1184,6 @@ impl Graph {
             let what = if generated(current) { what }
                 else if crate::learned_names::WEAK.contains(&current) { what.to_ascii_uppercase() }
                 else { return None };
-            // A temporary nothing reads stays one.
             let nameable = !node.source_protected && !node.ambiguous_owner && node.scope.is_some()
                 && (node.reads != 0 || node.kind != "local");
             nameable.then_some((id, what))
@@ -1327,9 +1216,6 @@ impl Graph {
                 }
             }
             self.propagate::<true>();
-            // A read of a state's current value is named after the state, once
-            // the state's own name is settled (`use(anchorPoint)` ->
-            // `currentAnchorPoint`).
             for (value, state) in std::mem::take(&mut self.state_reads) {
                 let Some(node) = self.nodes.get(&state) else { continue; };
                 let name = match self.best(state) {
@@ -1347,8 +1233,6 @@ impl Graph {
                     });
                 }
             }
-            // The table `merge(table, props)` starts from holds the defaults
-            // the props override.
             for table in std::mem::take(&mut self.merge_bases) {
                 if self.tables.contains(&table) && self.immutable(table) {
                     self.candidate(table, Candidate {
@@ -1451,21 +1335,6 @@ impl Graph {
     }
 }
 
-/// Where every name is declared and referenced, on the graph clock
-/// (`Graph::tick`). Clocks run in preorder, so every scope spans one clock
-/// interval, and a binding's region (from where it becomes visible to its
-/// scope's exit) holds exactly the points it is visible at. A name is free for
-/// a binding exactly when no other entity of that name, binding or global, is
-/// referenced inside the binding's region (a declaration counts as a
-/// reference), and no reference of the binding lies inside another same-named
-/// binding's region: the new spelling neither captures a reference nor
-/// shadows a binding.
-///
-/// A binding indexed by region has every reference inside it (any other is
-/// reserved everywhere), so only bindings whose regions overlap can conflict:
-/// a name with few holders is checked holder by holder, and a crowded one
-/// (`p`, `v`) through sorted lists built on first use. A query costs one hash
-/// lookup and O(log n) per reference of the binding.
 struct NameIndex<'a> {
     file_unique: bool,
     names: FxHashMap<Cow<'a, str>, NameEntry<'a>>,
@@ -1473,16 +1342,12 @@ struct NameIndex<'a> {
 
 #[derive(Default)]
 struct NameEntry<'a> {
-    /// No binding may take the name anywhere: a global the output prints
-    /// without a node, or a holder without a region holding all its references.
     universal: bool,
-    /// The sorted reference clocks of the global of this name.
     global: &'a [u32],
     holders: Holders<'a>,
     occupancy: Option<Occupancy<'a>>,
 }
 
-/// The bindings holding one name; most names have one.
 enum Holders<'a> {
     One(&'a Node),
     Many(Vec<&'a Node>),
@@ -1523,21 +1388,14 @@ impl<'a> Holders<'a> {
     }
 }
 
-/// A name with more holders than this is checked through sorted lists.
 const CROWDED: usize = 16;
 
-/// One crowded name's references and regions, sorted for binary search.
 #[derive(Default)]
 struct Occupancy<'a> {
     references: Vec<u32>,
-    /// Sorted by start, with `reach[i]` the latest end among the first `i + 1`:
-    /// some region holds `at` exactly when the last one starting at or before
-    /// `at` has `reach >= at`.
     regions: Vec<(u32, u32)>,
     reach: Vec<u32>,
-    /// Holders that took the name after the lists were built, checked one by one.
     joined: Vec<&'a Node>,
-    /// Holders in the lists that have since left the name, discounted exactly.
     left: Vec<&'a Node>,
 }
 
@@ -1555,27 +1413,21 @@ impl<'a> Occupancy<'a> {
         occupancy
     }
 
-    /// Whether a reference of a current listed holder lies in `region`.
     fn referenced_within(&self, region: (u32, u32)) -> bool {
         let all = count_within(&self.references, region);
-        // The references of holders that left are a subset of the lists.
         all > 0 && all > self.left.iter().map(|node| count_within(&node.references, region)).sum::<usize>()
     }
 
-    /// Whether some listed region holds `at`, the regions of holders that left
-    /// included.
     fn covers(&self, at: u32) -> bool {
         let starting = self.regions.partition_point(|&(start, _)| start <= at);
         starting > 0 && self.reach[starting - 1] >= at
     }
 }
 
-/// How many references in the sorted `references` lie in `[start, end]`.
 fn count_within(references: &[u32], (start, end): (u32, u32)) -> usize {
     references.partition_point(|&at| at <= end) - references.partition_point(|&at| at < start)
 }
 
-/// Whether some reference in the sorted `references` lies in `[start, end]`.
 fn referenced_within(references: &[u32], (start, end): (u32, u32)) -> bool {
     let first = references.partition_point(|&at| at < start);
     references.get(first).is_some_and(|&at| at <= end)
@@ -1585,8 +1437,6 @@ fn holds(region: Option<(u32, u32)>, at: u32) -> bool {
     region.is_some_and(|(start, end)| start <= at && at <= end)
 }
 
-/// The base a role proposal spells from: a builtin's spelling reads as its
-/// alternative (`type` -> `kind`).
 fn proposal_base(base: &str) -> String {
     match crate::name_spelling::soft_reserved(base) {
         true => crate::name_spelling::builtin_alternative(base).unwrap_or_else(|| base.to_string()),
@@ -1594,8 +1444,6 @@ fn proposal_base(base: &str) -> String {
     }
 }
 
-/// Spell the `counter`-th name counted from `base` into `out`, the base
-/// itself first.
 fn spell_counted(out: &mut String, base: &str, counter: usize) {
     out.clear();
     if counter < 2 {
@@ -1605,8 +1453,6 @@ fn spell_counted(out: &mut String, base: &str, counter: usize) {
     }
 }
 
-/// Whether two bindings may share a name: neither references a point inside
-/// the other's region.
 fn compatible(node: &Node, other: &Node) -> bool {
     let (Some(region), Some(other_region)) = (node.region, other.region) else { return false };
     other_region.1 < region.0
@@ -1615,8 +1461,6 @@ fn compatible(node: &Node, other: &Node) -> bool {
 }
 
 impl<'a> NameIndex<'a> {
-    /// Index the bindings and globals whose names are `relevant`: the only
-    /// names queries ask about.
     fn new(
         nodes: &'a crate::FxIndexMap<u64, Node>, globals: &'a BTreeSet<String>, references: &'a FxHashMap<String, Vec<u32>>,
         file_unique: bool, relevant: impl Fn(&str) -> bool,
@@ -1650,7 +1494,6 @@ impl<'a> NameIndex<'a> {
         entry.universal |= !enclosed || node.ambiguous_owner;
         entry.holders.push(node);
         if let Some(occupancy) = &mut entry.occupancy {
-            // Rebuilt once enough holders joined to make one-by-one checks slow.
             if occupancy.joined.len() < 64 {
                 occupancy.joined.push(node);
             } else {
@@ -1667,14 +1510,12 @@ impl<'a> NameIndex<'a> {
                 Some(position) => {
                     occupancy.joined.swap_remove(position);
                 }
-                // Rebuilt once enough holders left to make discounting slow.
                 None if occupancy.left.len() < 64 => occupancy.left.push(node),
                 None => entry.occupancy = None,
             }
         }
     }
 
-    /// Whether `node` may be spelled `name`.
     fn free(&mut self, name: &str, node: &Node) -> bool {
         let Some(entry) = self.names.get_mut(name) else { return true };
         if entry.universal {
@@ -1695,7 +1536,6 @@ impl<'a> NameIndex<'a> {
         let covered = |at: u32| {
             occupancy.covers(at)
                 && (!occupancy.left.iter().any(|other| holds(other.region, at))
-                    // A region of a holder that left holds `at`: ask the holders.
                     || holders.iter().any(|other| holds(other.region, at)))
         };
         !occupancy.referenced_within(region)
@@ -1704,15 +1544,6 @@ impl<'a> NameIndex<'a> {
     }
 }
 
-/// The local a function returns in each of its first `slots` results: the
-/// same one of its own locals (never a parameter) on every `return` that
-/// gives the slot a value other than `nil`. Nested functions' returns are
-/// theirs; `budget` bounds the statements visited.
-/// The name the value of `local` (declared at `function`'s top) takes
-/// with the call's constant arguments for its parameters: a lookup by a
-/// parameter (`local child = instance:FindFirstChild(childName)`) called
-/// with `"Drop"` gives `drop`, as the copy's own `FindFirstChild("Drop")`
-/// named it before the call was rebuilt.
 fn constant_lookup_name(function: &Function, local: u64, constants: &[Option<RValue>]) -> Option<String> {
     fn substitute(value: &mut RValue, parameters: &[RcLocal], constants: &[Option<RValue>], changed: &mut bool) {
         if let RValue::Local(read) = value
@@ -1916,8 +1747,6 @@ mod tests {
         for seed in 1..60u64 {
             let mut random = seed;
             let mut next = move || { random ^= random << 13; random ^= random >> 7; random ^= random << 17; random as u32 };
-            // Laminar scopes as preorder clock intervals, each binding visible
-            // from a point of its scope to the scope's exit.
             let mut scopes = vec![(0u32, 100_000u32)];
             while scopes.len() < 24 {
                 let (start, end) = scopes[next() as usize % scopes.len()];
@@ -1951,7 +1780,6 @@ mod tests {
                     let expected = holders.iter().all(|id| compatible(node, &graph.nodes[id]));
                     assert_eq!(index.free("x", node), expected, "seed {seed}, step {step}");
                 }
-                // Holders leave and join the crowded name between queries.
                 let id = locals[next() as usize % 60].stable_id();
                 let node = &graph.nodes[&id];
                 if let Some(position) = holders.iter().position(|&holder| holder == id) {
@@ -1969,9 +1797,6 @@ mod tests {
 
     #[test]
     fn sequential_bindings_of_one_scope_keep_distinct_names() {
-        // `local a = 1; local b = 2; return a + b`: a scope-entry clock gave
-        // both the empty region of a scope with no later child, and could
-        // spell them `x` and `x`.
         let a = local("v");
         let b = local("v2");
         let block = Block(vec![
@@ -1988,8 +1813,6 @@ mod tests {
 
     #[test]
     fn a_name_used_only_before_a_declaration_is_free_after_it() {
-        // `if c then local part = ...; use(part) end; local part2 = ...`: the
-        // earlier binding's region ended, so the later one compacts to `part`.
         let early = local("part");
         let late = counted("part2", "part");
         let block = Block(vec![
@@ -2004,7 +1827,6 @@ mod tests {
         ]);
         run(&block);
         assert_eq!(late.to_string(), "part");
-        // Still visible and read after the declaration: no compaction.
         let outer = local("part");
         let inner = counted("part2", "part");
         let block = Block(vec![
@@ -2019,8 +1841,6 @@ mod tests {
         ]);
         run(&block);
         assert_eq!(inner.to_string(), "part2");
-        // Not read after the inner declaration, but visible there: compacting
-        // would shadow it, so it is refused too.
         let outer = local("part");
         let inner = counted("part2", "part");
         let block = Block(vec![
@@ -2050,8 +1870,6 @@ mod tests {
         run(&block);
         assert_eq!(read.to_string(), "v");
         assert_eq!(unread.to_string(), "_");
-        // Another `_` visible in its region keeps an unread temp off `_`: a
-        // write would land on whichever `_` is innermost.
         let outer = local("v4");
         let inner = local("_");
         let block = Block(vec![
@@ -2063,7 +1881,6 @@ mod tests {
         ]);
         run(&block);
         assert_eq!(outer.to_string(), "v");
-        // A script reading the global `_` keeps every binding off that name.
         let unread = local("v5");
         let block = Block(vec![
             declare(&unread, Call::new(global("f"), vec![]).into()),
@@ -2076,8 +1893,6 @@ mod tests {
 
     #[test]
     fn late_underscore_counters_compact_within_their_family() {
-        // `clone_3` from a late pass's `unique_name`: `clone` is held in its
-        // region, `clone_2` is not.
         let held = local("clone");
         let gone = counted("clone_2", "clone");
         let counted = counted("clone_3", "clone");
@@ -2093,9 +1908,6 @@ mod tests {
 
     #[test]
     fn a_taken_base_falls_back_to_its_private_spelling_before_a_counter() {
-        // `local light2 = self._light` beside a visible `light`: the field's
-        // own spelling reads better than a counter. Another counted name
-        // keeps counting.
         let light = local("light");
         let private = counted("light2", "light");
         private.0 .0.lock().4.private_stem = true;
@@ -2123,9 +1935,6 @@ mod tests {
 
     #[test]
     fn a_suffix_the_evidence_spelled_is_no_counter() {
-        // `FindFirstChild("Wheel_2")` and `("Wheel_3")` name `wheel_2` and
-        // `wheel_3`: nothing appended those numbers, so nothing renumbers them,
-        // although `wheel` is free.
         let front = local("wheel_2");
         let back = local("wheel_3");
         let level = local("level_10");
@@ -2152,8 +1961,6 @@ mod tests {
 
     #[test]
     fn a_global_blocks_a_name_only_inside_the_region_it_is_read_in() {
-        // `local type2 = type` becomes `local type = type`: the global is read
-        // only in the declaration, before the local is visible.
         let alias = counted("type2", "type");
         let block = Block(vec![
             declare(&alias, global("type")),
@@ -2161,7 +1968,6 @@ mod tests {
         ]);
         run(&block);
         assert_eq!(alias.to_string(), "type");
-        // A later read of the global would be captured.
         let alias = counted("type2", "type");
         let block = Block(vec![
             declare(&alias, global("type")),
@@ -2173,8 +1979,6 @@ mod tests {
 
     #[test]
     fn a_local_function_sees_its_own_name_in_its_body() {
-        // `local size2 = function() return size end` prints as `local function`,
-        // whose body would read the function itself as `size`.
         let function_local = counted("size2", "size");
         let block = Block(vec![
             declare(&function_local, closure(vec![], Block(vec![Return::new(vec![global("size")]).into()]))),
@@ -2182,7 +1986,6 @@ mod tests {
         ]);
         run(&block);
         assert_eq!(function_local.to_string(), "size2");
-        // A plain value is visible only after its declaration.
         let value = counted("size2", "size");
         let block = Block(vec![declare(&value, global("size")), Return::new(vec![value.clone().into()]).into()]);
         run(&block);
@@ -2198,7 +2001,6 @@ mod tests {
         ]);
         run(&block);
         assert_eq!(parameter.to_string(), "p");
-        // An outer `p` read inside the inner function keeps the inner `p2`.
         let outer = local("p");
         let inner = counted("p2", "p");
         let block = function(vec![outer.clone()], vec![Return::new(vec![closure(
@@ -2238,7 +2040,6 @@ mod tests {
         let report = refine_final_names(&block, Options { emit_report: true, ..Default::default() });
         assert_eq!(first.to_string(), "halfExtentsSize2");
         assert_eq!(middle.to_string(), "midpoint");
-        // No role, so only their counters compact into the names given up.
         assert_eq!(written.to_string(), "v");
         assert_eq!(sourced.to_string(), "v4");
         assert_eq!(generic.to_string(), "v2");
@@ -2319,7 +2120,6 @@ mod tests {
             declare(&defaults, Table::new(vec![(Some(text("Size")), global("size"))]).into()),
             declare(&merged, Call::new(Index::new(global("Utils"), text("merge")).into(),
                 vec![defaults.clone().into(), props.clone().into()]).into()),
-            // Merging onto a call's result names nothing.
             declare(&merged_again, Call::new(Index::new(global("Utils"), text("merge")).into(),
                 vec![merged.clone().into(), props.clone().into()]).into()),
             Call::new(global("print"), vec![components.clone().into(), modules.clone().into(), merged_again.clone().into()]).into(),
@@ -2328,7 +2128,6 @@ mod tests {
         assert_eq!(components.to_string(), "components");
         assert_eq!(modules.to_string(), "modules");
         assert_eq!(defaults.to_string(), "defaults");
-        // No role: what `merge` usually gives.
         assert_eq!(merged.to_string(), "merged");
     }
 
@@ -2347,7 +2146,6 @@ mod tests {
         run(&block);
         assert_eq!(bound.to_string(), "text");
         assert_eq!(read.to_string(), "currentText");
-        // A state read of it is no reason to rename the state itself.
         assert_eq!(unbound.to_string(), "computed2");
     }
 
@@ -2372,7 +2170,6 @@ mod tests {
         let report = run(&block);
         assert_eq!(state.to_string(), "anchorPoint");
         assert_eq!(value.to_string(), "currentAnchorPoint");
-        // A local written again holds more than the state's value.
         assert_eq!(written.to_string(), "v");
         let candidates = &report.bindings.iter().find(|b| b.id == value.stable_id()).unwrap().candidates;
         assert!(candidates.iter().any(|c| c.reason == "state_current_value" && c.from_binding == Some(state.stable_id())));
@@ -2449,7 +2246,6 @@ mod tests {
                 right: vec![Call::new(helper.clone().into(), vec![]).into()], prefix: true, parallel: false, compound: false}.into());
             statements.push(Return::new(vec![result.clone().into(), second.clone().into()]).into());
             let report = run(&Block(statements));
-            // The helper's own `width` is not visible where the result is.
             if refuse == 0 {
                 assert_eq!(result.to_string(), "width");
             } else {
@@ -2464,10 +2260,6 @@ mod tests {
         }
     }
 
-    /// A call the de-inliner rebuilt names its result after the local the
-    /// helper returns (`loadTrack` returning `track`), else after the subject
-    /// of the helper's name; other role evidence of the result decides first,
-    /// and a call that was never inlined keeps its name.
     #[test]
     fn a_rebuilt_call_result_takes_the_name_the_helper_returns() {
         let call = |helper: &RcLocal, arguments: Vec<RValue>, rebuilt: bool| -> RValue {
@@ -2476,16 +2268,13 @@ mod tests {
             call.into()
         };
         let make = || -> RValue { Call::new(global("make"), vec![]).into() };
-        // local function loadTrack() local track = make(); return track end
         let (load, track) = (local("loadTrack"), local("track"));
         let load_body = Block(vec![declare(&track, make()), Return::new(vec![track.clone().into()]).into()]);
-        // local function getOwnPlot(plot) if plot then return plot end return nil end
         let (get, plot) = (local("getOwnPlot"), local("plot"));
         let get_body = Block(vec![
             If::new(plot.clone().into(), Block(vec![Return::new(vec![plot.clone().into()]).into()]), Block::default()).into(),
             Return::new(vec![Literal::Nil.into()]).into(),
         ]);
-        // local function fade(frame) return frame end
         let (fade, frame) = (local("fade"), local("frame"));
         let fade_body = Block(vec![Return::new(vec![frame.clone().into()]).into()]);
         let (first, second, plain, owned, faded, recorded) =
@@ -2781,8 +2570,6 @@ mod tests {
                 ],
             );
             let report = run(&block);
-            // Unresolved, the argument only compacts once the helper's `p`
-            // became `props`.
             assert_eq!(argument.to_string(), if dynamic { "p" } else { "props" });
             assert!(
                 dynamic
@@ -2844,11 +2631,7 @@ mod tests {
             ],
         );
         run(&block);
-        // A builtin's spelling reads as its alternative, and the undeclared
-        // `tbl` is reserved everywhere.
         assert_eq!(p.to_string(), "tbl2");
-        // The open SETLIST prints `table.pack`: an alias counted from `table`
-        // keeps its counter.
         let alias = counted("table2", "table");
         let block = Block(vec![
             declare(&alias, global("table")),

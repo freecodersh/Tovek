@@ -95,8 +95,6 @@ fn fixture(mut seed: u64) -> Fixture {
         assign(flag, if variant & 2 == 0 { boolean(true) } else { expression(&mut seed, 2, &locals) }),
         assign(result, expression(&mut seed, 3, &locals)),
         conditional.into(),
-        // Indexed LHS closure and RHS closure share a function, but each occurrence
-        // must still trigger the legacy child pass at its original position.
         Assign::new(vec![Index::new(closure(variant & 4 != 0), flag.clone().into()).into()], vec![closure(false)]).into(),
         SetList::new(locals[4].clone(), 1, vec![flag.clone().into(), expression(&mut seed, 2, &locals)],
             Some(Select::Call(Call::new(global("expand"), vec![flag.clone().into()])).into())).into(),
@@ -159,7 +157,6 @@ type OriginSnapshot = Option<(Vec<std::sync::Arc<crate::node_origins::Input>>, b
 struct Snapshot {
     origins: Vec<OriginSnapshot>, bits: Vec<u64>, locals: Vec<u64>,
     closure_aliases: Vec<usize>,
-    // Kept outside PartialEq: only the occurrence classes above are compared.
     functions: Vec<usize>,
 }
 impl Snapshot {
@@ -208,8 +205,6 @@ fn snapshot(block: &Block) -> Snapshot {
     result.functions.clear();
     result
 }
-// Independent fixtures have different addresses. Number addresses by first
-// occurrence to retain the complete identity/alias pattern in the Debug shape.
 fn shape(block: &Block) -> String {
     let debug = format!("{block:?}");
     let mut remaining = debug.as_str();

@@ -45,7 +45,6 @@ pub const LBC_TYPE_TAGGED_USERDATA_BASE: u8 = 64;
 pub const LBC_TYPE_TAGGED_USERDATA_END: u8 = 64 + 32;
 pub const LBC_TYPE_OPTIONAL_BIT: u8 = 1 << 7;
 
-/// A typed local register range recorded by the compiler (types version >= 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypedLocal {
     pub type_tag: u8,
@@ -54,13 +53,6 @@ pub struct TypedLocal {
     pub end_pc: usize,
 }
 
-/// Compiler-recorded type information for one prototype.
-///
-/// `parameter_types` is the function signature (`LBC_TYPE_FUNCTION`, count,
-/// then one tag per parameter, `self` included); it is present only when the
-/// source annotated at least one parameter with a non-`any` type, so every
-/// entry here is source-recoverable.  Local and upvalue tags are inferred by
-/// the compiler from annotations and literal/builtin expressions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FunctionTypeInfo {
     pub parameter_types: Vec<u8>,
@@ -103,8 +95,6 @@ impl FunctionTypeInfo {
         };
         let upvalue_types = raw.get(pos..pos.checked_add(upvalue_count)?)?.to_vec();
         pos += upvalue_count;
-        // A record takes at least four bytes (tag, register, two varints):
-        // a count the blob cannot hold is corrupt, not an allocation size.
         if local_count > (raw.len() - pos) / 4 {
             return None;
         }
@@ -138,7 +128,6 @@ pub struct Function {
     pub is_vararg: bool,
     /// `LuauProtoFlag` bits (`LPF_*`).
     pub flags: u8,
-    //pub instructions: Vec<u32>,
     pub instructions: Vec<Instruction>,
     pub constants: Vec<Constant>,
     pub functions: Vec<usize>,
@@ -316,12 +305,6 @@ impl Function {
 
             (input, debug_locals, debug_upvalue_name_indices)
         };
-        // Bytecode v11+ appends a per-proto "feedback vector" (runtime call-target
-        // profiling) here, after debuginfo. It carries no source-level meaning, but the
-        // bytes must be consumed or the next proto / the main-id varint will desync.
-        // Layout (lvmload.cpp): varint count, then per slot a raw u8 slot type
-        // (LFT_CALLTARGET == 0) followed by a varint pc. Only LFT_CALLTARGET exists today;
-        // fail loudly on anything else rather than risk misreading an unknown slot layout.
         let input = if version >= 11 {
             let (mut input, feedback_count) = leb128_usize(input)?;
             if feedback_count > input.len() {
@@ -345,11 +328,7 @@ impl Function {
         } else {
             input
         };
-        // v12+ stores a cost-model varint for inlinable prototypes. It has no
-        // source-level meaning, but must be consumed before the next prototype.
         let input = if version >= 12 && flags & LPF_INLINABLE != 0 {
-            // Upstream readVarInt64: metadata width is independent of the host
-            // pointer width (in particular the wasm32 worker).
             let (input, _) = leb128_u64(input)?;
             input
         } else {
@@ -386,16 +365,14 @@ mod tests {
 
     #[test]
     fn parses_type_info_block() {
-        // typeinfo: function sig size=5, 1 upvalue, 2 locals
-        // sig: FUNCTION, 3 params: number, string?, tagged#2
         let raw = [
-            5u8, 1, 2, // sizes
+            5u8, 1, 2,
             super::LBC_TYPE_FUNCTION, 3, super::LBC_TYPE_NUMBER,
             super::LBC_TYPE_STRING | super::LBC_TYPE_OPTIONAL_BIT,
             super::LBC_TYPE_TAGGED_USERDATA_BASE + 2,
-            super::LBC_TYPE_TABLE, // upvalue
-            super::LBC_TYPE_VECTOR, 4, 10, 5, // local: vector in r4, pc 10..15
-            super::LBC_TYPE_BUFFER, 7, 0x80, 0x01, 3, // local: buffer in r7, pc 128..131
+            super::LBC_TYPE_TABLE,
+            super::LBC_TYPE_VECTOR, 4, 10, 5,
+            super::LBC_TYPE_BUFFER, 7, 0x80, 0x01, 3,
         ];
         let info = FunctionTypeInfo::parse(&raw).expect("typeinfo");
         assert_eq!(
@@ -414,11 +391,8 @@ mod tests {
                 TypedLocal { type_tag: super::LBC_TYPE_BUFFER, register: 7, start_pc: 128, end_pc: 131 },
             ]
         );
-        // Empty block and truncated block.
         assert!(FunctionTypeInfo::parse(&[]).is_none());
         assert!(FunctionTypeInfo::parse(&[5, 0, 0, super::LBC_TYPE_FUNCTION, 3]).is_none());
-        // A local count no blob can hold is refused before anything is
-        // allocated for it (2^55 records would abort the process).
         let mut huge = vec![0, 0];
         huge.extend(leb128(1 << 55));
         huge.extend([0; 8]);
@@ -447,21 +421,21 @@ mod tests {
     #[test]
     fn parses_debug_locals_and_ordered_upvalue_names() {
         let mut bytes = vec![3, 0, 2, 0, 0];
-        bytes.extend(leb128(0)); // type info
-        bytes.extend(leb128(1)); // instruction count
-        bytes.extend(0u32.to_le_bytes()); // NOP
-        bytes.extend(leb128(0)); // constants
-        bytes.extend(leb128(0)); // child protos
-        bytes.extend(leb128(12)); // line defined
-        bytes.extend(leb128(1)); // function debug name
-        bytes.push(0); // no line info
-        bytes.push(1); // has debug info
-        bytes.extend(leb128(1)); // local count
-        bytes.extend(leb128(2)); // local name
-        bytes.extend(leb128(0)); // start pc
-        bytes.extend(leb128(1)); // end pc
-        bytes.push(2); // register
-        bytes.extend(leb128(2)); // upvalue count
+        bytes.extend(leb128(0));
+        bytes.extend(leb128(1));
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(leb128(0));
+        bytes.extend(leb128(0));
+        bytes.extend(leb128(12));
+        bytes.extend(leb128(1));
+        bytes.push(0);
+        bytes.push(1);
+        bytes.extend(leb128(1));
+        bytes.extend(leb128(2));
+        bytes.extend(leb128(0));
+        bytes.extend(leb128(1));
+        bytes.push(2);
+        bytes.extend(leb128(2));
         bytes.extend(leb128(3));
         bytes.extend(leb128(4));
 
@@ -479,15 +453,14 @@ mod tests {
     #[test]
     fn rejects_empty_instruction_stream() {
         let mut bytes = vec![1, 0, 0, 0, 0];
-        bytes.extend(leb128(0)); // type info
-        bytes.extend(leb128(0)); // instruction count
+        bytes.extend(leb128(0));
+        bytes.extend(leb128(0));
 
         assert!(Function::parse(&bytes, 1, 9).is_err());
     }
 
     #[test]
     fn rejects_truncated_aux_instruction() {
-        // GETGLOBAL has a two-word encoding, but only its opcode word is present.
         assert!(Function::parse_instructions([7].into_iter(), 1).is_err());
     }
 
@@ -499,15 +472,15 @@ mod tests {
     #[test]
     fn rejects_oversized_line_gap() {
         let mut bytes = vec![1, 0, 0, 0, 0];
-        bytes.extend(leb128(0)); // type info
-        bytes.extend(leb128(1)); // instruction count
-        bytes.extend(0u32.to_le_bytes()); // NOP
-        bytes.extend(leb128(0)); // constants
-        bytes.extend(leb128(0)); // child protos
-        bytes.extend(leb128(0)); // line defined
-        bytes.extend(leb128(0)); // function name
-        bytes.push(1); // has line info
-        bytes.push(u8::MAX); // invalid shift amount
+        bytes.extend(leb128(0));
+        bytes.extend(leb128(1));
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(leb128(0));
+        bytes.extend(leb128(0));
+        bytes.extend(leb128(0));
+        bytes.extend(leb128(0));
+        bytes.push(1);
+        bytes.push(u8::MAX);
 
         assert!(Function::parse(&bytes, 1, 9).is_err());
     }

@@ -99,8 +99,6 @@ impl WriteIndex {
     fn block(&mut self, block: &Block, seen: &mut FxHashSet<usize>, function: bool,
         depth: u64, limits: Limits) -> bool {
         let identity = block as *const Block as usize;
-        // The normalizer revisits shared bodies in occurrence order. Keep its
-        // established per-function snapshot path for DAGs and cyclic graphs.
         if !seen.insert(identity) { return false; }
         if seen.len() > limits.blocks {
             self.limited = true;
@@ -110,9 +108,6 @@ impl WriteIndex {
         for statement in &block.0 {
             self.statements += 1;
             self.legacy_statements += depth;
-            // The legacy usage collector descends only through direct RHS
-            // roots, whereas normalization also enters indexed-LHS closures.
-            // Do not accidentally add those bodies to ancestor write counts.
             let mut lhs_closure = false;
             statement.visit_lvalues(&mut |left| {
                 left.traverse_rvalues_ref(&mut |value| lhs_closure |= matches!(value, RValue::Closure(_)));
@@ -121,10 +116,6 @@ impl WriteIndex {
             if lhs_closure { return false; }
             if !statement.visit_local_writes(&mut |local| {
                 self.record(local);
-                // A repeatedly assigned single local must not make this index
-                // arbitrarily larger than the old distinct-local map. Both
-                // relative and absolute budgets choose only the algorithm;
-                // refusal keeps the exact unbounded write-only snapshot path.
                 self.limited = self.writes > limits.positions
                     || self.writes > self.locals.len() * limits.positions_per_local + limits.position_slack;
                 !self.limited
@@ -150,7 +141,6 @@ impl WriteIndex {
 pub(super) enum FunctionWrites<'a> {
     Indexed(&'a WriteIndex, Interval),
     Direct(FxHashMap<u64, u8>),
-    /// No write is counted where no answer depends on one.
     Unasked,
     #[cfg(test)]
     Reference(crate::inline_temps::Usages),
@@ -162,7 +152,6 @@ impl<'a> FunctionWrites<'a> {
         if REFERENCE_USAGE.with(std::cell::Cell::get) {
             return Self::Reference(crate::inline_temps::collect_usage(block));
         }
-        // The index holds the functions in the tree; a `Chunk` also one that left it.
         if let Some((index, interval)) = index.and_then(|index| Some((index, *index.scopes.get(&(block as *const Block as usize))?))) {
             crate::telemetry::count("normalize_write_indexed_functions", 1);
             return Self::Indexed(index, interval);
@@ -203,8 +192,6 @@ fn collect_writes(block: &Block, counts: &mut FxHashMap<u64, u8>, statements: &m
         *statements += 1;
         statement.visit_local_writes(&mut |local| {
             let count = counts.entry(local.stable_id()).or_default();
-            // Only the ==1 predicate is observable; duplicate write slots and
-            // repeated shared-body occurrences still contribute individually.
             *count = (*count + 1).min(2);
             true
         });
@@ -261,8 +248,6 @@ mod tests {
         drop(known);
     }
 
-    // Mode 0 is a tree. The remaining modes exercise repeated closure bodies,
-    // shared structured blocks and the legacy indexed-LHS closure omission.
     fn fixture(locals: &[RcLocal], mode: usize, seed: usize) -> Block {
         let mut nested = Block(vec![assign(&locals[2], number(5.0)),
             Return::new(vec![comparison(locals[2].clone().into(), number(9.0))]).into()]);
@@ -277,8 +262,6 @@ mod tests {
         let mut block = Block(vec![assign(&locals[0], number(1.0)),
             Assign::new(vec![locals[1].clone().into(), locals[1].clone().into()],
                 vec![number(2.0), number(f64::NAN)]).into(),
-            // A later write in a descendant must prevent propagation even
-            // before that closure is reached by the mutation walk.
             Return::new(vec![comparison(locals[0].clone().into(), number(3.0)),
                 comparison(locals[1].clone().into(), number(4.0))]).into(),
         ]);

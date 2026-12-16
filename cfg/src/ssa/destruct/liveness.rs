@@ -1,7 +1,5 @@
 use std::cell::{OnceCell, RefCell};
 
-/// The blocks reading each local, ascending, with the last statement of each
-/// that does.
 #[derive(Debug, Default)]
 pub struct Uses {
     starts: Vec<u32>,
@@ -41,32 +39,16 @@ impl Uses {
     }
 }
 
-/// SSA liveness with block parameters, per local on its first query:
-///
-/// * LiveOut(B) = arg_out_uses(B) ⋃ ( ⋃_{S ∊ successor(B)} [live_in(S) ∖ params(S)] )
-/// * LiveIn(B) = [uses(B) ⋃ live_out(B)] ∖ defs(B)
-///
-/// `uses` are all reads of the block, `arg_out_uses` the reads of the
-/// arguments passed to its successors and `params` the destinations those
-/// arguments define. A local's live blocks are found by walking back from its
-/// reads to its definitions, so the work and memory are the live ranges of the
-/// locals interference actually asks about. Precomputing every local is
-/// quadratic in a long function: each incoming upvalue read is an entry
-/// definition, live from the entry to its read.
-///
-/// Blocks and locals go by the numbers the facts give them.
 #[derive(Debug, Default)]
 pub struct Liveness {
     uses: Uses,
     facts: Facts,
-    /// Where each local is live in and out, once asked.
     rows: Vec<OnceCell<Box<Row>>>,
     scratch: RefCell<Scratch>,
 }
 
 type Row = (Box<[u32]>, Box<[u32]>);
 
-/// What a function's blocks write and pass on, per `(local, block)`.
 #[derive(Debug, Default)]
 pub struct Facts {
     /// The one block writing each local, `u32::MAX` for none; any other is
@@ -78,8 +60,6 @@ pub struct Facts {
     pub predecessors: Vec<Vec<u32>>,
 }
 
-/// Marks of the walk in progress: a block counts as marked when it holds the
-/// walk's number, so a walk never clears the last one's.
 #[derive(Debug, Default)]
 struct Scratch {
     defined: Vec<u32>,
@@ -89,7 +69,6 @@ struct Scratch {
     work: Vec<u32>,
 }
 
-/// The blocks of `local`'s facts; `facts` is sorted.
 fn blocks_of(facts: &[(u32, u32)], local: u32) -> impl Iterator<Item = u32> + '_ {
     facts[facts.partition_point(|&(id, _)| id < local)..].iter()
         .take_while(move |&&(id, _)| id == local)
@@ -129,9 +108,6 @@ impl Liveness {
         self.rows[local as usize].get_or_init(|| Box::new(self.walk(local)))
     }
 
-    /// The blocks `local` is live in and the blocks it is live out of. A block
-    /// is live out as soon as one edge or argument needs the local after it,
-    /// live in when it does not define it.
     fn walk(&self, local: u32) -> Row {
         let mut scratch = self.scratch.borrow_mut();
         let Scratch { defined, parameter, entered, exited, work } = &mut *scratch;
@@ -190,7 +166,6 @@ mod tests {
     use crate::block::{BlockEdge, BranchType};
     use crate::function::Function;
 
-    /// The facts of every block, reachable or not, numbered by node index.
     struct Live(Liveness, Vec<RcLocal>);
 
     impl Live {
@@ -243,8 +218,6 @@ mod tests {
         }
     }
 
-    /// Random graphs with loops, parallel edges and edge arguments: the walk
-    /// per local gives the least fixed point of the equations above.
     #[test]
     fn walks_match_the_fixed_point() {
         for seed in 0..300u64 {
@@ -332,8 +305,6 @@ mod tests {
             let argument = ast::Binary::new(result.clone().into(), result.clone().into(),
                 ast::BinaryOperation::Add).into();
             let edge = BlockEdge { arguments: vec![(phi.clone(), argument)], ..Default::default() };
-            // Parallel edges and duplicate reads in an argument must not lose
-            // the transport's use at its source or its definition at its target.
             function.graph_mut().add_edge(step, body, edge.clone());
             function.graph_mut().add_edge(step, body, edge);
             if backedge { function.graph_mut().add_edge(step, step, BlockEdge::default()); }

@@ -135,7 +135,6 @@ fn main() -> anyhow::Result<()> {
         loaded.push(Loaded { spec, bytecode });
     }
     anyhow::ensure!(!loaded.is_empty(), "empty workload");
-    // The manifest fixes the source-tree hashing order across host platforms.
     let inputs = loaded
         .iter()
         .filter(|s| !s.bytecode.is_empty())

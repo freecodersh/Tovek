@@ -13,7 +13,6 @@ use ast::reconstruction_stats::Stats;
 
 struct Sink {
     path: PathBuf,
-    /// The name of a script decompiled without one (the single-file CLI).
     unnamed: String,
     scripts: Mutex<Vec<(String, Stats)>>,
 }

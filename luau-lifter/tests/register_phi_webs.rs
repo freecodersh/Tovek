@@ -13,7 +13,6 @@ fn source() -> String {
         .expect("fixture decompiles")
 }
 
-/// Plain `a = b` copies between locals, ignoring declarations.
 fn local_copies(body: &str) -> Vec<String> {
     body.lines()
         .map(str::trim)

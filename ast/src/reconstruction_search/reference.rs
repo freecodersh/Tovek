@@ -1,4 +1,3 @@
-// Independent frozen W6 eager implementation; do not route through optimized helpers.
 //! Input line/PC hints prioritize helper candidates. They never authorize a
 //! rewrite, eliminate a rival, or establish the PC of an original source call.
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, marker::PhantomData, rc::Rc};

@@ -33,7 +33,6 @@ fn compiler_index_keeps_the_constructor() {
 
 #[test]
 fn short_gap_pads_the_array_part() {
-    // The VM sizes the array part to the store's last index (`#t == 4`).
     let artifact =
         try_decompile_bytecode_artifact_with_diagnostics(&with_index(3), 1, None, DecompileOptions::default())
             .expect("a short hand-made gap still decompiles");
@@ -59,6 +58,5 @@ fn index_far_past_the_stored_slots_is_refused_not_padded() {
 
 #[test]
 fn index_zero_does_not_underflow() {
-    // Index 0 stores below the array: whatever the output, no panic.
     let _ = try_decompile_bytecode_artifact_with_diagnostics(&with_index(0), 1, None, DecompileOptions::default());
 }

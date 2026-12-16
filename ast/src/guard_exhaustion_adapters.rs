@@ -18,7 +18,6 @@ use crate::Block;
 /// AST untouched until an explicit `ExhaustionAdapterPlan` is attached by the
 /// structurer.
 pub fn guard_generic_for_adapters(_block: &mut Block, _allow_legacy_heuristic: bool) {
-    // Intentionally disabled: see the proof obligation above.
 }
 
 #[cfg(test)]
@@ -74,8 +73,6 @@ mod tests {
         let mut block = Block::from(vec![
             nil_seed(target.clone()),
             nil_seed(source.clone()),
-            // A later non-nil write invalidates any historical nil seed.  The
-            // AST pass still cannot use this shape as exhaustion provenance.
             Assign::new(
                 vec![LValue::Local(source.clone())],
                 vec![RValue::Literal(Literal::Number(42.0))],
@@ -164,10 +161,6 @@ mod tests {
 
     #[test]
     fn originless_ordinary_copy_is_not_guarded() {
-        // This is a valid source-level shape, not a proven compiler adapter:
-        // the assignment after the loop must still run when the body breaks.
-        // Without provenance the AST pass cannot distinguish the two cases,
-        // so it must leave the suffix untouched.
         let target = RcLocal::default();
         let source = RcLocal::default();
         let result = RcLocal::default();

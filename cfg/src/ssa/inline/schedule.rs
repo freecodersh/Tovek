@@ -19,8 +19,6 @@ pub(super) struct Statistics {
 
 pub(super) struct Schedule {
     pub nodes: Vec<NodeIndex>,
-    // Zero is explicitly dirty. Other values record the usage revision seen
-    // when the block's latest inline scan started.
     last_seen: Vec<u64>,
     usage_revision: u64,
     enabled: bool,
@@ -30,7 +28,6 @@ pub(super) struct Schedule {
 impl Schedule {
     pub fn new(function: &Function, enabled: bool) -> Self {
         let nodes = function.graph().node_indices().collect::<Vec<_>>();
-        // One block cannot benefit from skipping unaffected blocks.
         let enabled = enabled && nodes.len() > 1;
         Self {
             nodes,
@@ -67,9 +64,6 @@ impl Schedule {
     pub fn usage_changed(&mut self, _local: &RcLocal) {
         if !self.enabled { return; }
         self.statistics.usage_invalidations += 1;
-        // Later blocks observe this immediately. Earlier blocks are revisited
-        // only if an ordinary dead/table change requests another sweep. No
-        // dependency census, per-local allocation or O(blocks) fill is needed.
         if let Some(revision) = self.usage_revision.checked_add(1) {
             self.usage_revision = revision;
         } else {

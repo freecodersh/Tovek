@@ -8,13 +8,10 @@ use rustc_hash::FxHashSet;
 mod reference;
 mod schedule;
 
-/// How many times a local is read, and one place that reads it.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Reads {
     count: u32,
     node: u32,
-    /// A statement of `node`, or `ARGUMENT` + a position among the arguments
-    /// of its outgoing edges.
     at: u32,
 }
 
@@ -26,15 +23,11 @@ impl Reads {
 
 const ARGUMENT: u32 = 1 << 31;
 
-/// The reads of each local, in dense slots (see [`ast::dense`]).
-/// A local that is never read counts zero.
 #[derive(Debug, Clone, Default)]
 pub struct Usages {
     index: ast::dense::LocalIndex,
     reads: ast::dense::LocalVec<Reads>,
-    /// A read left the function and is still counted.
     inexact: bool,
-    /// The blocks merged since the reads were counted.
     merged: Vec<(u32, u32, u32)>,
 }
 
@@ -55,7 +48,6 @@ impl Usages {
         self.merged.push((from.index() as u32, to.index() as u32, offset as u32));
     }
 
-    /// Place what was counted before blocks merged, and count the arguments.
     fn complete(&mut self, function: &Function) {
         if !self.merged.is_empty() {
             let nodes = self.merged.iter().map(|merge| merge.0.max(merge.1)).max().unwrap() as usize + 1;
@@ -77,8 +69,6 @@ impl Usages {
 
     fn census(function: &Function) -> Self {
         let mut usages = Self { index: function.local_index(), ..Self::default() };
-        // Most versions are read: one allocation instead of growing to the last
-        // (a hand-built function has no id segment of its own).
         let minted = ast::current_local_id().saturating_sub(function.minted_ids);
         if (1..1 << 20).contains(&minted) {
             usages.reads.get_mut(ast::dense::Slot::Minted(minted as u32 - 1));
@@ -89,8 +79,6 @@ impl Usages {
         usages
     }
 
-
-    /// Record where `node` reads each local, adding `count` per read.
     fn locate(&mut self, function: &Function, node: NodeIndex, count: u32) {
         let Self { index, reads, .. } = self;
         let mut record = |local: &ast::RcLocal, at: usize| {
@@ -115,8 +103,6 @@ impl Usages {
         }
     }
 
-    /// Record again where `node` reads the locals it defines, after statements
-    /// moved. A read that is gone still counts, but has no place.
     fn relocate(&mut self, function: &Function, node: NodeIndex) {
         for statement in function.block(node).unwrap().iter() {
             statement.visit_local_writes(&mut |local| {
@@ -133,7 +119,6 @@ impl Usages {
         self.index.find(local).map_or(Reads::default(), |slot| *self.reads.get(slot))
     }
 
-    /// Remove one read; false when the count was already zero.
     #[inline]
     fn decrement(&mut self, local: &ast::RcLocal) -> bool {
         let count = &mut self.reads.get_mut(self.index.slot(local)).count;
@@ -147,7 +132,6 @@ impl Usages {
         self.reads.values().map(|reads| reads.count as usize).collect()
     }
 
-    /// How often each local is read, and where one read once is.
     #[cfg(debug_assertions)]
     fn places(&self) -> Vec<(u32, Option<(u32, u32)>)> {
         let mut places = self.reads.values()
@@ -157,27 +141,19 @@ impl Usages {
     }
 }
 
-/// A definition that can move into the only read of its local.
 struct Move {
     consumer: u32,
     producer: u32,
     local: u64,
 }
 
-/// The producer of a [`Move`] that has been made or is refused for good, or
-/// is refused while a function keeps its name.
 const DONE: u32 = u32::MAX;
 const NAMED: u32 = DONE - 1;
 
-/// What stepping over a statement rules out for moves past it.
 const CROSSING_KNOWN: u8 = 1;
 const CROSSING_EFFECT: u8 = 2;
 const CROSSING_CELL_READ: u8 = 4;
 
-/// Relational reversal changes both operand positions and the operator, leaving
-/// the VM's ordered comparison intact. Equality has no reversed operator: its
-/// __eq call must retain the original argument order. A primitive literal on
-/// either side rules out an equality metamethod; type hints do not.
 fn can_reverse_comparison(operation: ast::BinaryOperation, candidate: &ast::RValue) -> bool {
     match operation {
         ast::BinaryOperation::LessThan
@@ -193,13 +169,8 @@ fn can_reverse_comparison(operation: ast::BinaryOperation, candidate: &ast::RVal
     }
 }
 
-/// Whether moving an inline candidate *past* this already-visited rvalue could
-/// reorder an observable event. This includes runtime errors (for example a
-/// dynamic table key evaluating to nil), not only explicit side effects.
 fn rvalue_blocks_reorder(rvalue: &ast::RValue) -> bool {
     match rvalue {
-        // These constructs either execute conditionally or can invoke a
-        // metamethod/raise, so moving an effect across them can change order.
         ast::RValue::Call(_)
         | ast::RValue::MethodCall(_)
         | ast::RValue::Select(ast::Select::Call(_) | ast::Select::MethodCall(_))
@@ -212,30 +183,16 @@ fn rvalue_blocks_reorder(rvalue: &ast::RValue) -> bool {
                 ast::UnaryOperation::Length | ast::UnaryOperation::Negate
             ) || ast::is_observable(rvalue)
         }
-        // A table with a computed key is a barrier even though its constructor
-        // itself normally has no SideEffects implementation; `is_observable`
-        // catches the possible nil/NaN key error. Literal-keyed tables remain
-        // reorderable, preserving the useful inlining optimization.
         ast::RValue::Table(_) => ast::is_observable(rvalue),
-        // A missing global can invoke the environment's __index, which may
-        // mutate state or throw. In particular, fetching a callee must not
-        // move ahead of an earlier effect in one of its arguments.
         ast::RValue::Global(_) => true,
         _ => ast::is_observable(rvalue),
     }
 }
 
-/// Whether evaluating `rvalue` later could write a captured cell. A builtin
-/// or a fixed library member (`error`, `debug.traceback`) the chunk cannot
-/// have replaced is fetched without running Lua code, so it cannot; a script
-/// table's field (`t.x`) may run `__index`, and any call, operator or other
-/// index might.
 fn may_write_capture_when_moved(rvalue: &ast::RValue, globals: &ast::ChunkGlobals) -> bool {
     !globals.fixed_library_import(rvalue) && ast::effects::may_write_capture(rvalue)
 }
 
-/// A global or a constant-key field chain on one (`table.insert`): what
-/// GETIMPORT fetches.
 fn is_import_path(rvalue: &ast::RValue) -> bool {
     match rvalue {
         ast::RValue::Global(_) => true,
@@ -247,9 +204,6 @@ fn is_import_path(rvalue: &ast::RValue) -> bool {
     }
 }
 
-/// Every node of an import-path callee of a `Call` lifted from a FASTCALL or
-/// FASTPCALL fallback. The bytecode fetches such a callee after evaluating the
-/// arguments, so no part of it is an ordering barrier for them.
 fn mark_late_callee(call: &ast::Call, out: &mut Vec<*const ast::RValue>) {
     if !call.callee_after_arguments || !is_import_path(&call.value) {
         return;
@@ -263,10 +217,6 @@ fn mark_late_callee(call: &ast::Call, out: &mut Vec<*const ast::RValue>) {
     }
 }
 
-/// Whether `rvalue` itself may skip evaluating the operand holding `read`.
-/// A side-effecting definition cannot be moved into such a position: `local x
-/// = effect(); return flag and x` must not become `return flag and effect()`,
-/// which skips the call when `flag` is false.
 fn evaluates_conditionally(rvalue: &ast::RValue, read: &ast::RcLocal) -> bool {
     match rvalue {
         ast::RValue::Binary(binary)
@@ -282,17 +232,6 @@ fn evaluates_conditionally(rvalue: &ast::RValue, read: &ast::RcLocal) -> bool {
     }
 }
 
-/// A `game:GetService("X")` service handle or a `require(...)` module handle.
-/// The SSA inliner refuses to fold these into their single use site so they
-/// survive as named header locals — `local Players = game:GetService("Players")`,
-/// `local AfkConfig = require(...)` — which is how the source is written and what
-/// `name_locals` can give a meaningful name (GetService -> PascalCase service,
-/// require -> module base name). Refusing to inline is always semantics-preserving:
-/// the value is still computed once, read once, in the same position.
-/// Never forward a single-result call into the iterator of generalized
-/// iteration (`local t = f(); for k, v in t do`). The two nils after it are
-/// VM protocol, not source, and are dropped when structuring; `for k, v in
-/// f() do` would then spread every result of `f` into the iterator triple.
 fn forwards_call_into_generalized_iteration(
     new_rvalue: &ast::RValue,
     use_stat: &ast::Statement,
@@ -307,15 +246,6 @@ fn forwards_call_into_generalized_iteration(
         && matches!(init.right.first(), Some(ast::RValue::Local(first)) if first == local)
 }
 
-/// Never forward a register cell a closure writes, as a bare local, to where
-/// Luau hands the register straight to an instruction that runs after a value
-/// which may write the cell ([`ast::evaluation_order::late_operand_conflict`],
-/// [`ast::evaluation_order::late_store_conflict`]):
-/// the copy keeps the value from before that write. `local before = x; return
-/// change() < before` must not become `return x > change()`, nor `local key =
-/// x; t[key] = change()` become `t[x] = change()`. An incoming upvalue is
-/// fetched where it stands (GETUPVAL), and any other expression is evaluated
-/// into a temporary there.
 fn forwards_cell_into_late_read(
     new_rvalue: &ast::RValue,
     use_stat: &ast::Statement,
@@ -327,14 +257,6 @@ fn forwards_cell_into_late_read(
             || ast::evaluation_order::late_store_conflict(use_stat, local, &ast::effects::may_write_capture))
 }
 
-/// The operand of `rvalue` that Luau reads from its register only when the
-/// operation itself runs. The compiler hands a register local straight to an
-/// arithmetic or comparison instruction and to GETTABLE, so in `v + f()`,
-/// `v < f()` and `v[f()]` the call runs first and `v` is read afterwards
-/// (`CALL`, then `ADD Rv Rv Rcall`). An effect moved into the other operand
-/// therefore still precedes the read, exactly as in the bytecode. Incoming
-/// upvalues are fetched eagerly (GETUPVAL), and `..` copies its operands into
-/// consecutive registers first, so neither qualifies.
 fn late_register_read<'r>(rvalue: &'r ast::RValue, incoming_upvalue_ids: &FxHashSet<u64>) -> Option<&'r ast::RValue> {
     let operand = match rvalue {
         ast::RValue::Binary(binary) if matches!(
@@ -364,7 +286,6 @@ fn is_service_or_require_handle(rvalue: &ast::RValue) -> bool {
     ast::inline_temps::is_service_or_require_handle(rvalue)
 }
 
-/// Putting `value` in the place of the only read of `read`.
 struct Substitution<'a> {
     read: &'a ast::RcLocal,
     value: Option<ast::RValue>,
@@ -374,24 +295,14 @@ struct Substitution<'a> {
     readonly_capture_ids: &'a FxHashSet<u64>,
     incoming_upvalue_ids: Option<&'a FxHashSet<u64>>,
     in_lvalue: bool,
-    /// Values the VM fetches only when their operation runs, after the
-    /// value's position has been evaluated (see `late_register_read`,
-    /// `mark_late_callee`).
     late: Vec<*const ast::RValue>,
 }
 
 impl Substitution<'_> {
-    /// Whether the value is in place; otherwise nothing changed.
     fn in_statement(&mut self, statement: &mut ast::Statement) -> bool {
-        // A FASTPCALL callee is an import fetched after the arguments
-        // (`Call::callee_after_arguments`), so an argument definition does not
-        // move across it.
         if let ast::Statement::Call(call) = &*statement { mark_late_callee(call, &mut self.late); }
         let mut placed = None;
         statement.visit_lvalues_mut(&mut |lvalue| {
-            // A store into a register local's field (`t.k = v`,
-            // `t[k] = v`) reads `t` and `k` when SETTABLE runs,
-            // after every value the statement assigns.
             if self.may_write_capture
                 && let Some(incoming) = self.incoming_upvalue_ids
                 && let ast::LValue::Index(index) = &*lvalue
@@ -413,15 +324,12 @@ impl Substitution<'_> {
         placed == Some(true)
     }
 
-    /// In evaluation order: `Some(false)` at the first value the new one may
-    /// not be evaluated after.
     fn in_rvalue(&mut self, rvalue: &mut ast::RValue) -> Option<bool> {
         if let ast::RValue::Local(local) = &*rvalue
             && local == self.read
         {
             ast::node_origins::inlined(self.value.as_mut().unwrap());
             *rvalue = self.value.take().unwrap();
-            // success!
             return Some(true);
         }
         if self.has_side_effects && !self.in_lvalue {
@@ -439,8 +347,6 @@ impl Substitution<'_> {
             ast::node_origins::inlined(self.value.as_mut().unwrap());
             *right = std::mem::replace(left, Box::new(self.value.take().unwrap()));
             *operation = match *operation {
-                // Equality reaches this path only with a
-                // primitive literal, excluding __eq.
                 ast::BinaryOperation::Equal => ast::BinaryOperation::Equal,
                 ast::BinaryOperation::NotEqual => ast::BinaryOperation::NotEqual,
                 ast::BinaryOperation::LessThanOrEqual => ast::BinaryOperation::GreaterThanOrEqual,
@@ -468,7 +374,6 @@ impl Substitution<'_> {
                         .contains(ast::effects::Effects::CAPTURE_READ))
             && !self.late.contains(&(rvalue as *const ast::RValue))
         {
-            // failure :(
             return Some(false);
         }
         placed
@@ -511,9 +416,6 @@ impl<'a> Inliner<'a> {
         }
     }
 
-    // TODO: REFACTOR: move to ssa module?
-    /// Returns whether another sweep might find more to move: it would look at
-    /// a block again that this one changed, with a move left to make.
     fn inline_rvalues(mut self, schedule: &mut schedule::Schedule) -> bool {
         #[cfg(test)]
         if tests::REFERENCE_SCAN.with(std::cell::Cell::get) {
@@ -552,10 +454,6 @@ impl<'a> Inliner<'a> {
         open
     }
 
-    /// The definitions in `node` whose only read is in a later statement of
-    /// the block or on an edge out of it: by consumer, nearest producer first.
-    /// Returns whether a result pack is read by a statement that cannot take
-    /// it; one that can may take that statement's value.
     fn collect_moves(&self, node: NodeIndex, moves: &mut Vec<Move>) -> bool {
         moves.clear();
         let mut idle_pack = false;
@@ -570,7 +468,6 @@ impl<'a> Inliner<'a> {
             {
                 continue;
             }
-            // Only generic iteration takes a whole result pack.
             if assign.left.len() > 1 {
                 if reads.at >= ARGUMENT { continue; }
                 if block[reads.at as usize].as_generic_for_init().is_none() {
@@ -585,9 +482,6 @@ impl<'a> Inliner<'a> {
         idle_pack
     }
 
-    /// Substitute from the nearest producer back to the furthest. Producers
-    /// are emptied, never moved, and consumers change only here, so what a
-    /// statement before the consumer rules out (`crossing`) stays known.
     fn inline_into_statement(&mut self, node: NodeIndex, moves: &mut [Move], crossing: &mut [u8]) -> bool {
         let Self { function, local_to_group, upvalue_to_group, readonly_capture_ids, incoming_upvalue_ids, globals, .. } = self;
         let index = moves[0].consumer as usize;
@@ -608,15 +502,12 @@ impl<'a> Inliner<'a> {
                     && names.iter().all(|name| matches!(name.origin, ast::BindingOrigin::Function { .. }));
                 candidate.producer = if function { NAMED } else { DONE };
             }
-            // A statement evaluates its operands on its own lines: one from a
-            // line above was a variable's.
             if keeps_predicates
                 && candidate.producer < NAMED
                 && let producer = block[candidate.producer as usize].as_assign().unwrap()
                 && let [ast::LValue::Local(local)] = &producer.left[..]
                 && evaluated_above(producer, &block[index], local, block.get(index + 1))
                 && !globals.is_copied(producer.node_origin.1)
-                // A copy of a function above comes with its lines.
                 && block[..candidate.producer as usize].iter().rev()
                     .find_map(|before| ast::node_origins::statement(before)?.1.first())
                     .max(defined_on)
@@ -625,7 +516,6 @@ impl<'a> Inliner<'a> {
                 local.0.lock().4.declared = true;
                 candidate.producer = DONE;
             }
-            // Luau jumps on a comparison: one tested as a value was a variable's.
             if keeps_predicates
                 && candidate.producer < NAMED
                 && let ast::Assign { left, right, .. } = block[candidate.producer as usize].as_assign().unwrap()
@@ -638,7 +528,6 @@ impl<'a> Inliner<'a> {
                     _ => false,
                 }
             {
-                // `f(a and b)` hands it on to a copy of the function.
                 let argument = ast::node_origins::statement(&block[index]).is_some_and(|origin| globals.is_copied(origin.1))
                     && matches!(&right[0], ast::RValue::Binary(binary) if !binary.operation.is_comparator());
                 if !argument { local.0.lock().4.assigned = true; }
@@ -648,16 +537,11 @@ impl<'a> Inliner<'a> {
         let cell = |local: &ast::RcLocal| upvalue_to_group.contains_key(local);
         let mutable_cell = |local: &ast::RcLocal| cell(local) && !readonly_capture_ids.contains(&local.stable_id());
         let mut changed = false;
-        // Every statement from here to the consumer is empty.
         let mut clear = index;
         'again: loop {
-            // Whether a move was refused for what the consumer looks like now.
             let mut refused = false;
             let mut crossed = clear;
             let mut allow_side_effects = true;
-            // A candidate that may write a captured cell must not move
-            // below a stepped-over read of such a cell: `local r = f()`
-            // before `x = x + g(r)` would read `x` before `f` runs.
             let mut crossed_capture_read = false;
             for candidate in 0..moves.len() {
                 if moves[candidate].producer >= NAMED { continue; }
@@ -686,7 +570,6 @@ impl<'a> Inliner<'a> {
                         continue;
                     }
                 }
-                // Kept a local of the source, but for an operand of `a or require(b).c`.
                 if is_service_or_require_handle(new_rvalue) && !alone {
                     moves[candidate].producer = DONE;
                     continue;
@@ -704,14 +587,6 @@ impl<'a> Inliner<'a> {
                             && incoming_upvalue_ids.is_none_or(|ids| !ids.contains(&cell.stable_id()))
                     })
                 {
-                    // A function moving into the store of its own
-                    // name (`M.F = F`, `function M.F`) that line info
-                    // shows Luau inlined: the move is proven on a copy
-                    // and both statements stay, as the statement
-                    // de-inliner may still rebuild calls of `F`;
-                    // `ast::fold_function_names` makes it where none
-                    // was. `MEDAL_SSA_NAME_FOLD` (diagnostic) folds
-                    // here as before.
                     let named_store = matches!(new_rvalue, ast::RValue::Closure(closure)
                             if closure.function.lock().inlined_by_compiler)
                         && read.preserve_binding()
@@ -743,7 +618,6 @@ impl<'a> Inliner<'a> {
                         }
                         substitution.value = new_rvalue;
                     } else if substitution.in_statement(consumer) {
-                        // TODO: PERF: this is probably inefficient
                         self.local_usages.inexact |= reduce_statement_roots(consumer);
                         if self.trace_origins {
                             let consumer_bindings = consumer.values_written().into_iter().map(ast::RcLocal::stable_id).collect();
@@ -751,8 +625,6 @@ impl<'a> Inliner<'a> {
                                 phase: "ssa_inline", producer: local, consumer_bindings, site_kind: "statement",
                             });
                         }
-                        // we dont need to update local usages because tracking usages for a local
-                        // with no declarations serves no purpose
                         before[producer] = ast::Empty {}.into();
                         crossing[producer] = CROSSING_KNOWN;
                         finish_moves(moves, local);
@@ -762,9 +634,6 @@ impl<'a> Inliner<'a> {
                     }
                     right.extend(substitution.value);
                 } else if let Some(generic_for_init) = block[index].as_generic_for_init()
-                    // The pack fills the init's trailing slots (`next,
-                    // t:GetChildren()` packs state and control); the
-                    // leading values stay where they are.
                     && generic_for_init.0.right.len() >= assign.left.len()
                     && let start_index = generic_for_init.0.right.len() - assign.left.len()
                     && generic_for_init.0.right[start_index..].iter().zip(&assign.left)
@@ -774,8 +643,6 @@ impl<'a> Inliner<'a> {
                         reads.count == 1 && (reads.node, reads.at) == (node.index() as u32, index as u32)
                             && !cell(l) && !l.preserve_binding()
                     }))
-                    // The leading values are now evaluated before the
-                    // pack: none may run code or read a cell it may write.
                     && !(new_rvalue_has_side_effects && generic_for_init.0.right[..start_index].iter().any(|expr| {
                         ast::is_observable(expr) || expr.any_local_read(&mut |local| mutable_cell(local))
                     }))
@@ -804,8 +671,6 @@ impl<'a> Inliner<'a> {
         }
     }
 
-    /// Nothing with side effects and nothing that depends on other params
-    /// moves into block arguments, because params are assigned in parallel.
     fn inline_into_argument(&mut self, node: NodeIndex, moves: &mut [Move]) -> bool {
         let Self { function, local_to_group, upvalue_to_group, readonly_capture_ids, .. } = self;
         let mut position = (moves[0].consumer - ARGUMENT) as usize;
@@ -823,7 +688,6 @@ impl<'a> Inliner<'a> {
             let block = function.block_mut(node).unwrap();
             while clear > producer + 1 && block[clear - 1].as_empty().is_some() { clear -= 1; }
             let crossed = &block[producer + 1..clear];
-            // A candidate must not move below a write of a cell it may read.
             if !upvalue_to_group.is_empty()
                 && crossed.iter().any(|statement| statement.any_local_write(&mut |local| upvalue_to_group.contains_key(local)))
             {
@@ -887,7 +751,6 @@ fn is_predicate(value: &ast::RValue) -> bool {
     }
 }
 
-/// Whether `value` is one or another for the truth of `local`.
 fn selects_on(value: &ast::RValue, local: &ast::RcLocal) -> bool {
     match value {
         ast::RValue::Binary(binary) if matches!(binary.operation, ast::BinaryOperation::And | ast::BinaryOperation::Or) =>
@@ -897,7 +760,6 @@ fn selects_on(value: &ast::RValue, local: &ast::RcLocal) -> bool {
     }
 }
 
-/// Whether `condition` takes the truth of `local`.
 fn tests(condition: &ast::RValue, local: &ast::RcLocal) -> bool {
     match condition {
         ast::RValue::Local(read) => read == local,
@@ -908,8 +770,6 @@ fn tests(condition: &ast::RValue, local: &ast::RcLocal) -> bool {
     }
 }
 
-/// Whether `producer` ends above the line what reads its `local` in
-/// `consumer` starts on. `next`: the statement after `consumer`.
 fn evaluated_above(producer: &ast::Assign, consumer: &ast::Statement, local: &ast::RcLocal, next: Option<&ast::Statement>) -> bool {
     use ast::{RValue, Select, Statement};
     let value = &producer.right[0];
@@ -919,7 +779,6 @@ fn evaluated_above(producer: &ast::Assign, consumer: &ast::Statement, local: &as
     let mut lines = ast::source_lines::value(value);
     lines.merge(producer.node_origin.1);
     let Some(mut end) = lines.last() else { return false };
-    // The result of a call that ends below a function it takes, called there.
     if matches!(value, RValue::Call(call) | RValue::Select(Select::Call(call)) if matches!(call.arguments.last(), Some(RValue::Closure(_))))
         && matches!(reading(consumer, local), Some(RValue::Call(call) | RValue::Select(Select::Call(call))) if call.value.as_local() == Some(local))
     {
@@ -928,17 +787,14 @@ fn evaluated_above(producer: &ast::Assign, consumer: &ast::Statement, local: &as
     if !below(end) { return false; }
     let table = matches!(value, RValue::Table(_));
     match reading(consumer, local) {
-        // An operator goes on over lines; a comparison seldom does.
         Some(RValue::Binary(binary)) if !table => match consumer {
             Statement::If(_) => binary.operation.is_comparator(),
-            // Not above the line what takes its result starts on.
             Statement::Assign(assign) if !matches!(binary.operation, ast::BinaryOperation::And | ast::BinaryOperation::Or) =>
                 assign.left[0].as_local().zip(next)
                 .is_some_and(|(result, next)| read_on(next, result, reading(next, result)).is_some_and(|start| end < start)),
             _ => false,
         },
         reader => {
-            // No instruction carries the end of a table.
             if table && !matches!((reader, consumer), (Some(RValue::Call(_) | RValue::MethodCall(_) | RValue::Select(_) | RValue::Table(_)), _)
                 | (None, Statement::Call(_) | Statement::MethodCall(_)))
                 && !matches!((reader, consumer), (None, Statement::Assign(assign)) if assign.left[0].as_index().is_some())
@@ -950,11 +806,8 @@ fn evaluated_above(producer: &ast::Assign, consumer: &ast::Statement, local: &as
     }
 }
 
-/// The line the read of `local` in `statement`, by the expression `reader` or
-/// else by the statement itself, starts on.
 fn read_on(statement: &ast::Statement, local: &ast::RcLocal, reader: Option<&ast::RValue>) -> Option<u32> {
     use ast::{RValue, Select, Statement};
-    // A method call may follow the call it is of.
     let chained = |call: &ast::MethodCall| call.value.as_local() == Some(local) && ast::source_lines::is_chained(call);
     let origin = match reader {
         Some(RValue::Binary(_) | RValue::IfExpression(_)) => return None,
@@ -971,7 +824,6 @@ fn read_on(statement: &ast::Statement, local: &ast::RcLocal, reader: Option<&ast
     origin.1.first()
 }
 
-/// The expression in `statement` that reads `local` itself.
 fn reading<'a>(statement: &'a ast::Statement, local: &ast::RcLocal) -> Option<&'a ast::RValue> {
     let mut reader = None;
     let mut visit = |value: &'a ast::RValue| {
@@ -984,7 +836,6 @@ fn reading<'a>(statement: &'a ast::Statement, local: &ast::RcLocal) -> Option<&'
     reader
 }
 
-/// The expression in `value` that reads `local` itself.
 fn read_in<'a>(value: &'a ast::RValue, local: &ast::RcLocal) -> Option<&'a ast::RValue> {
     let mut found = None;
     value.visit_rvalues(&mut |child| {
@@ -1002,16 +853,12 @@ fn record_event(
     if events.len() < crate::provenance::RECORD_LIMIT { events.push(event); } else { *omitted += 1; }
 }
 
-/// The read of `local` is gone: no other definition of it can move there.
 fn finish_moves(moves: &mut [Move], local: u64) {
     for candidate in moves.iter_mut().filter(|candidate| candidate.local == local) {
         candidate.producer = DONE;
     }
 }
 
-/// What stepping over `statement` rules out. We cant move a side effect across
-/// an upvalue write because it, for ex. a non-local function call, might
-/// access the upvalue.
 fn what_crossing_rules_out(
     statement: &ast::Statement,
     cell: impl Fn(&ast::RcLocal) -> bool,
@@ -1026,17 +873,6 @@ fn what_crossing_rules_out(
     }
 }
 
-/// Whether the first of `statements` reads a register one of the others writes
-/// (its group): moved below them, it would read what they wrote.
-///
-/// -- we dont want to inline `tostring(a)` into `print(b)`
-/// local print = print
-/// local a = 1
-/// while true do
-///     local b = tostring(a)
-///     a = 1
-///     print(b)
-/// end
 fn crosses_group_write(statements: &[ast::Statement], local_to_group: &RegisterGroups) -> bool {
     let (producer, crossed) = statements.split_first().unwrap();
     let group = |local: &ast::RcLocal| local_to_group.get(local);
@@ -1047,8 +883,6 @@ fn crosses_group_write(statements: &[ast::Statement], local_to_group: &RegisterG
     }
     let mut written = FxHashSet::<usize>::default();
     for statement in crossed.iter().rev() {
-        // The writes of a statement that itself reads a register written below
-        // it do not count.
         if !statement.any_local_read(&mut |local| group(local).is_some_and(|group| written.contains(group))) {
             statement.visit_local_writes(&mut |local| {
                 written.extend(group(local));
@@ -1059,7 +893,6 @@ fn crosses_group_write(statements: &[ast::Statement], local_to_group: &RegisterG
     producer.any_local_read(&mut |local| group(local).is_some_and(|group| written.contains(group)))
 }
 
-/// Whether `reduce` may return anything but `value` itself.
 fn may_reduce(value: &ast::RValue) -> bool {
     match value {
         ast::RValue::Unary(_) | ast::RValue::IfExpression(_) => true,
@@ -1072,10 +905,6 @@ fn may_reduce(value: &ast::RValue) -> bool {
     }
 }
 
-/// Reduce exactly the same direct expression roots after each substitution.
-/// Replacing one root cannot change the surrounding statement's root slots;
-/// neither sibling reductions nor successive reductions may be skipped.
-/// Returns whether a local is read less often than before.
 fn reduce_statement_roots(statement: &mut ast::Statement) -> bool {
     let reads = |value: &ast::RValue| {
         let mut reads = 0usize;
@@ -1124,16 +953,6 @@ fn decrement_rvalue_usages(
     });
 }
 
-/// Index of the `local t = {...}` declaration that a SETLIST at `set_list_index`
-/// can be folded into once the declaration is moved directly before it.
-///
-/// The move is only legal when no statement in between reads or writes `t`
-/// (closure captures count as reads), and when every entry already in the
-/// constructor is total-pure and reads no local written in between (moving the
-/// constructor later must not change what those entries evaluate to). A call
-/// in between writes no local syntactically but may write a captured cell
-/// (`cell`): an entry reading one stays before any statement that can run
-/// code (`{a = x, obj:Get()}` reads `x` before the call).
 fn movable_table_declaration(
     block: &ast::Block,
     set_list_index: usize,
@@ -1167,7 +986,6 @@ fn movable_table_declaration(
             return None;
         }
         runs_code_between |= ast::statement_is_observable(statement);
-        // Distinct SSA versions of a captured cell coalesce to the same storage.
         statement.visit_local_writes(&mut |local| {
             written_between.push(cell(local).unwrap_or_else(|| local.stable_id())); true
         });
@@ -1216,7 +1034,6 @@ fn can_fold_table_field_assignment(
         && !rvalue_reads_local(value, object_local)
 }
 
-/// Where a contiguous field store lands in the constructor being folded.
 enum FieldSlot {
     Replace(usize),
     MoveToEnd(usize),
@@ -1237,8 +1054,6 @@ fn fold_table_constructor_field_assignments(
             i += 1;
             continue;
         };
-        // A callback may observe the table through this cell before a later
-        // field value is evaluated. Folding would postpone the cell assignment.
         if upvalue_to_group.contains_key(&object_local) {
             i += 1;
             continue;
@@ -1280,16 +1095,7 @@ fn fold_table_constructor_field_assignments(
             {
                 break;
             }
-            // Replacing a nil/zero template field moves this evaluation across the
-            // rest of the constructor. Cross only total fields without
-            // mutable-cell snapshots; otherwise append in the original order. A
-            // key the constructor already lists stays a statement: the later
-            // store is a mutation, and `{ k = a, k = b }` is never how a table
-            // is written.
-            // The last listed entry for the key's slot is the one the store
-            // overwrites (`{[0] = 0, [-0] = 10}` keeps 10 in slot 0).
             let initial = &table.0[..initial_len.min(table.0.len())];
-            // Long constructors look the key up before comparing it with each.
             let unlisted = initial.len() > 16
                 && listed.get_or_insert_with(|| ast::ListedKeys::new(table)).excludes(key);
             let slot = match (!unlisted).then(|| initial
@@ -1297,7 +1103,6 @@ fn fold_table_constructor_field_assignments(
                 .rposition(|(k, _)| k.as_ref().is_some_and(|k| ast::same_table_key(k, key))))
                 .flatten()
             {
-                // A `nil` slot does not keep a `[0]` key under `[-0]`.
                 Some(p) if !ast::keeps_listed_key(table.0[p].0.as_ref(), &table.0[p].1, key) => break,
                 Some(p)
                     if ast::is_inert_entry_value(&table.0[p].1)
@@ -1307,9 +1112,6 @@ fn fold_table_constructor_field_assignments(
                                 && ast::is_total_pure(value)
                                 && !value.any_local_read(&mut |read| upvalue_to_group.contains_key(read))
                         }) => FieldSlot::Replace(p),
-                // A DUPTABLE copy keeps its template keys in place and its
-                // hash part's size (`ast::table_takes_another_key`): the
-                // order `pairs` visits keys in depends on both.
                 Some(p) if ast::is_template_placeholder(&table.0[p].1)
                     && ast::is_total_table_key(key)
                     && ast::table_moves_entry_to_end(table, p) =>
@@ -1347,8 +1149,6 @@ fn fold_table_constructor_field_assignments(
                     decrement_rvalue_usages(local_usages, &table.0[p].1, usage_changed);
                     table.0[p].1 = new_value;
                 }
-                // The slot keeps the key it was created with: `[0] = 0` stays
-                // `[0]` under a store through `[-0]`, as `pairs` shows.
                 FieldSlot::MoveToEnd(p) => {
                     let (listed_key, _) = table.0.remove(p);
                     table.0.push((listed_key, new_value));
@@ -1428,12 +1228,9 @@ pub fn inline_with_readonly_captures(
         let dead_timer = ast::prof::Timer::new(&ast::prof::I_DEAD);
         let mut orphans = Vec::new();
 
-        // remove unused locals
         for node_index in 0..schedule.nodes.len() {
             let node = schedule.nodes[node_index];
             let block = function.block_mut(node).unwrap();
-            // we check block.ast.len() elsewhere and do `i - ` here and elsewhere so we need to get rid of empty statements
-            // TODO: fix ^
             let old_len = block.len();
             block.retain(|s| s.as_empty().is_none());
             if block.len() != old_len { schedule.changed(node); }
@@ -1445,14 +1242,11 @@ pub fn inline_with_readonly_captures(
                     && let ast::LValue::Local(local) = &assign.left[0]
                 {
                     let rvalue = &assign.right[0];
-                    // TODO: REFACTOR: is_some_and
                     if local_usages.get(local).count == 0
                         && !upvalue_to_group.contains_key(local)
-                        // The declaration of a variable assigned below.
                         && !(matches!(rvalue, ast::RValue::Literal(ast::Literal::Nil)) && local.0.lock().4.assigned)
                     {
                         if rvalue.has_side_effects() {
-                            // TODO: PERF: dont clone
                             let new_stat = match rvalue {
                                 ast::RValue::Call(call)
                                 | ast::RValue::Select(ast::Select::Call(call)) => {
@@ -1470,40 +1264,14 @@ pub fn inline_with_readonly_captures(
                                 schedule.changed(node);
                             }
                         } else {
-                            // Preserve a closure bound to a *named* local function even
-                            // when its only call sites were inlined away by the Luau -O2
-                            // compiler (leaving the binding unused). We recover it as a
-                            // marked `local function` definition + reconstructed calls
-                            // instead of deleting it. Anonymous dead closures are still
-                            // removed as before.
                             let keep_named_closure = matches!(
                                 rvalue,
                                 ast::RValue::Closure(c) if c.function.lock().name.is_some()
                             );
-                            // An unused binding whose RHS can RAISE must NOT be deleted:
-                            // evaluating e.g. `a < b` (type error), `t.x` (index nil) or
-                            // `#x` is observable, even though `has_side_effects` reports it
-                            // pure (it is modelled pure only so single-use temps can inline
-                            // back). Deleting it would silently swallow that runtime error
-                            // (bug C11). This is safe — a single-use def that was inlined is
-                            // already emptied by the inliner above (it moves the expression
-                            // to the use site, where the raise still occurs), so a def that
-                            // still reaches here with zero uses is genuinely never evaluated
-                            // elsewhere; keeping it does not double-evaluate.
                             let keep_can_raise = !ast::is_total_pure(rvalue);
-                            // A dead NON-EMPTY table constructor is kept for fidelity:
-                            // a config/enum table (`local ASSETS = { Image = "rbxassetid://…" }`)
-                            // or a table of closures the source never used still
-                            // carries strings, numbers and function bodies the reader
-                            // wants (ROADMAP C5; oracle class `dropped-const-table`).
-                            // Only the empty `{}` stays disposable.
                             let keep_const_table =
                                 matches!(rvalue, ast::RValue::Table(t) if !t.0.is_empty());
                             if !keep_named_closure && !keep_can_raise && !keep_const_table {
-                                // An anonymous function literal Luau inlined everywhere
-                                // (a callback a copy called in place, `activate(key,
-                                // function() ... end)`): kept aside for the de-inliner,
-                                // where it counts as no use (`ast::deinline` orphans).
                                 if let ast::RValue::Closure(closure) = rvalue
                                     && closure.function.lock().inlined_by_compiler
                                 {
@@ -1530,7 +1298,6 @@ pub fn inline_with_readonly_captures(
             let node = schedule.nodes[node_index];
             let block = function.block_mut(node).unwrap();
 
-            // `t = {} t.a = 1` -> `t = { a = 1 }`
             let folded = fold_table_constructor_field_assignments(
                 block,
                 &mut local_usages,
@@ -1543,7 +1310,6 @@ pub fn inline_with_readonly_captures(
                 schedule.changed(node);
             }
 
-            // if the first statement is a set_list, we cant inline it anyway
             for i in 1..block.len() {
                 if let ast::Statement::SetList(set_list) = &block[i] {
                     let object_local = set_list.object_local.clone();
@@ -1553,12 +1319,6 @@ pub fn inline_with_readonly_captures(
                     if upvalue_to_group.contains_key(&object_local) {
                         continue;
                     }
-                    // `local t = {}` may sit several statements above the SETLIST
-                    // when the array items needed temporaries (nested table
-                    // constructors, closures, calls). Allocating the empty table
-                    // later is unobservable, so move the declaration next to the
-                    // SETLIST when nothing in between references `t` and the
-                    // constructor's own entries stay pure and unaffected.
                     if block[i - 1]
                         .as_assign()
                         .is_none_or(|assign| assign.left != [object_local.clone().into()])
@@ -1601,9 +1361,6 @@ pub fn inline_with_readonly_captures(
                         changed = true;
                         schedule.changed(node);
                     }
-                    // todo: only inline in changed blocks
-                    //cfg::dot::render_to(function, &mut std::io::stdout());
-                    //break 'outer;
                 }
             }
         }
@@ -1613,7 +1370,6 @@ pub fn inline_with_readonly_captures(
     schedule.record();
     #[cfg(test)]
     tests::SCHEDULE_STATISTICS.with(|statistics| statistics.set(schedule.statistics));
-    // The last sweep folded nothing, so no statement is empty.
     let settled = !open && !local_usages.inexact;
     function.settled = settled.then_some(local_usages);
     settled
@@ -1622,8 +1378,6 @@ pub fn inline_with_readonly_captures(
 #[cfg(test)]
 mod tests {
     thread_local! {
-        // Run the unchanged full-prefix search as a differential oracle. The
-        // flag is thread-local so other unit tests cannot see the override.
         pub(super) static REFERENCE_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static REFERENCE_SCHEDULE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static SCHEDULE_STATISTICS: std::cell::Cell<super::schedule::Statistics> = Default::default();
@@ -1774,7 +1528,6 @@ mod tests {
         block[0].as_assign().unwrap().right[0].as_table().unwrap()
     }
 
-    /// At `-O0` no store sizes a table: one with a hash part was a constructor.
     #[test]
     fn a_sized_table_folds_where_stores_size_none() {
         for (sized_by_stores, hash, folds) in [(true, 1, false), (false, 1, true), (false, 0, false), (true, 0, false)] {
@@ -1867,9 +1620,6 @@ mod tests {
                 } else {
                     function.block_mut(candidate).unwrap().push(return_local(&table));
                 }
-                // Public hand-built CFGs can redefine the same identity. The
-                // second declaration's field fold changes the first block's
-                // global eligibility from two reads to exactly one.
                 function.block_mut(changing).unwrap().extend([
                     table_decl(&table), field_assign(&table, string("field"), number(1.0)),
                 ]);
@@ -1895,7 +1645,7 @@ mod tests {
             let mut function = Function::new(0);
             let nodes: Vec<_> = (0..8).map(|_| function.new_block()).collect();
             function.set_entry(nodes[0]);
-            function.remove_block(nodes[5]); // StableGraph holes must not become scheduled blocks.
+            function.remove_block(nodes[5]);
             let mut locals: Vec<_> = (0..5).map(|_| RcLocal::default()).collect();
             function.parameters = locals.clone();
             for &node in &nodes {
@@ -1962,7 +1712,7 @@ mod tests {
             let captures = locals.iter().enumerate().filter(|(index, _)| index % 13 == seed % 13)
                 .map(|(_, local)| (local.clone(), local.clone())).collect();
             let mut actual = function.clone();
-            let mut reference = function.clone(); // Both variants receive equal clone-origin flags.
+            let mut reference = function.clone();
             let (actual_sweeps, statistics) = run_scheduled(&mut actual, &groups, &captures, false);
             let (reference_sweeps, legacy) = run_scheduled(&mut reference, &groups, &captures, true);
             assert_eq!(actual_sweeps, reference_sweeps, "seed={seed}");
@@ -1994,8 +1744,6 @@ mod tests {
                     4 => Binary::new(read.clone().into(), number(1.0), ast::BinaryOperation::Add).into(),
                     _ => RValue::Table(Table::default()),
                 };
-                // Repeated definitions are intentional: public hand-built
-                // CFGs need the same conservative behavior as the old scan.
                 let target = if next() % 7 == 0 { read } else { RcLocal::default() };
                 function.block_mut(entry).unwrap().push(Assign::new(vec![target.clone().into()], vec![rhs]).into());
                 locals.push(target);
@@ -2044,7 +1792,6 @@ mod tests {
             function.parameters = locals.clone();
             let mut unread = Vec::new();
             for _ in 0..4 + next() % 14 {
-                // Mostly the values of the last definitions, as a stack machine reads them.
                 let mut read = || match next() % 5 {
                     0 => locals[next() % locals.len()].clone(),
                     _ => unread.pop().unwrap_or_else(|| locals[0].clone()),
@@ -2124,7 +1871,6 @@ mod tests {
     fn a_refused_move_is_made_once_another_changes_its_consumer() {
         let [flag, value, a, b, c, copy]: [RcLocal; 6] = std::array::from_fn(|_| RcLocal::default());
         let call = || ast::Call::new(global("f"), Vec::new());
-        // `flag and value` evaluates `value` conditionally until `flag` is known.
         let block = inline_block(Block(vec![
             Assign::new(vec![flag.clone().into()], vec![boolean(true)]).into(),
             Assign::new(vec![value.clone().into()], vec![call().into()]).into(),
@@ -2132,7 +1878,6 @@ mod tests {
         ]));
         assert_eq!(block, Block(vec![Return::new(vec![call().into()]).into()]));
 
-        // The pack fits the loop only after `copy` has moved there.
         let mut function = Function::new(0);
         let entry = function.new_block();
         function.set_entry(entry);
@@ -2179,8 +1924,6 @@ mod tests {
             ]);
             let mut result = inline_block(block);
             remove_empty(&mut result);
-            // Compiler.cpp emits argument code before NAMECALL. Unlike a dot
-            // call, colon syntax does not fetch the method before arguments.
             assert_eq!(result.len(), 1, "shape {shape} unnecessarily keeps the argument temporary");
         }
     }
@@ -2226,10 +1969,6 @@ mod tests {
 
     #[test]
     fn register_operand_is_read_after_the_call_in_its_other_operand() {
-        // `local t = fetch(); return value + t` becomes `return value + fetch()`:
-        // Luau reads the register `value` when ADD runs, after the call, so a
-        // captured `value` is no barrier. An incoming upvalue is fetched before
-        // the call (GETUPVAL) and `..` copies its operands first, so those stay.
         for (shape, incoming, inlined) in [
             ("add", false, true),
             ("less_than", false, true),
@@ -2270,11 +2009,6 @@ mod tests {
 
     #[test]
     fn cell_snapshot_stays_where_luau_reads_the_register_late() {
-        // `local before = cell` with `change()` able to write `cell`: as the
-        // operand of a comparison (reversed or not), the base or key of a
-        // store, a method receiver or a constructor key, the register `cell`
-        // would be read after the call. An incoming upvalue is fetched where
-        // it stands, and with nothing that may write the cell nothing moves.
         for (shape, incoming, inlined) in [
             ("compare", false, false),
             ("store_key", false, false),

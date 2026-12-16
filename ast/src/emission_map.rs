@@ -56,8 +56,6 @@ pub struct OpaqueOccurrence {
     pub span: SourceSpan,
 }
 
-/// Collected during actual emission only; layout previews must never contribute.
-/// No RcLocal owners are retained and no IDs are allocated by this collector.
 #[derive(Default, Debug)]
 pub struct EmissionMap {
     pub regions: Vec<SyntaxRegion>,
