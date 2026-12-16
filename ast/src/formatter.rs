@@ -348,46 +348,119 @@ mod tests {
         assert_eq!(block.to_string(), "x -= a - b");
     }
 
+
+
     #[test]
-    fn no_compound_assignment_when_local_is_right_operand() {
+    fn compound_assignment_skipped_for_right_operand_noncompound_ops_parallel_and_declarations() {
         let x = local("x");
         let a = local("a");
+        let count = local("count");
+        let record = local("record");
+        let mut parallel = Assign::new(
+            vec![LValue::Local(x.clone())],
+            vec![binary(local_value(&x), number(1.0), BinaryOperation::Add)],
+        );
+        parallel.parallel = true;
+        let mut declaration = Assign::new(
+            vec![LValue::Local(count.clone())],
+            vec![binary(local_value(&count), number(1.0), BinaryOperation::Add)],
+        );
+        declaration.prefix = true;
         let block = Block(vec![
-            reassign(
-                &x,
-                binary(local_value(&a), local_value(&x), BinaryOperation::Sub),
-            ),
-            reassign(
-                &x,
-                binary(local_value(&a), local_value(&x), BinaryOperation::Add),
-            ),
+            reassign(&x, binary(local_value(&a), local_value(&x), BinaryOperation::Sub)),
+            reassign(&x, binary(local_value(&a), local_value(&x), BinaryOperation::Add)),
+            reassign(&x, binary(local_value(&x), number(1.0), BinaryOperation::Equal)),
+            reassign(&x, binary(local_value(&x), boolean(true), BinaryOperation::And)),
+            reassign(&x, binary(local_value(&x), boolean(false), BinaryOperation::Or)),
+            parallel.into(),
+            declaration.into(),
+            Assign::new(
+                vec![LValue::Index(Index::new(local_value(&record), string("Count")))],
+                vec![binary(
+                    RValue::Index(Index::new(local_value(&record), string("Count"))),
+                    number(1.0),
+                    BinaryOperation::Add,
+                )],
+            )
+            .into(),
         ]);
-
-        assert_eq!(block.to_string(), "x = a - x\nx = a + x");
+        assert_eq!(
+            block.to_string(),
+            "x = a - x\nx = a + x\nx = x == 1\nx = x and true\nx = x or false\n\
+             x = x + 1 -- parallel\nlocal count = count + 1\nrecord.Count += 1"
+        );
     }
 
     #[test]
-    fn no_compound_assignment_for_operations_without_a_compound_form() {
-        let x = local("x");
-        let block = Block(vec![
-            reassign(
-                &x,
-                binary(local_value(&x), number(1.0), BinaryOperation::Equal),
+    fn compound_assignment_requires_repeatable_identical_index_target() {
+        let a = local("a");
+        let t = local("t");
+        let key = local("key");
+        key.0.lock().1 = Some("number".into());
+        let abc = || {
+            Index::new(
+                RValue::Index(Index::new(local_value(&a), string("b"))),
+                string("c"),
+            )
+        };
+        let call_key = || {
+            Index::new(
+                local_value(&t),
+                RValue::Call(Call::new(global("f"), vec![])),
+            )
+        };
+        let call_base = || {
+            Index::new(
+                RValue::Call(Call::new(global("getT"), vec![])),
+                string("k"),
+            )
+        };
+        let nested_call_base = || {
+            Index::new(
+                RValue::Index(Index::new(
+                    local_value(&t),
+                    RValue::Call(Call::new(global("g"), vec![])),
+                )),
+                string("k"),
+            )
+        };
+        let computed_key = || {
+            Index::new(
+                local_value(&t),
+                binary(local_value(&key), number(1.0), BinaryOperation::Add),
+            )
+        };
+        let cases = [
+            (abc(), abc(), "a.b.c = a.b.c + 1"),
+            (call_key(), call_key(), "t[f()] = t[f()] + 1"),
+            (call_base(), call_base(), "(getT()).k = (getT()).k + 1"),
+            (nested_call_base(), nested_call_base(), "t[g()].k = t[g()].k + 1"),
+            (
+                computed_key(),
+                computed_key(),
+                "t[key + 1] = t[key + 1] + 1",
             ),
-            reassign(
-                &x,
-                binary(local_value(&x), boolean(true), BinaryOperation::And),
-            ),
-            reassign(
-                &x,
-                binary(local_value(&x), boolean(false), BinaryOperation::Or),
-            ),
-        ]);
-
-        assert_eq!(
-            block.to_string(),
-            "x = x == 1\nx = x and true\nx = x or false"
-        );
+        ];
+        for (target, rhs, expected) in cases {
+            let block = Block(vec![Assign::new(
+                vec![LValue::Index(target)],
+                vec![binary(RValue::Index(rhs), number(1.0), BinaryOperation::Add)],
+            )
+            .into()]);
+            assert_eq!(block.to_string(), expected);
+        }
+        let t2 = local("t2");
+        for (rhs, expected) in [
+            (Index::new(local_value(&t2), string("k")), "t.k = t2.k + 1"),
+            (Index::new(local_value(&t), string("j")), "t.k = t.j + 1"),
+        ] {
+            let block = Block(vec![Assign::new(
+                vec![LValue::Index(Index::new(local_value(&t), string("k")))],
+                vec![binary(RValue::Index(rhs), number(1.0), BinaryOperation::Add)],
+            )
+            .into()]);
+            assert_eq!(block.to_string(), expected);
+        }
     }
 
     #[test]
@@ -452,234 +525,43 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn no_compound_assignment_for_parallel_assignment() {
-        let x = local("x");
-        let mut parallel = Assign::new(
-            vec![LValue::Local(x.clone())],
-            vec![binary(local_value(&x), number(1.0), BinaryOperation::Add)],
-        );
-        parallel.parallel = true;
-        let block = Block(vec![parallel.into()]);
 
-        assert_eq!(block.to_string(), "x = x + 1 -- parallel");
-    }
 
-    #[test]
-    fn no_compound_assignment_on_index_or_declaration() {
-        let record = local("record");
-        let count = local("count");
-        let mut declaration = Assign::new(
-            vec![LValue::Local(count.clone())],
-            vec![binary(
-                local_value(&count),
-                number(1.0),
-                BinaryOperation::Add,
-            )],
-        );
-        declaration.prefix = true;
-        let block = Block(vec![
-            Assign::new(
-                vec![LValue::Index(Index::new(
-                    local_value(&record),
-                    string("Count"),
-                ))],
-                vec![binary(
-                    RValue::Index(Index::new(local_value(&record), string("Count"))),
-                    number(1.0),
-                    BinaryOperation::Add,
-                )],
-            )
-            .into(),
-            declaration.into(),
-        ]);
 
-        assert_eq!(
-            block.to_string(),
-            "record.Count += 1\nlocal count = count + 1"
-        );
-    }
+
+
+
+
+
+
+
+
+
+
+
 
     #[test]
-    fn no_compound_assignment_for_nested_observable_index() {
-        let a = local("a");
-        let abc = || {
-            RValue::Index(Index::new(
-                RValue::Index(Index::new(local_value(&a), string("b"))),
-                string("c"),
-            ))
-        };
-        let block = Block(vec![
-            Assign::new(
-                vec![abc().into_lvalue().unwrap()],
-                vec![binary(abc(), number(1.0), BinaryOperation::Add)],
-            )
-            .into(),
-        ]);
-
-        assert_eq!(block.to_string(), "a.b.c = a.b.c + 1");
-    }
-
-    #[test]
-    fn no_compound_assignment_for_index_with_impure_key() {
-        let t = local("t");
-        let key = || RValue::Call(Call::new(global("f"), vec![]));
-        let lhs = || Index::new(local_value(&t), key());
-        let block = Block(vec![
-            Assign::new(
-                vec![LValue::Index(lhs())],
-                vec![binary(
-                    RValue::Index(lhs()),
-                    number(1.0),
-                    BinaryOperation::Add,
-                )],
-            )
-            .into(),
-        ]);
-
-        assert_eq!(block.to_string(), "t[f()] = t[f()] + 1");
-    }
-
-    #[test]
-    fn no_compound_assignment_for_index_with_impure_base() {
-        let base = || RValue::Call(Call::new(global("getT"), vec![]));
-        let lhs = || Index::new(base(), string("k"));
-        let block = Block(vec![
-            Assign::new(
-                vec![LValue::Index(lhs())],
-                vec![binary(
-                    RValue::Index(lhs()),
-                    number(1.0),
-                    BinaryOperation::Add,
-                )],
-            )
-            .into(),
-        ]);
-
-        assert_eq!(block.to_string(), "(getT()).k = (getT()).k + 1");
-    }
-
-    #[test]
-    fn no_compound_assignment_for_nested_impure_base() {
-        let t = local("t");
-        let lhs = || {
-            Index::new(
-                RValue::Index(Index::new(
-                    local_value(&t),
-                    RValue::Call(Call::new(global("g"), vec![])),
-                )),
-                string("k"),
-            )
-        };
-        let block = Block(vec![
-            Assign::new(
-                vec![LValue::Index(lhs())],
-                vec![binary(
-                    RValue::Index(lhs()),
-                    number(1.0),
-                    BinaryOperation::Add,
-                )],
-            )
-            .into(),
-        ]);
-
-        assert_eq!(block.to_string(), "t[g()].k = t[g()].k + 1");
-    }
-
-    #[test]
-    fn computed_index_keys_keep_operator_count_even_with_type_hints() {
-        let t = local("t");
-        let key = local("key");
-        key.0.lock().1 = Some("number".into());
-        let index = || {
-            Index::new(
-                local_value(&t),
-                binary(local_value(&key), number(1.0), BinaryOperation::Add),
-            )
-        };
-        let block = Block(vec![Assign::new(
-            vec![LValue::Index(index())],
-            vec![binary(
-                RValue::Index(index()),
-                number(1.0),
-                BinaryOperation::Add,
-            )],
-        )
-        .into()]);
-        assert_eq!(block.to_string(), "t[key + 1] = t[key + 1] + 1");
-    }
-
-    #[test]
-    fn no_compound_assignment_for_distinct_same_named_locals() {
-        let t = local("t");
-        let t2 = local("t2");
-        let block = Block(vec![
-            Assign::new(
-                vec![LValue::Index(Index::new(local_value(&t), string("k")))],
-                vec![binary(
-                    RValue::Index(Index::new(local_value(&t2), string("k"))),
-                    number(1.0),
-                    BinaryOperation::Add,
-                )],
-            )
-            .into(),
-        ]);
-
-        assert_eq!(block.to_string(), "t.k = t2.k + 1");
-    }
-
-    #[test]
-    fn no_compound_assignment_for_index_with_different_key() {
-        let t = local("t");
-        let block = Block(vec![
-            Assign::new(
-                vec![LValue::Index(Index::new(local_value(&t), string("k")))],
-                vec![binary(
-                    RValue::Index(Index::new(local_value(&t), string("j"))),
-                    number(1.0),
-                    BinaryOperation::Add,
-                )],
-            )
-            .into(),
-        ]);
-
-        assert_eq!(block.to_string(), "t.k = t.j + 1");
-    }
-
-    #[test]
-    fn escape_string_keeps_printable_utf8() {
+    fn escape_string_keeps_printable_utf8_and_escapes_controls_quotes_and_invalid_bytes() {
         assert_eq!(
             Formatter::<String>::escape_string("đăng nhập 7 ngày - ô_ngày_giờ ✓".as_bytes()),
             "đăng nhập 7 ngày - ô_ngày_giờ ✓"
         );
-    }
-
-    #[test]
-    fn escape_string_keeps_utf8_before_later_escape() {
         assert_eq!(
             Formatter::<String>::escape_string("café\n1".as_bytes()).as_ref(),
             r"café\n1"
         );
-    }
-
-    #[test]
-    fn escape_string_escapes_control_quotes_and_backslashes() {
         assert_eq!(
             Formatter::<String>::escape_string(b"line\n\"quote\"\\path\x07").as_ref(),
             r#"line\n\"quote\"\\path\7"#
         );
-    }
-
-    #[test]
-    fn escape_string_preserves_invalid_utf8_as_decimal_escapes() {
         assert_eq!(
             Formatter::<String>::escape_string(&[b'a', 0xff, b'b', 0x07, b'1']).as_ref(),
             r#"a\255b\0071"#
         );
-    }
-
-    #[test]
-    fn escape_string_keeps_apostrophe_bare_inside_double_quotes() {
+        assert_eq!(
+            Formatter::<String>::escape_string(&[b'a', b'\'', 0xff]).as_ref(),
+            r#"a'\255"#
+        );
         let block = Block(vec![
             Return::new(vec![string("No part tagged 'BossPortal' found")]).into(),
         ]);
@@ -689,45 +571,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn escape_string_keeps_apostrophe_bare_via_byte_path() {
-        assert_eq!(
-            Formatter::<String>::escape_string(&[b'a', b'\'', 0xff]).as_ref(),
-            r#"a'\255"#
-        );
-    }
 
-    #[test]
-    fn format_interpolation_three_star_args() {
-        let a = local("a");
-        let b = local("b");
-        let c = local("c");
-        let block = Block(vec![
-            Return::new(vec![RValue::Select(Select::MethodCall(MethodCall::new(
-                string("[%*] %* [%*kg]"),
-                "format".to_string(),
-                vec![local_value(&a), local_value(&b), local_value(&c)],
-            )))])
-            .into(),
-        ]);
-
-        assert_eq!(block.to_string(), "return `[{a}] {b} [{c}kg]`");
-    }
-
-    #[test]
-    fn format_interpolation_double_percent_becomes_literal_percent() {
-        let x = local("x");
-        let block = Block(vec![
-            Return::new(vec![RValue::Select(Select::MethodCall(MethodCall::new(
-                string("100%% %*"),
-                "format".to_string(),
-                vec![local_value(&x)],
-            )))])
-            .into(),
-        ]);
-
-        assert_eq!(block.to_string(), "return `100% {x}`");
-    }
 
     #[test]
     fn a_spreading_format_call_keeps_its_method_form() {
@@ -749,34 +593,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn format_interpolation_aborts_on_other_specifier() {
-        let x = local("x");
-        let block = Block(vec![
-            Return::new(vec![RValue::MethodCall(MethodCall::new(
-                string("count: %d"),
-                "format".to_string(),
-                vec![local_value(&x)],
-            ))])
-            .into(),
-        ]);
 
-        assert_eq!(block.to_string(), "return (\"count: %d\"):format(x)");
-    }
 
     #[test]
-    fn format_interpolation_aborts_on_arity_mismatch() {
+    fn format_interpolation_handles_multiple_stars_and_aborts_on_unsupported_formats() {
+        let a = local("a");
+        let b = local("b");
+        let c = local("c");
         let x = local("x");
-        let block = Block(vec![
-            Return::new(vec![RValue::MethodCall(MethodCall::new(
-                string("%* and %*"),
+        let cases: [(&str, Vec<&RcLocal>, bool, &str); 4] = [
+            ("[%*] %* [%*kg]", vec![&a, &b, &c], true, "return `[{a}] {b} [{c}kg]`"),
+            ("100%% %*", vec![&x], true, "return `100% {x}`"),
+            ("count: %d", vec![&x], false, "return (\"count: %d\"):format(x)"),
+            ("%* and %*", vec![&x], false, "return (\"%* and %*\"):format(x)"),
+        ];
+        for (format, locals, interpolate, expected) in cases {
+            let call = MethodCall::new(
+                string(format),
                 "format".to_string(),
-                vec![local_value(&x)],
-            ))])
-            .into(),
-        ]);
-
-        assert_eq!(block.to_string(), "return (\"%* and %*\"):format(x)");
+                locals.into_iter().map(local_value).collect(),
+            );
+            let value = if interpolate {
+                RValue::Select(Select::MethodCall(call))
+            } else {
+                RValue::MethodCall(call)
+            };
+            let block = Block(vec![Return::new(vec![value]).into()]);
+            assert_eq!(block.to_string(), expected);
+        }
     }
 
     #[test]
