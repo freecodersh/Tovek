@@ -1,33 +1,3 @@
-//! A call's last argument keeps all of its values unless parenthesized:
-//! `f(g())` passes every result of `g`, `f((g()))` only the first. Where
-//! the callee drops the extra values anyway, the parentheses say nothing:
-//! `emit((x:FindFirstChild("Beams")))` reads as `emit(x:FindFirstChild("Beams"))`.
-//! Nor does the adjustment, so a `("...%*"):format(x)` there is adjusted
-//! instead, and prints as the backtick string `` emit(`...{x}`) ``: in a
-//! spreading position it keeps `:format`, as a hooked `string.format` may
-//! return more than one value.
-//!
-//! A callee drops them when the argument sits at or after its last
-//! parameter and it takes no `...`: a local function declared once. A call
-//! returning nothing then leaves that parameter `nil`, which such a function
-//! cannot tell from an explicit `nil`. A library function can: `tostring()`
-//! raises "missing argument" where `tostring(nil)` is `"nil"`, so its
-//! parentheses stay.
-//!
-//! A call giving exactly one value reads the same without the parentheses
-//! adjusting it to one, wherever it is: `print((tostring(x)))` is
-//! `print(tostring(x))`: a local function declared once each path of which
-//! returns one value that is not a call's, or a builtin of one result the
-//! chunk fast-calls. A builtin may be replaced at run time by one giving more
-//! values, which the fast call's fallback adjusts to one either way at -O2;
-//! at -O1 only where the source wrote `(math.max(a, b))`, so there
-//! (`one_result`) they stay unless the standard libraries are assumed.
-//!
-//! An equivalent call a de-inliner inferred ends in no `nil` after another
-//! argument: its copy cannot tell a `nil` passed from one left out, and the
-//! source most often leaves those out (`getCutscene("House")`, not
-//! `getCutscene("House", nil, nil)`). A lone `nil` is most often written
-//! (`purchase(nil)`), and stays.
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{Block, Call, LValue, RValue, RcLocal, Select, Statement, Traverse};

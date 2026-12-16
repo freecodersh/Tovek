@@ -1,4 +1,3 @@
-//! Exact phase-local preparation and complete naming comparisons.
 use super::*;
 use crate::{Assign, Closure, Function, Global, If, NumericFor, Return, Upvalue};
 use by_address::ByAddress;

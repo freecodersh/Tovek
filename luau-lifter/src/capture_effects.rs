@@ -1,5 +1,3 @@
-//! Prove immutable incoming cells from VAL roots and UPVAL forwarding.
-//! REF captures, external root cells, missing sites and uncertain graphs refuse.
 use std::collections::VecDeque;
 
 use crate::{

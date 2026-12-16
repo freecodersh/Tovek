@@ -1,6 +1,3 @@
-//! Bounded evaluation positions used by late expression motion. The event order
-//! is a dependency chain, with conditional events conservatively kept on it.
-//! No event owns AST nodes or serves as proof after the statement is mutated.
 use crate::{effects::{self, Effects}, BinaryOperation, LValue, LocalRw, RValue, RcLocal,
     Select, Statement, Traverse};
 

@@ -1,5 +1,3 @@
-//! Small runtime proofs for late motion, independent of names/type hints.
-//! Only single-write declarations and checked numeric-for counters seed facts.
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
 use crate::{BinaryOperation, Block, LValue, Literal, RValue, RcLocal, Statement, UnaryOperation};

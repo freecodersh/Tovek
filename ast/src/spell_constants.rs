@@ -1,33 +1,3 @@
-//! Number constants the compiler folded from a fraction, printed as that
-//! fraction: `x * 0.7272727272727273` reads `x * (8 / 11)`.
-//!
-//! IEEE division is correctly rounded, so `p / q` evaluates to the double
-//! nearest the rational: Luau folds it to the identical constant at `-O1`
-//! and above, and divides at run time to the same value at `-O0`. Both
-//! operands are numbers, so no metamethod and no global is involved; the
-//! spelling assumes nothing about the environment. A literal is spelled only
-//! when `p / q` is bit-equal to it (`-0`, infinities and NaN never are) and
-//! prints shorter than its decimal.
-//!
-//! Only `NUMBER` constants: integer constants (`Literal::Integer`) and vector
-//! components are other literal kinds and stay as they are. A literal table
-//! or index key (`t[0.5]`) keeps its literal too: the table passes after this
-//! one read such keys as slots (`rebuild_table_literals`, `compound_bases`).
-//!
-//! A fraction prints over the denominator its source most likely divided by
-//! when that is not its lowest one: `190 / 255` (a color channel) rather than
-//! `38 / 51`, `28 / 60` in a chunk whose times are in sixtieths ([`Fractions`]
-//! has the rule). The rationals are equal, so the double is the same.
-//!
-//! The fractions come from the chunk's constant table ([`Fractions`]), so a
-//! chunk without one costs no walk. The pass runs late (`luau-lifter`, before
-//! `library_constants` and the register check): passes before it compare and
-//! count raw literals. The constant-folded argument recovery of the
-//! de-inliner (plan item E2, which must see raw literals) belongs to the
-//! de-inline stage, which runs long before this pass; `rehoist_constants`,
-//! which runs between them, consults [`exact_fraction`] instead of the
-//! spelled tree.
-
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{Binary, BinaryOperation, Block, LValue, Literal, RValue, Select, Statement, Traverse};

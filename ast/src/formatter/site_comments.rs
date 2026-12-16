@@ -1,14 +1,3 @@
-//! Comments for the calls a de-inliner rebuilt. A rebuilt call carries its
-//! `rebuilt` attribute instead of a marker statement, so later passes fold and
-//! merge it like any other call. The formatter prints [`SITE_COMMENT`] at the
-//! end of the line each such call starts on: the line its statement ends on
-//! (a block statement's header line), or, when the statement goes on past
-//! the call's first line (a trailing function or a hugged table argument),
-//! that first line. One comment per line however many calls it holds, and
-//! the exact number of rebuilt calls in the final tree on the helper's
-//! definition line. One walk before emission finds the helpers' counts and
-//! the statements holding calls, so emission only looks them up.
-
 use std::rc::Rc;
 
 use rustc_hash::{FxHashMap, FxHashSet};

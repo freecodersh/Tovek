@@ -1,7 +1,3 @@
-//! Versioned naming hints, deliberately incapable of expressing effect facts.
-//! A syntactic library name can be rebound. These roles never resolve runtime
-//! callees, authorize inlining, establish types, or promise that a call is total.
-
 pub const VERSION: &str = "luau-buffer-roles-v1";
 pub const COMPILER_COMMIT: &str = "c2ec0d4e5ca50796ba174a7565298f59aa572268";
 pub const SOURCE_PATH: &str = "VM/src/lbuflib.cpp";

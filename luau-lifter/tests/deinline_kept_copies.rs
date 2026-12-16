@@ -1,9 +1,3 @@
-//! Copies that stay code: what a call would share, hold or reach is not the
-//! copy's.
-//!
-//! The accompanying source was compiled with Luau c2ec0d4:
-//! `luau-compile --binary -O2 -g1 deinline_kept_copies.luau`.
-
 const BYTECODE: &[u8] = include_bytes!("fixtures/deinline_kept_copies.luaubc");
 
 #[test]

@@ -1,5 +1,3 @@
-//! Presentation constraints chosen while values are still SSA definitions.
-//! No graph, evaluation order, capture group or close proof is changed here.
 use ast::{LocalRw, RcLocal, Statement, Traverse};
 use petgraph::visit::{EdgeRef, IntoEdgeReferences};
 use rustc_hash::{FxHashMap, FxHashSet};

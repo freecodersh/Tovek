@@ -1,5 +1,3 @@
-//! Argument snapshots for call reconstruction. Local spelling and type hints
-//! cannot prove that a cell stays unchanged during a reconstructed helper body.
 use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{Block, LValue, Literal, RValue, Statement, Traverse, Upvalue};
 

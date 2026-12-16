@@ -1,5 +1,3 @@
-//! Diagnostic node ancestry that survives moves and real AST copies.
-//! No local owners, source spelling, effect facts or lifetime certificates.
 use std::{fmt, sync::Arc};
 use crate::{RValue, Statement, Select};
 

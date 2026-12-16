@@ -1,6 +1,3 @@
-//! Layout for generated data without source line hints. Keep the ordinary
-//! value writer for table elements so source maps cover the same literals.
-
 use std::fmt::{self, Write};
 
 use super::{Formatter, IndentationMode, PREFERRED_LINE_WIDTH};

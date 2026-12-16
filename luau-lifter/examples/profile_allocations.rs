@@ -1,5 +1,3 @@
-//! Separate diagnostic driver: phase allocation events, never speed samples.
-//! Set MEDAL_PROFILE_JSON for phase rows and --summary for pinned result metadata.
 use base64::Engine;
 use clap::Parser;
 use luau_lifter::{BatchInput, ControlFlowOutputPolicy, DecompileOptions};

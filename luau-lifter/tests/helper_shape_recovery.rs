@@ -1,9 +1,3 @@
-//! Remaining helper shapes from the semantic corpus. Regenerate each fixture
-//! with Luau c2ec0d4: `luau-compile --binary -O2 -g1 --fflags=false SOURCE`.
-//! Sources under docs/failure_fixtures/semantic_roundtrip are respectively
-//! deinline_closure_factories.luau, deinline_returns_distributed_and_short_circuit.luau,
-//! and exact_fraction_constants.luau. Runtime comparisons live in the cross-opt audit.
-
 use luau_lifter::{DecompileOptions, try_decompile_bytecode_with_options};
 
 fn inferred_calls(source: &str, callee: &str) -> usize {

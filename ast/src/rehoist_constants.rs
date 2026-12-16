@@ -1,15 +1,3 @@
-//! Introduce names for a small set of repeated literals with syntactic roles.
-//!
-//! The pass is intentionally conservative. A literal is hoisted only when it
-//! occurs at least three times in one function scope and every counted use has
-//! the same syntactic role (wait duration, magnitude threshold, or asset-id
-//! property). This is synthesis, not evidence of an original source constant
-//! or API purity. Only the literal moves; lookups, calls and stores stay put.
-//!
-//! A number that prints short (`0.2`, `1e-6`) or as an exact fraction
-//! (`7 / 60`, [`crate::spell_constants`]) reads as well as any name, so it
-//! stays where it is.
-
 use itertools::Either;
 use rustc_hash::{FxHashMap, FxHashSet};
 

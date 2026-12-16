@@ -1,4 +1,3 @@
-//! Independent legacy oracle for capture proofs, target order and emitted metadata.
 use super::*;
 use crate::{Assign, Binary, BinaryOperation as Op, Closure, Global, If, IfExpression,
     Index, Literal, Local, Return, Select, Unary, UnaryOperation, Upvalue};

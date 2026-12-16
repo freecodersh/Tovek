@@ -1,5 +1,3 @@
-//! End-to-end raw provenance fixture compiled by the real Luau compiler.
-
 use base64::Engine;
 use luau_lifter::upvalue_analysis::{AnalysisStatus, CaptureKind, UpvalueAccessKind};
 use std::collections::BTreeMap;

@@ -1,31 +1,3 @@
-//! What Luau decides for each function literal once the output compiles
-//! again, one shared object (DUPCLOSURE) or a new one on every run
-//! (NEWCLOSURE), read off the literal as printed, and kept up to date while
-//! the de-inliners rewrite code, so that no rewrite changes it.
-//!
-//! Luau shares a literal when every local it captures is never written and
-//! is declared in the chunk's top-level code outside loops, or is bound to a
-//! literal it shares in turn; a local holding a constant folds away and is
-//! no capture, except under `-g2`, which keeps it (`shouldShareClosure`).
-//! A rebuilt call changes what the literal around it captures: it drops the
-//! locals only the copy read (a helper's upvalue the copy spelled out) and
-//! captures the helper's binder, in that literal and in every literal around
-//! it up to the binder's declaration. So it could make a literal the
-//! bytecode makes anew a shared one (`function() local r = read() return r
-//! end`, where the copy read the written `selected`), or one the bytecode
-//! shares new on every run (a discarded copy read nothing, the helper `step`
-//! captures a parameter); `==` and table keys tell such closures apart
-//! (fr-deinline 1). Each de-inliner asks [`admit`] before a rewrite, which
-//! refuses one that changes any literal's verdict under either debug level.
-//!
-//! A function literal Luau inlined every call of (`Function::orphans`)
-//! stands where its binder is read once a de-inliner rebuilds such a call:
-//! the literal's captures are read there.
-//!
-//! The census is taken when a de-inline pass starts ([`enter`]). At `-O0`
-//! every literal is new in the bytecode, but the output may be compiled at
-//! any level, so a rewrite must not change what it prints there either.
-
 use std::cell::RefCell;
 
 use parking_lot::Mutex;

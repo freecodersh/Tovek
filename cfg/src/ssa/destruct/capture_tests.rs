@@ -1,9 +1,3 @@
-//! A closure reads its by-value captures after its statement wrote its
-//! targets (invariant I1 of [`Destructor::assert_captures_keep_their_values`]).
-//! Each test runs the whole destructor, then evaluates the function before
-//! and after: a returned closure resolves its captures when the function
-//! returns, which is what the printed closure (capturing by reference) sees.
-
 use super::*;
 use ast::{Assign, Binary, BinaryOperation, Closure, If, Literal, RValue, Return, Upvalue};
 

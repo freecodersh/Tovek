@@ -1,6 +1,3 @@
-//! Synthesize a finite numeric loop from an exact ordered accumulation.
-//! This is equivalence-based presentation, not evidence of a unique source loop.
-
 use crate::inline_temps::{collect_closures_in_statement, collect_usage, Usages};
 use crate::{
     Assign, Binary, BinaryOperation, Block, Comment, LValue, Literal, Local, NumericFor, RValue,

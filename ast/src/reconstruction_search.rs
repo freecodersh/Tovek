@@ -1,5 +1,3 @@
-//! Input line/PC hints prioritize helper candidates. They never authorize a
-//! rewrite, eliminate a rival, or establish the PC of an original source call.
 use std::{cell::{Cell, RefCell}, marker::PhantomData, rc::Rc};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;

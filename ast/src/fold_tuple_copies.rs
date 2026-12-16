@@ -1,38 +1,3 @@
-//! A multiple assignment to existing locals from one call.
-//!
-//! `x, y = f()` into locals or upvalues compiles to a call into fresh
-//! registers followed by one store per target, which the lifter shows as
-//! temporaries:
-//!
-//! ```lua
-//! local v3, v4 = pcall(load)            -->  v, v2 = pcall(load)
-//! v = v3
-//! v2 = v4
-//! ```
-//!
-//! When every temporary is generated and read only by its store, and the
-//! stores directly follow the call, the multiple assignment does the same: the
-//! call runs once, then every target takes its value, with nothing in between.
-//! Folding first lets naming see the call's results land in the targets
-//! (`success, result = pcall(load)`).
-//!
-//! Where only some of the results pass through a temporary, the rest are in
-//! their targets already:
-//!
-//! ```lua
-//! local v3                              -->  v, v2 = pcall(load)
-//! v, v3 = pcall(load)
-//! v2 = v3
-//! ```
-//!
-//! A swap `a, b = b, a` is split the same way, through one temporary:
-//!
-//! ```lua
-//! local v3 = left                       -->  left, right = right, left
-//! left = right
-//! right = v3
-//! ```
-
 use crate::{inline_temps::Usages, Block, LValue, RValue, RcLocal, Statement};
 
 pub fn fold_tuple_copies(block: &mut Block) {

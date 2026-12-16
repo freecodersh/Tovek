@@ -1,5 +1,3 @@
-//! Display labels for known emitter annotations. The original text remains in
-//! metadata; matching a label does not establish an original source/proof claim.
 pub fn compact_text(text: &str) -> Option<&'static str> {
     match text {
         "equivalent calls inferred from this helper; original call sites unknown"

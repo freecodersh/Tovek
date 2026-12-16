@@ -1,5 +1,3 @@
-//! Final-AST return annotations. Unknown calls, cells, metatables and result
-//! packs stay unannotated; naming and bytecode parameter hints are not proofs.
 use crate::{BinaryOperation, Block, Literal, RValue, Statement, UnaryOperation};
 
 const NIL: u8 = 1;

@@ -1,6 +1,3 @@
-//! Value-exact return reconstruction, without expression-style conditionals.
-//! Only terminal writes to unobserved inferred bindings may disappear. This is
-//! not local coalescing: parameters and compiler-recorded bindings stay intact.
 use rustc_hash::FxHashSet;
 
 use crate::{Binary, BinaryOperation, Block, LValue, Literal, RValue, RcLocal,

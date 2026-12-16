@@ -1,7 +1,3 @@
-//! Text Luau folded constant string arguments into: `"FAIL: " .. name` as
-//! `"FAIL: first"`, `` `{name}: {err}` `` as `` `first: {err}` ``
-//! (`foldBinary`, `compileExprInterpString`). Each parameter is the string
-//! that stands where the helper reads it, bound like any argument.
 use super::{Bindings, MatchCtx, spreads_into_parameter, unify_rvalue};
 use crate::{BinaryOperation, Literal, MethodCall, RValue, Select};
 

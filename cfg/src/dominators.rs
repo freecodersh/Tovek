@@ -1,9 +1,3 @@
-//! Immediate dominators of a function CFG in dense arrays.
-//!
-//! Cooper, Harvey and Kennedy's iterative algorithm over reverse postorder.
-//! Immediate dominators are unique, so the answers equal those of
-//! `petgraph::algo::dominators::simple_fast`, without its keyed hash map.
-
 use petgraph::{
     stable_graph::{NodeIndex, StableDiGraph},
     visit::NodeIndexable,

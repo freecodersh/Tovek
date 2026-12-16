@@ -1,5 +1,3 @@
-//! Bounded projection from immutable input value graphs to exact output regions.
-//! These are dependency/source ancestry relations, not value-identity proofs.
 use std::collections::{BTreeMap, BTreeSet};
 use ast::{RcLocal, emission_map::EmissionMap};
 use cfg::provenance::FunctionTrace;

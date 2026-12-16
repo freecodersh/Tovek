@@ -1,8 +1,3 @@
-//! Every function of a chunk, found in one walk. A pass whose candidates are
-//! statements then reaches each body without walking every expression again
-//! for the closures in it: over a corpus those walks, not the rewriting, were
-//! most of what such a pass cost.
-
 use by_address::ByAddress;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};

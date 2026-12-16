@@ -1,31 +1,3 @@
-//! Spell the reads of a capture Luau folded away.
-//!
-//! From `-O1` on, a local declared with a constant and never written folds
-//! into its reads: `local tag = 7` ... `return tag` compiles as `return 7`.
-//! With `-g2` the local still gets a register, and a function literal that
-//! read it still captures it (`gatherConstUpvals`: "constant folding may
-//! remove some upvalue refs from bytecode, so this puts them back"). The
-//! prototype then lists an upvalue its code never touches. Luau shares a
-//! literal capturing a local of a function or a loop only when that local is
-//! bound to a shared literal itself, so this one is a new closure on every
-//! run (NEWCLOSURE). Printed as `function() return 7 end` it captures
-//! nothing, and the output's literal would be one shared object.
-//!
-//! Such a literal reads the local again wherever its body holds the local's
-//! constant: `function() return tag end`. The local holds that constant at
-//! every read (declared with it, never written), so each read yields the
-//! value the body had. [`crate::fresh_closures`] then keeps the literal new
-//! where the output would share it, and gives it a read of its own where the
-//! body holds the constant nowhere (`if DEBUG then` folded away, or
-//! `size * 2` folded to `8`).
-//!
-//! Where the constant stands as a value, those places read the local. Where
-//! it stands only as an index key, `t.Name` reads `t[key]`. Never rewritten:
-//! the exponent of `^` (Luau computes `x ^ 0.5` and `x ^ 3` from a constant
-//! exponent with `sqrt` and multiplications, not `pow`), table constructor
-//! keys and DUPTABLE placeholders, and nested function literals, which
-//! capture through slots of their own.
-
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{

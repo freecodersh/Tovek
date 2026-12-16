@@ -1,9 +1,3 @@
-//! Immutable upvalue provenance extracted directly from Luau bytecode.
-//!
-//! This module deliberately runs before lifting/SSA. Later passes may rename,
-//! merge, materialize, or synthesize locals and closures, but they must never be
-//! asked to reconstruct the ordered VM slots or raw VAL/REF/UPVAL capture chain.
-
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};

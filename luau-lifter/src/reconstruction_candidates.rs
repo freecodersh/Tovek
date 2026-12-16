@@ -1,5 +1,3 @@
-//! Preserve prospective scalar helper binders before parallel child lifting.
-//! The later AST matcher independently proves every accepted reconstruction.
 use crate::{deserializer::{constant::Constant, function::Function}, instruction::Instruction, op_code::OpCode};
 use rustc_hash::FxHashMap;
 

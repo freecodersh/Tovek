@@ -1,16 +1,3 @@
-//! A local iterated by generalized iteration prints without `, nil, nil`, and
-//! a single-result call stays bound to its local instead of moving into the
-//! iterator slot.
-//!
-//! The accompanying source was compiled with Luau c2ec0d4:
-//! `luau-compile --binary -O2 -g0 --fflags=false generic_for_local.luau`.
-//! `local t = table.clone(x); for k, v in t do` copies the call's local into
-//! the loop base right before the two nil loads, which the explicit-padding
-//! detector mistook for `for k, v in table.clone(x), nil, nil do` (found in
-//! RbxUtil `silo/Util.luau`). Once the padding was dropped, an inlined
-//! `local items = make()` printed as `for _ in make() do`, spreading every
-//! result of `make` into the iterator triple.
-
 const BYTECODE: &[u8] = include_bytes!("fixtures/generic_for_local.luaubc");
 
 fn decompile() -> String {

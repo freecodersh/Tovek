@@ -1,10 +1,3 @@
-//! Loops Luau `-O2` unrolled roll back up: `for i = 1, 7 do
-//! buffer.writeu8(g, i, 255) end` printed as seven calls before. Only the
-//! copies of an unrolled loop repeat one run of source lines, so consecutive
-//! groups of statements on the same lines, equal but for numbers that count
-//! along with the groups, are a `for` over those numbers. Luau unrolls the
-//! loop into the same copies again.
-
 use rustc_hash::FxHashSet;
 
 use crate::{Block, LValue, Literal, LocalRw, NumericFor, RValue, RcLocal, Statement, Traverse};

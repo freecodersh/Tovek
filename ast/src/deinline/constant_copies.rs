@@ -1,28 +1,3 @@
-//! Fully folded copies of pure helpers (plan E2, rule (b) of the evidence
-//! layer: the constant ledger).
-//!
-//! `task.wait(frames(13))`, for `local function frames(n) return n / 60
-//! end`, compiles at `-O2` to `task.wait(0.21666666666666667)`: the copy is
-//! one constant, with no structure left to unify. Line info still tells it
-//! apart: Luau keeps the helper's line on the constant's load, and the
-//! census counts such loads per function and value
-//! ([`evidence::Copies::constant_copies`]). A literal becomes the call only
-//! where three counts agree, all or nothing for each value in each
-//! function:
-//! - every reference to that number constant in the function's bytecode is
-//!   such a copy of one helper (a `task.wait(0.1)` written by hand next to a
-//!   `frames(6)` copy refuses 0.1 there);
-//! - the function's tree holds exactly as many literals of it, each where
-//!   the helper is in scope: the copies outside other copies, or those and
-//!   the ones inside copies of other helpers not rebuilt yet;
-//! - an argument folds back to the value bit for bit ([`fold::solve`]),
-//!   with the helper's one parameter read once.
-//!
-//! The helper is pure ([`fold::PureHelpers`]): its call has no effect and,
-//! with a constant argument, gives what the compiler folded, so the call is
-//! exact wherever the literal stands. Line info only says where to look;
-//! without it nothing here applies.
-
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{evidence, fold, FnPtr};

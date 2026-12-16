@@ -1,8 +1,3 @@
-//! Names open-source Luau gives to locals used a certain way, for locals no
-//! rule names. `learned_names.tsv` lists what a local does (`p fn lerp 1`:
-//! the second parameter of a function `lerp`), the name most repositories
-//! give such a local, and the percentage of them, smoothed. Only names five
-//! or more repositories agree on are listed; a name is a guess, never a fact.
 use std::{borrow::Cow, sync::OnceLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};

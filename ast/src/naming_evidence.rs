@@ -1,5 +1,3 @@
-//! Non-owning audit of legacy naming candidates. Never retains RcLocal: earlier
-//! cleanup and unused-local naming deliberately observe its strong count.
 use std::{collections::BTreeMap, panic::Location};
 
 pub const BINDING_LIMIT: usize = 50_000;

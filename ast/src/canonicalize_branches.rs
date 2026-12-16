@@ -1,10 +1,3 @@
-//! Late, semantics-exact branch and loop shape canonicalization.
-//!
-//! This pass only changes nesting: literal-dispatch return arms become `elseif`,
-//! wait-only repeat lowerings flatten, and an infinite `while` whose sole
-//! outer-loop break is its final statement becomes `repeat ... until`. It never
-//! negates or reduces a condition.
-
 use rustc_hash::FxHashSet;
 
 use crate::{

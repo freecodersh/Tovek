@@ -1,7 +1,3 @@
-//! SSA versions as numbers: renaming, copy propagation and the removal of
-//! block parameters with one value decide everything on them, and a version
-//! gets its local only where something will name it. Ids follow the order of
-//! creation, named or not.
 use std::ops::Range;
 
 use ast::{FxIndexMap as IndexMap, LocalRw, RcLocal};

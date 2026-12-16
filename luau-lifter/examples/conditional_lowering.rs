@@ -1,4 +1,3 @@
-//! Emit original/statement-lowered AST fixtures for the pinned VM audit.
 use ast::{
     Assign, Binary, BinaryOperation as Op, Block, Call, Closure, Function, Global, If,
     IfExpression, Index, LValue, Literal, Local, MethodCall, RValue, RcLocal, Return, Statement,

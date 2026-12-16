@@ -1,4 +1,3 @@
-//! Binding-level audit of compiler-recorded names, generated only with analysis.
 use std::collections::{BTreeMap, BTreeSet};
 
 use ast::{BindingOrigin, LocalRw, RcLocal, SourceBinding, Traverse};

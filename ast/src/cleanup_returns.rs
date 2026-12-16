@@ -1,29 +1,3 @@
-//! Remove redundant trailing void `return` statements from function bodies.
-//!
-//! The Luau lifter materialises the implicit return at the end of every function
-//! as an explicit value-less `return`. Source code almost never writes that — a
-//! function simply falls off its end — so the machine-shaped tail reads worse
-//! than the original:
-//!
-//! ```luau
-//! local function onDone()
-//!     setState(false)
-//!     return        -- <- redundant; the function returns nothing either way
-//! end
-//! ```
-//!
-//! This pass strips that trailing value-less return from every closure/function
-//! body so the output matches idiomatic source.
-//!
-//! Scope: only the *function/chunk tail* — the last statement of a body. Returns
-//! inside nested branches / loop tails are deliberately left untouched: a `return` there is a real
-//!     early exit (it skips the rest of the enclosing function), not a
-//!     fall-through no-op, so removing it would change control flow.
-//!
-//! Dropping a value-less tail return is always semantics-preserving: in Luau a
-//! function ending in `return` (no values) returns exactly the same zero values
-//! as one that simply runs off its end.
-
 use crate::{Block, Literal, LocalRw, RValue, RcLocal, Return, Statement};
 
 /// Entry point. Falling off the end of a chunk and `return` with zero values are

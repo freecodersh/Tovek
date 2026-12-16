@@ -1,9 +1,3 @@
-//! Turns deeply right-nested `if`s whose minority branch merely bails out
-//! (e.g. `if c then <body> else return nil end`) into guard clauses
-//! (`if not c then return nil end <body>`), matching idiomatic hand-written
-//! Lua and undoing the staircase nesting the control-flow structurer leaves.
-//! Pure restructuring: control flow is preserved exactly.
-
 use std::collections::VecDeque;
 
 use crate::{

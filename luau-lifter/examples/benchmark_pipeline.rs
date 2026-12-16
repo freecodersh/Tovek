@@ -1,7 +1,3 @@
-//! Focused old-schedule/current-algorithm probes. Example:
-//! `benchmark_pipeline link 256 7` or `benchmark_pipeline metadata 4000 7`.
-//! Fixture creation and semantic checks are outside timed intervals. Metadata
-//! timing includes constructing the new per-prototype index.
 #[path = "../src/metadata_index.rs"]
 mod metadata_index;
 

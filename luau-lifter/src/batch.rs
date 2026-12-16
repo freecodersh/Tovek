@@ -1,14 +1,3 @@
-//! Parallel folder decompiler — the native replacement for `decompile_folder.sh`.
-//!
-//! Walks SRC for `*.lua` files (each a UniversalSynSaveInstance text wrapper:
-//! `--` comment header lines, then a base64 Luau-bytecode blob), decodes them
-//! exactly like the bash pipeline `grep -v '^--' | tr -d ' \t\r\n' | base64 -d`,
-//! decompiles in parallel with rayon, and mirrors the tree into OUT with every
-//! `.lua` renamed to `.luau`.
-//!
-//! The decode/decompile/write logic lives in [`crate::decompile_core`] so it is
-//! shared byte-for-byte with the `validate-folder` driver.
-
 use crate::decompile_core::{
     AnalysisManifestEntry, AnalysisUnavailable, ExportManifestInventory, GeneratedSourceRecord,
     Outcome, acquire_output_generation_lock, atomic_write_contained,

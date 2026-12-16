@@ -1,13 +1,3 @@
-//! Conservative register-pressure reduction for generated source-like ASTs.
-//!
-//! SSA destruction deliberately gives every value a distinct `RcLocal`.  A
-//! large type-dispatch function can therefore contain more source locals than
-//! Luau's 255-register limit even though the original bytecode reuses those
-//! registers on mutually-exclusive branches.  This pass coalesces only
-//! unnamed, non-captured locals whose conservative lexical live ranges do not
-//! overlap.  Loop bindings and locals crossing a loop boundary remain
-//! untouched.
-
 mod pressure_scopes;
 
 use rustc_hash::{FxHashMap, FxHashSet};

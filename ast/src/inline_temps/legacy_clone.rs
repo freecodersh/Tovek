@@ -1,5 +1,3 @@
-//! Independent pre-transfer destination walker and clone commit for tests.
-//! Keep its traversal, guard order and origin behavior as the W7 reference.
 use super::*;
 use std::cell::Cell;
 

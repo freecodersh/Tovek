@@ -1,4 +1,3 @@
-//! Frozen independent naming censuses and usage walk before W7 fusion.
 use super::*;
 #[derive(Default)]
 struct NamingPreparation {

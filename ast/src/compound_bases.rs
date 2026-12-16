@@ -1,28 +1,3 @@
-//! Compound assignment through a base that must be evaluated once.
-//!
-//! `t[i].k += e` compiles to one evaluation of `t[i]`, then a read of `k`,
-//! `e`, the operator and the store. The lifter sees that register as a
-//! temporary:
-//!
-//! ```lua
-//! local v2 = textures[i]                -->  textures[i].OffsetStudsV += step
-//! v2.OffsetStudsV += step
-//! ```
-//!
-//! When a generated temporary is read by that one statement only, the compound
-//! form evaluates the same things in the same order. The expanded form
-//! `t[i].k = t[i].k + e` would evaluate `t[i]` twice, so the assignment carries
-//! [`crate::Assign::compound`] and the formatter always prints `op=`.
-//!
-//! A local base is a snapshot too when the compound form reads it once: an
-//! upvalue is loaded into a register, while a register local is used in place,
-//! so it must be one no closure can rebind while `e` runs:
-//!
-//! ```lua
-//! local v2 = counter                    -->  counter.DependentCount -= 1
-//! v2.DependentCount -= 1                     (`counter` an upvalue here)
-//! ```
-
 use crate::{inline_temps::Usages, BinaryOperation, Block, LValue, RValue, RcLocal, Statement, Upvalue};
 
 pub fn fold_compound_bases(block: &mut Block) {

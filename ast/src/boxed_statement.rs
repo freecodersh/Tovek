@@ -1,5 +1,3 @@
-//! Keep uncommon loop payloads out of every Statement slot. The forwarding
-//! implementations preserve each payload's selectors and early-stop behavior.
 use crate::{GenericForNext, LValue, LocalRw, NumForInit, NumForNext, NumericFor, RValue, RcLocal, SideEffects, Statement, Traverse};
 use crate::traverse::PreOrPost;
 use itertools::Either;

@@ -1,26 +1,3 @@
-//! De-inliner: reverses Luau `-O2` function inlining.
-//!
-//! The Roblox Luau compiler at `-O2` inlines small local functions: it copies
-//! the callee's body into each caller's bytecode at the call site. medal
-//! faithfully reproduces that, so the output shows the function inlined
-//! everywhere instead of called. This pass detects those inlined regions and
-//! rewrites them back into real calls `funcName(args)`. Each rebuilt call
-//! carries its `rebuilt` attribute; the formatter prints the site comment and
-//! the definition's count from it, so no marker statement enters the tree.
-//!
-//! Correctness is paramount: the pass is verification-gated. It only converts a
-//! region when it can structurally *prove* the region is a context-specialised
-//! copy of a recovered function body (under a substitution that yields the
-//! arguments). Anything unproven is left exactly as-is. See the per-function /
-//! per-site refusal gates below — when in doubt, REFUSE.
-//!
-//! Approach: canonicalise the early-return ⇄ guard duality that inlining
-//! introduces (the inverse of `flatten_guards`), then structurally unify the
-//! recovered body against a candidate statement-region — treating the function's
-//! parameters and own locals as binding-holes and requiring everything else
-//! (upvalues by pointer identity, globals, method/field names, literals,
-//! operators, node kinds) to match exactly.
-
 mod constant_copies;
 pub(crate) mod kept_constants;
 mod local_queries;

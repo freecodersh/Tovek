@@ -1,6 +1,3 @@
-//! Allocation-event attribution, never allocation ownership or retained heap.
-//! Hooks use constant-initialized, destructor-free TLS only: no environment,
-//! RefCell, locks, heap allocation, formatting or normal telemetry calls.
 use serde::Serialize;
 use std::{
     alloc::{GlobalAlloc, Layout},

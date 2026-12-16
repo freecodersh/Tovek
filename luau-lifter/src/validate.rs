@@ -1,21 +1,3 @@
-//! Native `validate-folder` — the in-process replacement for `validate_all.sh`.
-//!
-//! Pipeline:
-//!   A. discover + decompile every `*.lua` in parallel (shared decompile core),
-//!      writing `.luau` outputs and capturing per-file line-count + `goto` flag;
-//!   B. one batched `luau-analyze --formatter=plain <all OK outputs>` (chunked
-//!      only if the Windows command line would overflow);
-//!   C. attribute each diagnostic line back to its file and classify it
-//!      (parse-error / local-scope) entirely in-process;
-//!   D. run the backgroundMusic regression check, print the byte-for-byte
-//!      summary + dump sections, and return the exit code.
-//!
-//! This is a *Luau gate*, not Lua 5.x: `continue` is valid, `goto`/`::label::`
-//! are flagged. Parse errors are detected via `luau-analyze`'s own
-//! `SyntaxError` diagnostics (verified equivalent to `luau-ast`'s parse gate),
-//! so `luau-ast` — which only ever processes its first argument and cannot be
-//! batched — is not used here.
-
 use crate::decompile_core::{
     Outcome, acquire_output_generation_lock, build_work, invalidate_analysis_manifest,
     precreate_dirs, process_one_capture, size_pool,
@@ -586,7 +568,6 @@ fn temp_name_then_quote(b: &[u8], allow_underscore: bool) -> bool {
     }
     false
 }
-
 
 fn check_bgm_regression(records: &[FileRecord]) -> Option<String> {
     const TARGET: &str = "Client/backgroundMusic.client.lua";

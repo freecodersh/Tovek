@@ -1,6 +1,3 @@
-//! Reproducible in-process API measurements with pinned input/output hashes.
-//! Timing excludes input loading/decoding, pool creation, source hashing and
-//! caller-side result disposal. Allocation instrumentation is a separate build.
 use base64::Engine;
 use clap::Parser;
 use luau_lifter::{BatchInput, ControlFlowOutputPolicy, DecompileOptions};

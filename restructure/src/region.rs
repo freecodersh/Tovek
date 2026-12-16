@@ -1,11 +1,3 @@
-//! A conservative, source-shaped CFG structurer.
-//!
-//! The regular matcher is intentionally permissive because it is useful for
-//! partially reduced graphs.  This pass is the opposite: it never mutates the
-//! CFG and only returns an AST after proving that all reachable blocks have a
-//! unique source-level owner.  Any uncertainty returns `None`, leaving the
-//! existing structurer and its semantics-preserving dispatcher as fallbacks.
-
 use ast::{
     Assign, Binary, Block, GenericFor, If, LValue, Literal, LocalRw, RValue, RcLocal, Reduce,
     Statement, Traverse, Unary, UnaryOperation,

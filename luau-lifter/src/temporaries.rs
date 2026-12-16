@@ -1,12 +1,3 @@
-//! Which register temporaries the lifter writes straight into the one
-//! statement that reads them, instead of lifting a statement for each.
-//!
-//! The first sweep of the SSA inliner would make every such move: the
-//! temporary is read once, no statement stands between its definition and its
-//! reader (a literal may be further away), and that sweep could not have
-//! replaced one of its operands first. A temporary not proven so stays a
-//! statement for the inliner to judge.
-
 use std::num::NonZeroU32;
 
 use crate::{instruction::Instruction, lifter::loop_jump_target, op_code::OpCode};

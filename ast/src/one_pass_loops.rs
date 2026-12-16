@@ -1,7 +1,3 @@
-//! `repeat ... until true`, how the structurer builds a long `elseif` chain
-//! whose tests held an inlined call, back as that chain once the call is an
-//! expression of its test again.
-
 use crate::{Block, Literal, RValue, Statement};
 use parking_lot::Mutex;
 use triomphe::Arc;

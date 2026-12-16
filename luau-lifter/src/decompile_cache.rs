@@ -1,6 +1,3 @@
-//! Optional folder cache. The executable, decoded bytes, key, every option,
-//! output naming context and analysis mode are part of the key. Output paths
-//! and export identities are applied afresh by decompile_core after each hit.
 use crate::decompile_core::{atomic_write_contained, publish_contained_guarded, sha256_hex};
 use luau_lifter::{DecompileArtifact, DecompileOptions};
 use parking_lot::Mutex;

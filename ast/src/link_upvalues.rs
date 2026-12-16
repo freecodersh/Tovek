@@ -1,7 +1,3 @@
-//! Link closure inputs in lexical order. Constructor captures are rewritten
-//! before entering their function, so each incoming local maps directly to its
-//! final cell rather than requiring a rewrite of every descendant afterwards.
-
 use by_address::ByAddress;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;

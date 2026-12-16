@@ -1,8 +1,3 @@
-//! The matching semantic fixtures run at O0/O1/O2 in semantic_roundtrip.py.
-//! These bytes pin their positive/negative presentation cases at O2; compile
-//! with Luau c2ec0d4e5ca50796ba174a7565298f59aa572268 and
-//! `--binary -O2 -g1 --fflags=false` from docs/failure_fixtures/semantic_roundtrip.
-
 const MERGED: &[u8] = include_bytes!("fixtures/deinline_merged_result_branches.luaubc");
 const CONTROL: &[u8] = include_bytes!("fixtures/late_control_flow_shapes.luaubc");
 const WHILE: &[u8] = include_bytes!("fixtures/while_inlined_condition.luaubc");

@@ -1,16 +1,3 @@
-//! The registers Luau's compiler gives a function of the output. Luau has 255
-//! per function and refuses a source that needs more, so a rewrite that adds
-//! registers (a loop around a block, `do` blocks flattened into one scope)
-//! must check, and a finished output that still needs more is not one.
-//!
-//! The count follows the allocator in Luau's `Compiler.cpp` at `-O0`, the
-//! level that takes the most: no constant operands (`x + 1` loads the `1`),
-//! no imports, no folding, no register reuse for `local a = b`. Higher levels
-//! only take fewer (`-O2` inlines only below 128 registers), so the count
-//! bounds every level. Every register local is one register; the cases that
-//! depend on what the compiler proves (numbered register runs in `return`,
-//! assignment conflicts) are counted as if the proof failed.
-
 use rustc_hash::FxHashSet;
 
 use crate::{

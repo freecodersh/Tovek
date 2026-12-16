@@ -1,15 +1,3 @@
-//! A SETLIST whose start index skips past the array its constructor fills.
-//!
-//! The accompanying source was compiled with
-//! `luau-compile --binary -O2 -g1 --fflags=false setlist_index_gap.luau`.
-//! Its SETLIST (byte offset 42) stores the two list items at index 1; the
-//! AUX word at byte 46 holds that index. Luau's compiler writes a
-//! constructor's list batches from index 1 on, each continuing the last, so
-//! only a hand-made chunk moves it. The `nil` items that hold a constructor's
-//! slots must stay bounded by the stores themselves: an index of 2^29 + 1
-//! once made the decompiler pad 2^29 items (a 72 GiB allocation that aborts
-//! the process, past any `catch_unwind`).
-
 use luau_lifter::{DecompileOptions, try_decompile_bytecode_artifact_with_diagnostics};
 
 const BYTECODE: &[u8] = include_bytes!("fixtures/setlist_index_gap.luaubc");

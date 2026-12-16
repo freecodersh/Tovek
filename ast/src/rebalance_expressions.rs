@@ -1,10 +1,3 @@
-//! Recover statement-shaped construction from unreadable scalar expressions.
-//!
-//! Luau's SSA lowering turns repeated `text = text .. part` updates into one
-//! deeply left-associated concat tree. Re-emitting that tree as a single return
-//! obscures both intent and evaluation order. This pass splits only long concat
-//! spines; other expression kinds remain owned by their original collapse pass.
-
 use rustc_hash::FxHashSet;
 
 use crate::{

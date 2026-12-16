@@ -1,5 +1,3 @@
-//! Validate bytecode indices before any analysis follows them. Parser success
-//! only proves serialization, not that register/constant/branch operands exist.
 use crate::{
     deserializer::{chunk::Chunk, constant::Constant},
     instruction::Instruction,

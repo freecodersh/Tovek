@@ -1,6 +1,3 @@
-//! SSA construction of code without branches while it is lifted: a register
-//! has one value to read, so every statement is written in versions, in one
-//! walk, as soon as it stands.
 use ast::{LocalRw, RcLocal, Statement};
 use petgraph::stable_graph::NodeIndex;
 use rustc_hash::{FxHashMap, FxHashSet};

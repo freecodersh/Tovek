@@ -1,13 +1,3 @@
-//! A branch that overwrites a property the constructor already sets keeps
-//! its stores.
-//!
-//! The accompanying source was compiled with Luau c2ec0d4:
-//! `luau-compile --binary -O2 -g1 --fflags=false branch_constructor_initialized.luau`.
-//! The private-property pass moved the choice into the constructor and
-//! appended it, repeating the key: `{ Value = p, ..., Value = v1 }`. The
-//! source assigned that property in the branches, so the pass now leaves it
-//! there (benchmark `branch_constructor_order`).
-
 const BYTECODE: &[u8] = include_bytes!("fixtures/branch_constructor_initialized.luaubc");
 
 #[test]

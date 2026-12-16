@@ -1,5 +1,3 @@
-//! Requested Rust allocation payloads, not allocator arenas or OS working set.
-//! Keep all hooks allocation-free and delegate the original layouts unchanged.
 use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 

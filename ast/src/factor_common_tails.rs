@@ -1,15 +1,3 @@
-//! Factor duplicated structured continuations out of conditional branches.
-//!
-//! Luau's inliner turns an early `return` from the callee into a jump to the
-//! caller continuation.  When the CFG is converted back to a tree, that shared
-//! continuation can be cloned into several branches.  Besides bloating output,
-//! the clones prevent the de-inliner from seeing the original helper body.
-//!
-//! This pass performs the structured equivalent of CFG cross-jumping.  It is
-//! deliberately exact: statements must be bit-for-bit structurally equal (local
-//! identity included), and a branch/parent overlap is removed only when the
-//! shared continuation is guaranteed to transfer control.
-
 use crate::{
     deinline::{
         collect_declared_locals, unify_call, unify_local, unify_lvalue, unify_rvalue, Bindings, MatchCtx,

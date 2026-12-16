@@ -1,7 +1,3 @@
-//! Occurrence counts for one monotone temp-inlining traversal. The scope tree
-//! stays fixed: an initializer moves within its block and only its binder's
-//! single read/write disappears. No AST owners or facts survive this phase.
-
 use rustc_hash::FxHashMap;
 use crate::{Block, LocalRw, RcLocal, RValue, Statement, Traverse};
 

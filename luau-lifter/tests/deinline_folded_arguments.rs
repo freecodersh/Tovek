@@ -1,10 +1,3 @@
-//! Copies whose constant arguments Luau folded into text, operands and
-//! defaults, function literals as arguments, and several copies in one
-//! statement.
-//!
-//! The accompanying source was compiled with Luau c2ec0d4:
-//! `luau-compile --binary -O2 -g1 deinline_folded_arguments.luau`.
-
 const BYTECODE: &[u8] = include_bytes!("fixtures/deinline_folded_arguments.luaubc");
 
 #[test]

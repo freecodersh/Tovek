@@ -1,20 +1,3 @@
-//! Semantics-preserving fallback for CFGs whose source-shaped region proof
-//! cannot be established.
-//!
-//! The normal structurer emits source-level conditionals and loops only after
-//! proving region ownership and every exit transfer. Irreducible graphs and
-//! unproven VM protocols cannot pass that boundary by guessing a jump target.
-//!
-//! This module is a fail-closed fallback: it translates the *original,
-//! post-SSA* CFG into a local state machine.  Every CFG edge becomes an explicit
-//! state transition, so no edge is discarded and no source-level goto/label is
-//! needed.  Generic-for VM markers are deliberately rejected here until the
-//! CFG preserves VM prep-kind and edge-sensitive write metadata.  Treating
-//! `FORGPREP` as an identity assignment is not equivalent for tables, `__iter`,
-//! `__call`, or unsupported values, and treating `FORGLOOP` as a plain call can
-//! get hidden-control exhaustion semantics wrong.  Returning `None` keeps this
-//! fallback fail-closed instead of emitting plausible but incorrect Luau.
-
 use ast::{
     Assign, Binary, BinaryOperation, Block, Continue, Global, If, LValue, Literal, Local, LocalRw,
     RValue, RcLocal, Statement, Traverse, Upvalue, While,

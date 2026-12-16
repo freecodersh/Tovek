@@ -1,18 +1,3 @@
-//! Constant arguments a copied helper's closure captures.
-//!
-//! Luau folds a constant argument where the helper's body reads it, and
-//! loads it into a register of its own for a closure capturing it:
-//!
-//! ```lua
-//! local name = "Level"
-//! fetch(player, "Level"):andThen(function(value) show(name, value) end)
-//! ```
-//!
-//! for `initStat(player, "Level")`. The declaration stands for no statement
-//! of the helper, so it is out of the tree while copies are matched, and a
-//! closure capturing it matches as one capturing the constant
-//! (`unify_closure`). The declarations closures still need go back after.
-
 use rustc_hash::FxHashMap;
 
 use super::{declared_by_source, nested_blocks};

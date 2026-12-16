@@ -1,5 +1,3 @@
-//! Source-informed spacing where compiler line metadata survived rewriting.
-//! Missing locations use formatter heuristics; line gaps cannot recover comments.
 use crate::{RValue, Select, Statement, Traverse, node_origins};
 
 #[derive(Clone, Copy, Default)]

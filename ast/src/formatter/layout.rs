@@ -1,8 +1,3 @@
-//! Line layout: which groups print on one line, how much room a call's
-//! arguments get, and how a long `and`/`or` condition wraps. Every decision
-//! is one flat preview bounded by a line's width and the preview's value
-//! budget, so formatting stays linear in the output size.
-
 use std::fmt::{self, Write};
 
 use super::{FlatWidth, Formatter, IndentationMode, PREFERRED_LINE_WIDTH};

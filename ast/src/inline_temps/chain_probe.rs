@@ -1,8 +1,3 @@
-//! Deterministic copy/transfer counts and independent source/guard oracles.
-//! The hooks are compiled out outside tests and disabled for other test threads.
-//! `copied_rvalue_nodes` counts the RValue occurrences in each committed Clone,
-//! not bytes, heap allocations, closure-body nodes, or every analysis traversal.
-
 use std::cell::RefCell;
 use crate::{Assign, Block, Literal, Local, MethodCall, RValue, RcLocal, Return, Select, Table, Traverse};
 

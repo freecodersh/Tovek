@@ -1,11 +1,3 @@
-//! Final control-flow presentation, after helper matching and naming.
-//!
-//! Rewrites move existing statements/conditions without copying evaluations.
-//! Direct declarations are never lifted out of their lexical block: names
-//! have already been assigned, and extending a scope could shadow a later
-//! local/global or exhaust Luau's register budget. Loop control is summarized
-//! bottom-up; a nested loop's break/continue never belongs to its parent.
-
 use crate::{Block, Literal, RValue, Repeat, Statement};
 
 #[derive(Default, Clone, Copy)]

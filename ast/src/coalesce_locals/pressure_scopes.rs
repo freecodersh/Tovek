@@ -1,7 +1,3 @@
-//! Recover lexical scopes when several locals die together but one of the
-//! declarations between them still has readers. Only a declaration moves.
-//! Its initializer and every read and write stay in their original order.
-
 use super::{LOCAL_LIMIT, for_each_reference, jumps, own_locals_exceed_limit};
 use crate::{
     Assign, Block, If, LValue, Literal, LocalRw, RValue, RcLocal, Statement, Traverse, Upvalue,

@@ -1,20 +1,3 @@
-//! The late half of the SSA inliner's function-name fold. A function whose
-//! binder only feeds the store of its own name (`local function F ... end;
-//! ...; M.F = F`) prints as `function M.F`. The SSA inliner proves that move
-//! and marks the closure ([`crate::Function::named_store_fold`]) but leaves
-//! both statements, since Luau `-O2` may have inlined every call of `F`: the
-//! statement de-inliner rebuilds those calls from the binder first. This pass
-//! makes the move for each marked binder that gained no other read, so a
-//! helper without a rebuilt call prints exactly as the SSA fold printed it.
-//!
-//! The move is the SSA inliner's own, proven there. It is checked once more
-//! on the final block: the store must still be the binder's only read, in the
-//! same block after it, and no statement in between may write a local the
-//! closure captures by value, whose value it would otherwise take at the
-//! store (`local x = 1; local function F() return x end; x = 2; M.F = F`).
-//! A capture by reference reads the cell when the function runs, which it
-//! cannot before the store.
-
 use rustc_hash::FxHashMap;
 
 use crate::{

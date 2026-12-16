@@ -1,7 +1,3 @@
-//! Exact aggregate of RcLocal::source_bindings_compatible for a class.
-//! Metadata is immutable between lift_params and apply_local_map. Empty debug
-//! evidence is a wildcard; distinct nonempty sequences conflict. Role conflicts
-//! exclude identity pairs, including a local carrying both role flags.
 use ast::{BindingOrigin, RcLocal, SourceBinding};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

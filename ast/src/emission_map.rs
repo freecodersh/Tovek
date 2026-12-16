@@ -1,5 +1,3 @@
-//! Optional final-text locations. These identify emitted syntax and binding
-//! identities, not value origins, instruction ownership or rewrite proofs.
 use crate::formatter::SourceSpan;
 
 pub const OCCURRENCE_LIMIT: usize = 100_000;

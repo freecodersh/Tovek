@@ -1,6 +1,3 @@
-//! Bounded, opt-in pass measurements. This module never retains AST owners.
-//! Times are nested per-thread wall durations, not CPU time or cross-worker
-//! exclusive time. Instrumented runs must not be used as speed benchmarks.
 #[cfg(feature = "phase-allocation-trace")]
 pub mod allocation;
 use std::{

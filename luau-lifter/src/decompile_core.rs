@@ -1,13 +1,3 @@
-//! Shared decompile core used by both `decompile-folder` (`batch.rs`) and
-//! `validate-folder` (`validate.rs`).
-//!
-//! This is the single byte-for-byte decode/decompile/write path: the bash
-//! pipeline `grep -v '^--' | tr -d ' \t\r\n' | base64 -d` followed by an
-//! in-process decompile that appends one trailing `\n` (to match the legacy
-//! single-file `println!` and the `decompile_folder.sh` baseline tree).
-//!
-//! Both drivers MUST go through here so they never drift apart.
-
 use base64::prelude::*;
 use luau_lifter::DecompileOptions;
 use serde::{Deserialize, Deserializer, Serialize};

@@ -1,15 +1,3 @@
-//! Synthesize small local helpers for large, exactly duplicated terminal regions.
-//!
-//! Structured early-return lowering can clone a caller's terminal continuation
-//! into many unrelated branches.  Local cross-jumping cannot always hoist those
-//! copies back through every enclosing loop/conditional.  This pass performs the
-//! safe source-level equivalent: a repeated terminal region becomes one captured
-//! local function and every copy becomes `return helper()`.
-//!
-//! The admission policy is intentionally strict: at least four copies, a large
-//! structured body, no closures/varargs/loop-control transfer, exact free-local
-//! identity, and alpha-renaming only for locals declared inside the region.
-
 use by_address::ByAddress;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};

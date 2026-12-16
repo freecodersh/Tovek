@@ -1,5 +1,3 @@
-//! Bounded may-effect summaries. These are observations of the current tree,
-//! never proof from a type annotation and never valid across arbitrary mutation.
 use crate::{BinaryOperation, LocalRw, RValue, RcLocal, Traverse, UnaryOperation};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

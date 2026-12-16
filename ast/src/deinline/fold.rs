@@ -1,38 +1,3 @@
-//! Luau's constant folding, for copies of helpers whose arguments the
-//! compiler folded (plan E2).
-//!
-//! Luau `-O2` inlines a call with a constant argument by binding the
-//! parameter to the constant and folding what the body computes from it:
-//! `frames(13)` for `local function frames(n) return n / 60 end` leaves the
-//! single constant `0.21666666666666667`, `fade(part, 0.5)` leaves `1 - k`
-//! as `0.5`. To rebuild such a call the de-inliner solves for the argument
-//! and then *proves* it: [`evaluate`] computes what the helper's code gives
-//! for that argument, exactly as the compiler folds constants
-//! (`Compiler/src/ConstantFolding.cpp` of the pinned luau-compile, release
-//! 736), and the rebuilt call stands only where that value is the site's
-//! constant bit for bit.
-//!
-//! The rules are the compiler's, minus everything that could differ when the
-//! rebuilt call runs:
-//! - numbers: `+ - * /` (IEEE double), `//` as `floor(a / b)`, `%` as
-//!   `a - floor(a / b) * b` (only where `floor(a / b) * b` is exact, so a
-//!   fused multiply-add in the VM gives the same), unary minus; `^` is
-//!   refused (`pow` may differ between the compiler's and the VM's libm);
-//! - strings: `..` of two strings up to 4096 bytes in all, `#` of a string;
-//! - `==`/`~=` as `constantsEqual` (`0 == -0`, NaN equal to nothing), `<`,
-//!   `<=`, `>`, `>=` on numbers only, `not`, `and`/`or` decided by a
-//!   constant left side, `if`-expressions decided by a constant condition;
-//! - calls only of pure local helpers ([`PureHelpers`]), which the compiler
-//!   inlines and folds the same way. A builtin call is never folded: the
-//!   compiler folds some (`math.floor(1.5)`), but the rebuilt call would
-//!   call the library at run time, which a script may have replaced.
-//!
-//! Vector literals use their recorded float precision, with componentwise
-//! arithmetic and XYZ access only. Constructors and vector library calls are
-//! never evaluated. The compiler's implicit fourth-component gate still applies.
-//! Integers (`LBC_CONSTANT_INTEGER`), tables, globals and any other
-//! expression are unknown, and so is a NaN: its payload is the hardware's.
-
 use rustc_hash::FxHashMap;
 
 use crate::{Binary, BinaryOperation, Literal, RValue, RcLocal, Select, Statement, Traverse, UnaryOperation};

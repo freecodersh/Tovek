@@ -1,5 +1,4 @@
 #![feature(box_patterns)]
-//! Pre-storage-reuse oracle with deliberate semantic corrections. No skipped or extra reduction calls.
 use ast::*;
 use by_address::ByAddress;
 use parking_lot::Mutex;

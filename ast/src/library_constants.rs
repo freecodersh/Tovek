@@ -1,23 +1,3 @@
-//! Friendly spellings for constants the compiler folded out of a library
-//! (opt-in: `--assume-standard-libraries`).
-//!
-//! At `-O2` the Luau compiler turns `math.pi` and `math.huge` into number
-//! constants, and with Roblox's vector options `Vector3.new(1, 2, 3)` into a
-//! vector constant. It does so only while the script never writes that global
-//! and never calls `getfenv`/`setfenv`. When the bytecode shows the same holds
-//! for the whole chunk, the library spelling compiles back to the identical
-//! constant under the compiler's own assumption, so it replaces the raw value.
-//! The spelling still reads the environment when it runs, which another
-//! script can replace (`getfenv(f).math = ...`), so the exact default keeps
-//! the literal:
-//!
-//! ```lua
-//! local angle = 3.141592653589793 * t     -->  local angle = math.pi * t
-//! part.Size = createVector(4, 1, 2)       -->  part.Size = Vector3.new(4, 1, 2)
-//! ```
-//!
-//! Otherwise the exact literal (`1e999`, `vector.create`) stays.
-
 use crate::{Block, Call, Global, Index, LValue, Literal, LocalRw, RValue, Statement, Traverse, Unary, UnaryOperation};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

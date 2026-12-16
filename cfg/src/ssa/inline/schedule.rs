@@ -1,7 +1,3 @@
-//! Dirty blocks within one SSA inliner invocation. A changed global usage
-//! count invalidates every block through one revision increment; explicit AST
-//! changes invalidate their own block. The ordinary dead/table sweeps still
-//! run globally and retain their original termination condition.
 use ast::RcLocal;
 use petgraph::{stable_graph::NodeIndex, visit::NodeIndexable};
 

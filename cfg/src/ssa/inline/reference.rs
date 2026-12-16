@@ -1,6 +1,3 @@
-//! The search `inline_rvalues` stands for, kept as a test oracle: each read
-//! scans back over all statements before it, with the facts of each computed
-//! afresh, and starts over after every move. It records no provenance.
 use super::*;
 
 struct Facts {

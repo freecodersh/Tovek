@@ -1,6 +1,3 @@
-//! Allocation-free counterparts of the de-inliner's shallow statement lists.
-//! Assignment RHS comes before indexed LHS operands. Internal loop markers,
-//! nested blocks and closure bodies deliberately remain outside this selector.
 use crate::{LValue, RValue, Statement, Traverse};
 
 pub(crate) fn visit_stmt_rvalues<'a, F: FnMut(&'a RValue) -> bool + ?Sized>(

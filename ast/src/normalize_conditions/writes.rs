@@ -1,8 +1,3 @@
-//! Write-only facts for condition normalization. All consumers ask whether a
-//! local is written exactly once in a function and its descendant closures.
-//! One DFS gives each function a write-position interval; per-local positions
-//! answer that question without rescanning descendants at every closure depth.
-
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{Block, LocalRw, RValue, RcLocal, Statement, Traverse};

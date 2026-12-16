@@ -1,9 +1,3 @@
-//! Lower existing scalar IfExpression nodes at their evaluation point.
-//!
-//! This is independent of disabling conditional reconstruction. It runs after
-//! expression cleanup, so fresh snapshots cannot be inlined again. The v9 Luau
-//! compiler's register-reuse positions (binary/index operands and NAMECALL
-//! receiver) are distinct from ordinary call/tuple positions.
 use std::collections::BTreeMap;
 
 use rustc_hash::FxHashSet;

@@ -1,12 +1,3 @@
-//! What the de-inliners rebuilt and refused in one script, for
-//! `luau-lifter --stats-json` and `scripts/scorecard.py`.
-//!
-//! Rebuilt calls are counted in the final tree, from each call's
-//! [`crate::Call::rebuilt`] producer, so the count does not depend on the
-//! wording or placement of any comment. Refusals are recorded while the
-//! de-inliners run, inside a [`Scope`]; outside one, recording a refusal
-//! costs one thread-local check.
-
 use std::{cell::RefCell, collections::BTreeMap, marker::PhantomData, rc::Rc};
 
 use rustc_hash::{FxHashMap, FxHashSet};

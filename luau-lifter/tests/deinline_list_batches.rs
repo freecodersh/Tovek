@@ -1,9 +1,3 @@
-//! A list constructor of more than one SETLIST batch, of inlined copies: the
-//! last copy of each batch makes its table in the list itself.
-//!
-//! The accompanying source was compiled with Luau c2ec0d4:
-//! `luau-compile --binary -O2 -g1 deinline_list_batches.luau`.
-
 const BYTECODE: &[u8] = include_bytes!("fixtures/deinline_list_batches.luaubc");
 
 #[test]

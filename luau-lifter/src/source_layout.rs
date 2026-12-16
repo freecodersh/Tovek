@@ -1,6 +1,3 @@
-//! Which source lines the arguments of a call, and the items of a list, start
-//! on: every expression Luau compiles sets the line of its instructions.
-
 use rustc_hash::FxHashMap;
 
 use crate::{instruction::Instruction, op_code::OpCode};

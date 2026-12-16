@@ -1,11 +1,3 @@
-//! The value-exact `and`/`or` form of a two-way select.
-//!
-//! `if c then x = a else x = b end` (or its returns) reads as one expression
-//! only when `and`/`or` can yield exactly `a` or `b`: the arm selected through
-//! `and` must be truthy. SSA structuring folds register selects with this rule,
-//! and the de-inliners fold a helper's `return` diamond with it, so a helper
-//! and the copy Luau inlined into a caller reach the same shape.
-
 use crate::{Binary, BinaryOperation, Literal, RValue, Reduce, Unary, UnaryOperation};
 
 fn is_truthy(value: RValue) -> Option<bool> {

@@ -1,9 +1,3 @@
-//! Keep an actual builtin call actual when recompiling the plain spelling at the
-//! input's optimization level would not: Luau folds a builtin call whose
-//! arguments are all constants, and turns a plain call it recognizes into a
-//! FASTCALL. Either bypasses a builtin the environment replaced, so such a
-//! call prints with a parenthesized callee (`(math.abs)(-17)`), which Luau
-//! neither folds nor fast-calls. Every other call keeps its source spelling.
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{deinline_safety::CaptureSafety, Block, Call, LValue, Literal, RValue, Select, Statement, Traverse};

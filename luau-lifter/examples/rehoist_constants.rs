@@ -1,4 +1,3 @@
-//! Emit actual pass-boundary inputs, including a pinned-compiler register witness.
 use ast::{Assign, Block, Call, Closure, Function, Global, If, Index, LValue, Literal,
           Local, NumericFor, RValue, RcLocal, Return, Statement};
 use by_address::ByAddress;

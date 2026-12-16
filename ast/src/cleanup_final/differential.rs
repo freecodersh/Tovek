@@ -1,4 +1,3 @@
-//! Exact legacy comparison including ancestry, floating bits and owner counts.
 use super::*;
 use crate::{Binary, BinaryOperation as Op, Call, Closure, Function, Global, If,
     IfExpression, Local, Return, Select, SetList, Unary, UnaryOperation, Upvalue, While};

@@ -1,15 +1,3 @@
-//! Line evidence of inlined copies (plan E1).
-//!
-//! Luau `-O2` keeps a callee's own source lines on the code it inlines, so
-//! a chunk's per-PC lines tell, for each function, how many copies of each
-//! local helper its code holds. The lifter reads that census off the
-//! bytecode ([`Copies`]); the de-inliners use it to *admit* a helper below
-//! their readability floors in a function, all or nothing: every one of its
-//! copies there must match, and nothing else may (the count oracle). It
-//! never *authorizes* a rewrite: each rebuilt call is still proven by exact
-//! unification, so forged or missing line info can only cost recall.
-//! Without line info (`-g0`) nothing here applies.
-
 use std::{cell::{Cell, RefCell}, marker::PhantomData, rc::Rc};
 
 use rustc_hash::{FxHashMap, FxHashSet};

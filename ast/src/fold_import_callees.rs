@@ -1,9 +1,4 @@
-//! A callee read into a local before the arguments run, because they may
-//! run code: `local new = Vector2.new; ...; return new(f(x), g(y))`. Luau
-//! resolves a global path the script never assigns once, when it loads
 //! (`deinline_safety::CaptureSafety::constant_import`), so the call may name
-//! it in place: `Vector2.new(f(x), g(y))`. Other builtin imports fold only at
-//! an adjacent call whose evaluation-order proof preserves their lookup.
 use crate::{Block, LValue, RValue, RcLocal, Select, Statement, Traverse};
 
 pub fn fold_import_callees(body: &mut Block) {

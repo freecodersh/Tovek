@@ -1,12 +1,3 @@
-//! The one owner of how a derived name is spelled.
-//!
-//! Every name the namers build from evidence (a field key, a child or service
-//! name, a callee's noun) reads the same way wherever it was found:
-//! acronym-aware lowerCamel (`UIListLayout` -> `uiListLayout`, `ID` -> `id`),
-//! no private `_` on a binding that is used, builtin globals left spellable,
-//! and counters that never run into a name's own digits (`bit32` -> `bit32_2`,
-//! never `bit322`). Spelling only: nothing here decides whether a name is free.
-
 const SOFT_RESERVED: &[&str] = &[
     "CFrame", "Color3", "Enum", "Instance", "UDim", "UDim2", "Vector2", "Vector3", "_ENV", "_G",
     "_VERSION", "assert", "bit32", "buffer", "coroutine", "debug", "error", "game", "getfenv",

@@ -1,12 +1,3 @@
-//! Dense per-function indices for locals, computed from their ids.
-//!
-//! A function's register locals are minted while it is lifted, so their ids
-//! form one contiguous range; every version minted while decompiling it comes
-//! from its own id segment (see [`crate::set_local_id_base`]). Facts about
-//! those locals can therefore live in plain vectors instead of hash maps keyed
-//! by [`RcLocal`]. Anything else (a captured parent local) gets the next index
-//! of a small side table on first sight.
-
 use std::ops::Range;
 
 use rustc_hash::FxHashMap;

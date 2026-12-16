@@ -1,6 +1,3 @@
-//! Register/PC indexes for compiler metadata. Original ordinals are retained:
-//! overlapping ranges must keep the same ambiguity and first-hint semantics.
-
 #[derive(Clone, Copy)]
 struct Range {
     start: usize,

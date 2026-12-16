@@ -1,7 +1,3 @@
-//! Exact scalar reconstruction for a named bytecode prototype. The match is
-//! evidence for an equivalent call, not proof that the source contained a call.
-//! No algebra, type-based purity assumption, or partial arithmetic evaluator.
-
 use std::cell::Cell;
 
 use rustc_hash::FxHashSet;

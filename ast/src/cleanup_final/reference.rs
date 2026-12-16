@@ -1,11 +1,3 @@
-//! Frozen pre-visitor cleanup algorithm; test-only differential oracle.
-//! Late, low-risk cleanup shared by the final decompiler pipeline.
-//!
-//! The individual rewrites are deliberately narrow: straight-line boolean
-//! propagation never crosses captured cells or loop back-edges; dead stores are
-//! removed only when their evaluation is disposable; and module-table recovery
-//! accepts only static fields.
-
 use std::collections::VecDeque;
 
 use rustc_hash::{FxHashMap, FxHashSet};

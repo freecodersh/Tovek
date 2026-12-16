@@ -1,11 +1,3 @@
-//! Vector constants must not look up a mutable environment every time a
-//! function runs. Source has no vector literal token, so capture the standard
-//! runtime constructor once, before executing the recovered chunk. A chunk with
-//! no local/register headroom left, or with a closure that has no room for one
-//! more upvalue, calls `vector.create` inline instead, where Luau resolves that
-//! path once at load time (the script never assigns `vector` and keeps its
-//! environment, as the output assumes of other scripts too): it then folds the
-//! call back into the constant.
 use rustc_hash::FxHashMap;
 
 use crate::{

@@ -1,11 +1,3 @@
-//! Retain the lifetime evidence that would otherwise disappear with `Close`.
-//!
-//! This analysis runs on the original statement order after SSA renaming and
-//! before inlining/CFG simplification. Close operands still name VM registers;
-//! `old_locals` relates every SSA use to those registers. Certificates describe
-//! capture sites, not just result definitions, so local coalescing cannot turn
-//! an unrelated, unclosed capture into a proven iteration cell.
-
 use ast::{ForId, ForOrigin, LocalRw, RcLocal, Statement, Upvalue};
 use petgraph::{stable_graph::NodeIndex, visit::EdgeRef};
 use rustc_hash::{FxHashMap, FxHashSet};

@@ -1,19 +1,3 @@
-//! Luau returns where it would jump to a `return`:
-//!
-//! ```lua
-//! local found                  LOADNIL found
-//! for _, item in items do      FORGPREP ...
-//!     if item.ready then       JUMPIFNOT ...
-//!         found = item         MOVE found item
-//!         break                RETURN found      <- JUMP to the last RETURN
-//!     end
-//! end
-//! return found                 RETURN found
-//! ```
-//!
-//! The jump comes back where the register is that of a variable the source
-//! declares and assigns later.
-
 use rustc_hash::FxHashSet;
 
 use crate::{

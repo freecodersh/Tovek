@@ -1,13 +1,3 @@
-//! Restore a named local when a property-assignment receiver is a call.
-//!
-//! `factory(...).Parent = target` is legal Luau, but it hides the object whose
-//! property is being mutated and is rarely how Roblox source is written. More
-//! importantly, this shape can already exist before the late UI inliner runs,
-//! so merely refusing to create new instances is insufficient.
-//!
-//! `getmetatable(x).__index = ...` is the exception: it configures the
-//! metatable of the already-named `x`, and that is how Lua source writes it.
-
 use rustc_hash::FxHashSet;
 
 use crate::{Assign, Block, LValue, Literal, RValue, RcLocal, Select, Statement};

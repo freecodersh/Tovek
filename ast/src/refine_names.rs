@@ -1,6 +1,3 @@
-//! Bounded role inference on the final binding graph. This pass only changes
-//! Local.0: no expression, identity, capture mode, field, global or type changes.
-//! Candidate priorities rank evidence; they are not probabilities or effect facts.
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, fmt::Write};
 
 use parking_lot::Mutex;

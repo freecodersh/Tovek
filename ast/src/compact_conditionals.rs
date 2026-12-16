@@ -1,22 +1,3 @@
-//! `--style compact`: write a scalar select as a Luau if-expression.
-//!
-//! ```lua
-//! local mode                          local mode = if flag then "a" else "b"
-//! if flag then mode = "a" else    =>
-//!     mode = "b" end
-//! ```
-//!
-//! Every arm of the `if` chain must be exactly one assignment of one value to
-//! the same local. A select with a value-exact boolean idiom is written as that
-//! idiom (`c and t`, `not c or t`) instead. The expression evaluates the conditions in the same order
-//! and then exactly one arm, which the assignment truncates to one value just
-//! like each arm's own assignment did, so `false`/`nil` and every effect keep
-//! their order. A chain without a final `else` only folds into the local's
-//! declaration, where the missing arm is the declared `nil`.
-//!
-//! Arms stay statements when a value is a function or table literal, or when
-//! the expression would not fit on one readable line.
-
 use crate::{Block, LValue, Literal, LocalRw, RValue, RcLocal, Statement, Traverse};
 use crate::deinline_safety::CaptureSafety;
 use crate::functions::Marked;
