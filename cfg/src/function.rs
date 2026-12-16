@@ -5,7 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use petgraph::{
     Direction,
     stable_graph::{EdgeReference, Neighbors, NodeIndex, StableDiGraph},
-    visit::{EdgeRef, IntoEdgesDirected},
+    visit::EdgeRef,
 };
 
 use crate::block::{BlockEdge, BranchType};

@@ -1094,43 +1094,6 @@ impl<'a> Destructor<'a> {
         (above != 0).then_some(index - above)
     }
 
-    fn name_incoming_cells(&mut self) {
-        let captures = self.function.iteration_capture_proofs.keys().chain(self.function.iteration_capture_obligations.keys())
-            .filter_map(|version| Some((version.clone(), self.upvalue_to_group.get(version)?.clone())))
-            .collect();
-        super::close_provenance::apply_local_map(self.function, &captures);
-        let minted = self.function.minted_ids;
-        let mut cells = vec![None; ast::current_local_id().saturating_sub(minted) as usize];
-        for (version, cell) in &self.upvalue_to_group {
-            cell.inherit_source_bindings(version);
-            let hint = version.0.lock().1.clone();
-            if let Some(hint) = hint {
-                cell.0.lock().1.get_or_insert(hint);
-            }
-            if let Some(slot) = cells.get_mut(version.stable_id().wrapping_sub(minted) as usize) { *slot = Some(cell); }
-        }
-        let mut rename = |local: &mut RcLocal| {
-            let cell = match cells.get(local.stable_id().wrapping_sub(minted) as usize) {
-                Some(cell) => *cell,
-                None => self.upvalue_to_group.get(local),
-            };
-            if let Some(cell) = cell { *local = cell.clone(); }
-            true
-        };
-        self.function.parameters.iter_mut().for_each(|local| { rename(local); });
-        for (_, closure) in &mut self.function.orphans {
-            for capture in &mut closure.upvalues {
-                let (ast::Upvalue::Copy(local) | ast::Upvalue::Ref(local)) = capture;
-                rename(local);
-            }
-        }
-        for block in self.function.blocks_mut() {
-            for statement in block.iter_mut() {
-                statement.visit_local_writes_mut(&mut rename);
-                statement.visit_local_reads_mut(&mut rename);
-            }
-        }
-    }
 
     fn apply_classes(&mut self) {
         let mut targets = vec![NONE; self.locals.infos.len()];

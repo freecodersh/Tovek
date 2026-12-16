@@ -1469,11 +1469,10 @@ mod tests {
     use crate::{function::Function, ssa::construct::RegisterGroups};
     use ast::{
         Assign, Binary, Block, Global, Index, LValue, Literal, Local, RValue, RcLocal, Return,
-        Statement, Table, LocalRw,
+        Statement, Table,
     };
     use ast::FxIndexMap as IndexMap;
     use petgraph::visit::EdgeRef;
-    use rustc_hash::FxHashMap;
 
     fn local(name: &str) -> RcLocal {
         RcLocal::new(Local::new(Some(name.to_string())))

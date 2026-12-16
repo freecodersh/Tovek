@@ -1246,13 +1246,6 @@ pub(crate) fn process_one(
     decode_and_decompile(w, key, b64, true, false, verbose, options, None, None).0
 }
 
-pub(crate) fn process_one_cached(
-    w: &Work, key: u8, b64: &mut Vec<u8>, verbose: bool,
-    options: DecompileOptions, cache: Option<&crate::decompile_cache::Cache>,
-) -> Outcome {
-    decode_and_decompile(w, key, b64, true, false, verbose, options, None, cache).0
-}
-
 #[cfg(test)]
 pub(crate) fn process_one_with_analysis(
     w: &Work,

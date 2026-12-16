@@ -15,7 +15,7 @@
 
 use rustc_hash::FxHashMap;
 
-use super::{count_local_reads, declared_by_source, nested_blocks};
+use super::{declared_by_source, nested_blocks};
 use crate::{functions, Assign, Block, LValue, Literal, RValue, RcLocal, Statement, Upvalue};
 
 pub(crate) type Kept = FxHashMap<RcLocal, Literal>;

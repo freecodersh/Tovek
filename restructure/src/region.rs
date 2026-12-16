@@ -6583,10 +6583,6 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn build_loop_inner(&mut self, info: &LoopInfo) -> Option<PathResult> {
-        self.build_loop_inner_with_reentry(info, true, None)
-    }
-
     fn build_loop_inner_with_reentry(
         &mut self,
         info: &LoopInfo,

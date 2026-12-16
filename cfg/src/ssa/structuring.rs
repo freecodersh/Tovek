@@ -41,7 +41,6 @@ pub struct ConditionalAssignmentPattern {
     operator: PatternOperator,
 }
 
-type ConditionalSequenceConfiguration = (bool, bool);
 
 #[derive(Debug)]
 pub struct ConditionalSequencePattern {
