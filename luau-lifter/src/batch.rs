@@ -524,36 +524,6 @@ struct SourceWriteProvenance<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_analysis_manifest(
-    analysis_root: &Path,
-    output_extension: &str,
-    options: DecompileOptions,
-    inventory: &ExportManifestInventory,
-    analysis_unavailable_scripts: usize,
-    skipped_scripts: usize,
-    failed_scripts: usize,
-    generated_sources: Vec<GeneratedSourceRecord>,
-    scripts: Vec<AnalysisManifestEntry>,
-    diagnostics: Vec<FolderDiagnostic>,
-) -> Result<(), String> {
-    write_analysis_manifest_with_audit(
-        analysis_root,
-        output_extension,
-        options,
-        inventory,
-        analysis_unavailable_scripts,
-        skipped_scripts,
-        failed_scripts,
-        1,
-        rayon::current_num_threads(),
-        "unknown".to_string(),
-        generated_sources,
-        scripts,
-        diagnostics,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn write_analysis_manifest_with_audit(
     analysis_root: &Path,
     output_extension: &str,
@@ -1263,7 +1233,7 @@ mod tests {
             return;
         }
 
-        let error = write_analysis_manifest(
+        let error = write_analysis_manifest_with_audit(
             &analysis,
             "lua",
             DecompileOptions::default(),
@@ -1271,6 +1241,9 @@ mod tests {
             0,
             0,
             0,
+            1,
+            rayon::current_num_threads(),
+            "unknown".to_string(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -1299,7 +1272,7 @@ mod tests {
             ..ExportManifestInventory::default()
         };
 
-        let error = write_analysis_manifest(
+        let error = write_analysis_manifest_with_audit(
             &analysis_root,
             "lua",
             DecompileOptions::default(),
@@ -1307,6 +1280,9 @@ mod tests {
             0,
             0,
             0,
+            1,
+            rayon::current_num_threads(),
+            "unknown".to_string(),
             vec![GeneratedSourceRecord {
                 path: "Workspace/Committed.lua".to_string(),
                 byte_len: 10,
@@ -1357,7 +1333,7 @@ mod tests {
         std::fs::create_dir_all(&analysis).unwrap();
         let analysis_root = std::fs::canonicalize(&analysis).unwrap();
         let publish = |bytes: &[u8]| {
-            write_analysis_manifest(
+            write_analysis_manifest_with_audit(
                 &analysis_root,
                 "lua",
                 DecompileOptions::default(),
@@ -1365,6 +1341,9 @@ mod tests {
                 0,
                 0,
                 0,
+                1,
+                rayon::current_num_threads(),
+                "unknown".to_string(),
                 vec![GeneratedSourceRecord {
                     path: "Workspace/Committed.lua".to_string(),
                     byte_len: bytes.len() as u64,

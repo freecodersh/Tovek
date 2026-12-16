@@ -16,33 +16,6 @@ use crate::{
 };
 
 #[derive(Debug)]
-pub enum PatternOperator {
-    And,
-    Or,
-}
-
-impl From<PatternOperator> for ast::BinaryOperation {
-    fn from(val: PatternOperator) -> Self {
-        match val {
-            PatternOperator::And => ast::BinaryOperation::And,
-            PatternOperator::Or => ast::BinaryOperation::Or,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct ConditionalAssignmentPattern {
-    assigner: NodeIndex,
-    next: NodeIndex,
-    tested_local: ast::RcLocal,
-    assigned_local: ast::RcLocal,
-    assigned_value: ast::RValue,
-    parameter: ast::RcLocal,
-    operator: PatternOperator,
-}
-
-
-#[derive(Debug)]
 pub struct ConditionalSequencePattern {
     first_node: NodeIndex,
     second_node: NodeIndex,
@@ -50,15 +23,6 @@ pub struct ConditionalSequencePattern {
     assign: bool,
     inverted: bool,
     final_condition: ast::RValue,
-}
-
-#[derive(Debug)]
-pub struct GenericForNextPattern {
-    body_node: NodeIndex,
-    res_locals: Vec<ast::RcLocal>,
-    generator: ast::RValue,
-    state: ast::RcLocal,
-    internal_control: ast::RcLocal,
 }
 
 fn simplify_condition(function: &mut Function, node: NodeIndex) -> bool {

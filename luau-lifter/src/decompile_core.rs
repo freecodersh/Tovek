@@ -1253,6 +1253,7 @@ pub(crate) fn process_one_with_analysis(
     process_one_with_analysis_cached(w, key, b64, verbose, options, analysis_root, None)
 }
 
+#[cfg(test)]
 pub(crate) fn process_one_with_analysis_cached(
     w: &Work,
     key: u8,
@@ -3821,7 +3822,6 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    #[test]
     fn directory_links_under_the_output_root_are_refused() {
         let temp = TestDir::new("directory-link");
         let real = temp.0.join("Real");
@@ -3840,6 +3840,7 @@ mod tests {
         assert!(precreate_dirs(&[work("Real"), work("Alias")]).is_err());
     }
 
+    #[test]
     fn source_fallback_without_analysis_writes_a_fresh_file() {
         let temp = TestDir::new("fallback-direct-write");
         let input = temp.0.join("input.lua");
